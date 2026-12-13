@@ -8,6 +8,7 @@ import re
 import tarfile
 import xml.etree.ElementTree as ET
 import zipfile
+from emberos.known_folders import user_folder
 from pathlib import Path
 
 logger = logging.getLogger("emberos.use_cases.file_analysis")
@@ -592,7 +593,7 @@ def find_similar_files(filename: str, search_roots: list = None) -> list:
     if not search_roots:
         home = Path.home()
         search_roots = [
-            home / "Desktop", home / "Downloads", home / "Documents",
+            home / "Desktop", Path(user_folder("Downloads")), home / "Documents",
             home / "Pictures", home / "Videos", home,
         ]
     else:

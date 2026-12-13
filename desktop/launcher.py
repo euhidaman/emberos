@@ -1,0 +1,236 @@
+"""Per-user Windows launcher for the local EmberOS API and WPF client."""
+import ctypes
+import contextlib
+import http.client
+import json
+import logging
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+READY, FREE, BUSY = "ready", "free", "occupied"
+CONNECT_TIMEOUT = 6
+REQUEST_TIMEOUT = 3
+TIMEOUT = 240  # CPU startup includes the existing model warm-up.
+WAIT_OBJECT_0 = 0
+WAIT_ABANDONED = 0x80
+WAIT_TIMEOUT = 0x102
+
+
+def embedded_python(root=ROOT):
+    """Return the one supported Python executable for Windows desktop launches."""
+    return Path(root) / "env" / "python-embed" / "python.exe"
+
+
+def backend_command(root=ROOT):
+    """Build the backend command explicitly with the bundled interpreter."""
+    return [str(embedded_python(root)), "-u", "-m", "emberos.service"]
+
+
+def has_listener(port):
+    """Check whether any local TCP listener owns the API port."""
+    try:
+        import psutil
+        for connection in psutil.net_connections(kind="tcp"):
+            if (connection.status == psutil.CONN_LISTEN and connection.laddr
+                    and connection.laddr.port == port):
+                return True
+        return False
+    except Exception as exc:
+        # If we cannot inspect the port, do not risk starting a second backend.
+        logging.warning("Could not inspect listener on port %d: %s", port, exc)
+        return True
+
+
+def api_state(port, listener=has_listener):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=CONNECT_TIMEOUT)
+    try:
+        try:
+            conn.connect()
+        except ConnectionRefusedError:
+            logging.info("First probe of port %d: free (connection refused)", port)
+            return FREE
+        except OSError as exc:
+            # WSAECONNREFUSED is the Windows equivalent of ConnectionRefusedError.
+            if getattr(exc, "winerror", None) == 10061:
+                logging.info("First probe of port %d: free (WSAECONNREFUSED)", port)
+                return FREE
+            listening = listener(port)
+            state = BUSY if listening else FREE
+            logging.info("Connect probe for port %d raised %r, listener=%s, state=%s",
+                         port, exc, listening, state)
+            return state
+
+        if conn.sock is not None:
+            conn.sock.settimeout(REQUEST_TIMEOUT)
+        conn.request("GET", "/status", headers={"Connection": "close"})
+        response = conn.getresponse()
+        if response.status != 200:
+            logging.info("API probe on port %d returned HTTP %d", port, response.status)
+            return BUSY
+        data = json.loads(response.read(32768))
+        if (isinstance(data, dict) and data.get("service") == "running"
+                and data.get("model") == "local" and data.get("server_port")
+                and "runtime_server" in data and "has_snapshots" in data):
+            return READY
+        return BUSY
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        listening = listener(port)
+        state = BUSY if listening else FREE
+        logging.info("API probe on port %d failed with %r, listener=%s, state=%s",
+                     port, exc, listening, state)
+        return state
+    finally:
+        conn.close()
+
+
+def other_backend():
+    import psutil
+    try:
+        service = psutil.win_service_get("EmberOSAgent")
+        if service.status().casefold() != "stopped":
+            return True
+    except psutil.NoSuchProcess:
+        pass
+    for proc in psutil.process_iter(["name"]):
+        if (proc.info["name"] or "").lower() not in ("python.exe", "pythonw.exe"):
+            continue
+        try:
+            args = proc.cmdline()
+            if any(args[i:i+2] == ["-m", "emberos.service"] for i in range(len(args)-1)):
+                return True
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            # A Python process owned by another user is not identifiable here.
+            # Fail closed when it could be the same installed interpreter.
+            try:
+                if Path(proc.exe()) != Path(sys.executable):
+                    continue
+            except psutil.NoSuchProcess:
+                continue
+            raise RuntimeError("Cannot identify a running Python process. Start the backend normally, then reopen EmberOS.")
+    return False
+
+
+def ensure_api(port, probe, existing, spawn, now=time.monotonic, sleep=time.sleep):
+    state = probe(port)
+    logging.info("First probe of port %d: %s", port, state)
+    if state == READY:
+        logging.info("Reusing ready agent API on %d", port)
+        return
+    running = existing()
+    if state == BUSY and not running:
+        raise RuntimeError("Port %d is occupied or unresponsive. No process was stopped. Check the configured agent API port." % port)
+    child = None
+    if not running:
+        # Check again after process enumeration. The backend itself may evict a listener on startup.
+        state = probe(port)
+        if state == READY:
+            return
+        if state != FREE:
+            raise RuntimeError("API port became busy. No backend started.")
+        child = spawn()
+        logging.info("Started hidden backend PID %d. It stays running after the chat closes.", child.pid)
+    else:
+        logging.info("Waiting for an existing backend or Windows service")
+    end = now() + TIMEOUT
+    while now() < end:
+        if child is not None and child.poll() is not None:
+            raise RuntimeError("Backend exited before readiness (exit %d). See backend-startup.log and the project logs." % child.returncode)
+        if probe(port) == READY:
+            return
+        sleep(1)
+    raise RuntimeError("Agent API on port %d did not become ready in %d seconds. Check backend-startup.log and logs/emberos.log. No process was killed." % (port, TIMEOUT))
+
+
+@contextlib.contextmanager
+def _mutex_scope(port):
+    """Hold a named Windows mutex using ctypes, without pywin32."""
+    if os.name != "nt":
+        raise OSError("The EmberOS desktop launcher is available on Windows only.")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    kernel32.ReleaseMutex.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    name = "Global\\EmberOS-Desktop-API-%d" % port
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    acquired = False
+    try:
+        result = kernel32.WaitForSingleObject(handle, 0)
+        if result == WAIT_TIMEOUT:
+            yield False
+            return
+        if result not in (WAIT_OBJECT_0, WAIT_ABANDONED):
+            raise ctypes.WinError(ctypes.get_last_error())
+        acquired = True
+        yield True
+    finally:
+        if acquired:
+            kernel32.ReleaseMutex(handle)
+        kernel32.CloseHandle(handle)
+
+
+def run():
+    logs = Path(os.environ["LOCALAPPDATA"]) / "EmberOS" / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=logs / "launcher.log", encoding="utf-8", level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    logging.info("Launcher starting with interpreter %s", sys.executable)
+
+    python = embedded_python()
+    if not python.is_file():
+        raise FileNotFoundError("Embedded Python is missing. Run setup.ps1 from the EmberOS folder.")
+    if os.path.normcase(str(Path(sys.executable).resolve())) != os.path.normcase(str(python.resolve())):
+        raise RuntimeError("The launcher must run from env\\python-embed\\python.exe. "
+                           "Current interpreter: %s" % sys.executable)
+
+    chat = ROOT / "build" / "desktop" / "EmberOS-Chat.exe"
+    if not chat.is_file():
+        raise FileNotFoundError("WPF client missing. Run desktop\\install-shortcuts.cmd again.")
+    cfg = json.loads((ROOT / "config/default.json").read_text(encoding="utf-8-sig"))
+    port = int(cfg.get("agent_api_port", 8766))
+    if not 0 < port < 65536:
+        raise ValueError("Invalid agent_api_port in config/default.json")
+
+    with _mutex_scope(port) as acquired:
+        if not acquired:
+            logging.info("EmberOS is already opening or open")
+            return 2
+
+        def spawn():
+            command = backend_command(ROOT)
+            logging.info("Starting backend with interpreter %s", command[0])
+            with (logs / "backend-startup.log").open("ab") as out:
+                return subprocess.Popen(command, cwd=ROOT,
+                                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+
+        ensure_api(port, api_state, other_backend, spawn)
+        logging.info("API ready. Opening WPF.")
+        result = subprocess.run([str(chat)], cwd=ROOT)
+        if result.returncode:
+            raise RuntimeError("WPF exited with code %d." % result.returncode)
+        logging.info("Chat closed. The backend remains available.")
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(run())
+    except Exception as exc:
+        logging.exception("Launcher failed")
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)

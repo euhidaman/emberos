@@ -95,7 +95,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                     response = self.agent.run_once(combined)
                 else:
                     response = self.agent.run_once(user_input)
-                self._send_json(200, {"response": response})
+                self._send_json(200, {"response": response,
+                                      "pending_confirmation": bool(self.agent.pending_confirmation)})
             else:
                 self._send_json(503, {"error": "Agent not initialized"})
         except Exception as e:
@@ -143,8 +144,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                 self.agent.interrupt_flag = True
                 self._send_json(200, {"status": "interrupt signal sent"})
             elif action == "rollback":
-                result = self.agent.snapshot_mgr.rollback_last()
-                self._send_json(200, {"status": "rolled back", "detail": result})
+                result = self.agent.run_once("undo")
+                self._send_json(200, {"status": "confirmation required", "detail": result})
             else:
                 self._send_json(400, {"error": f"Unknown action: {action}"})
         except Exception as e:

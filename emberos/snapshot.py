@@ -1,274 +1,172 @@
-"""Snapshot and rollback system for EmberOS-Windows."""
+"""File-action journal. Each entry owns one verified backup and exact paths."""
 
+import hashlib
 import json
-import logging
 import os
 import shutil
-import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from emberos.config import ROOT_DIR
 
-logger = logging.getLogger("emberos.snapshot")
-
 BACKUP_DIR = ROOT_DIR / "data" / "backups"
 
 
-class SnapshotManager:
-    """Manages file snapshots for rollback support."""
+def _digest(path):
+    with path.open("rb") as reader:
+        return hashlib.file_digest(reader, "sha256").hexdigest()
 
+
+def _version(path):
+    info = path.stat()
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _matches(path, meta):
+    return (path.resolve() == path and path.is_file()
+            and _version(path) == meta["version"] and _digest(path) == meta["digest"])
+
+
+def _save(folder, meta):
+    tmp = folder / "meta.tmp"
+    with tmp.open("w", encoding="utf8") as stream:
+        json.dump(meta, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.replace(folder / "meta.json")
+
+
+def move_exclusive(source, target):
+    if os.name == "nt":
+        source.rename(target)
+    else:
+        os.link(source, target)
+        source.unlink()
+
+
+class SnapshotManager:
     def __init__(self):
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 
-    def snapshot_file(self, path: str, operation: str = "unknown") -> str:
-        """Create a snapshot of a file before a destructive operation."""
-        src = Path(path)
-        if not src.exists():
-            return ""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-        snap_id = f"{ts}_{src.name}"
-        snap_dir = BACKUP_DIR / snap_id
-        snap_dir.mkdir(parents=True, exist_ok=True)
+    @staticmethod
+    def new_job():
+        return uuid.uuid4().hex
 
-        if src.is_dir():
-            shutil.copytree(str(src), str(snap_dir / "original"))
-        else:
-            shutil.copy2(str(src), str(snap_dir / "original"))
+    def snapshot_file(self, path, operation, destination=None, job_id=None, created_dir_id=None):
+        source = Path(path).absolute()
+        if source.resolve() != source or not source.is_file():
+            raise ValueError(f"Journal supports ordinary files only: {source}")
+        target = Path(destination).absolute() if destination is not None else None
+        if target and (target.resolve() != target or os.path.lexists(target)):
+            raise ValueError(f"Destination unavailable: {target}")
+        ident = uuid.uuid4().hex
+        folder = BACKUP_DIR / ident
+        folder.mkdir()
+        backup = folder / "original"
+        try:
+            version = _version(source)
+            shutil.copy2(source, backup)
+            with backup.open("rb+") as stream:
+                os.fsync(stream.fileno())
+            meta = dict(id=ident, job_id=job_id or self.new_job(), operation=operation,
+                        timestamp=datetime.now(timezone.utc).isoformat(), state="prepared",
+                        original_path=str(source), destination=str(target) if target else None,
+                        created_dir_id=created_dir_id, version=version, digest=_digest(backup), size=version[2])
+            if not _matches(source, meta):
+                raise ValueError(f"Source changed during backup: {source}")
+            _save(folder, meta)
+        except BaseException:
+            shutil.rmtree(folder)
+            raise
+        return ident
 
-        meta = {
-            "original_path": str(src.resolve()),
-            "operation": operation,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "size": src.stat().st_size if src.is_file() else 0,
-            "is_dir": src.is_dir(),
-        }
-        with open(snap_dir / "meta.json", "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
+    def _load(self, ident):
+        if not ident or Path(ident).name != ident or ident in (".", ".."):
+            raise ValueError("Invalid action ID")
+        return json.loads((BACKUP_DIR / ident / "meta.json").read_text(encoding="utf8"))
 
-        logger.info("Snapshot created: %s → %s", path, snap_id)
-        return snap_id
+    def commit(self, ident):
+        meta = self._load(ident)
+        source = Path(meta["original_path"])
+        dest = meta["destination"]
+        if os.path.lexists(source) or (dest and not _matches(Path(dest), meta)):
+            raise ValueError(f"Action requires inspection: {ident}")
+        meta["state"] = "committed"
+        _save(BACKUP_DIR / ident, meta)
 
-    def rollback_last(self) -> str:
-        """Rollback the most recent snapshot."""
-        snapshots = self._get_snapshot_dirs()
-        if not snapshots:
-            return "No snapshots available for rollback."
-        return self._restore(snapshots[-1])
-
-    def rollback_by_id(self, snapshot_id: str) -> str:
-        """Rollback a specific snapshot."""
-        snap_dir = BACKUP_DIR / snapshot_id
-        if not snap_dir.exists():
-            return f"Snapshot not found: {snapshot_id}"
-        return self._restore(snap_dir)
-
-    def list_snapshots(self) -> list[dict]:
-        """Return all snapshots sorted by time desc."""
+    def list_snapshots(self):
         result = []
-        for snap_dir in self._get_snapshot_dirs():
-            meta_file = snap_dir / "meta.json"
-            if meta_file.exists():
-                with open(meta_file, "r", encoding="utf-8") as f:
-                    meta = json.load(f)
-                meta["id"] = snap_dir.name
-                orig = snap_dir / "original"
-                if orig.exists():
-                    if orig.is_file():
-                        meta["size"] = orig.stat().st_size
-                    else:
-                        meta["size"] = sum(
-                            f.stat().st_size for f in orig.rglob("*") if f.is_file()
-                        )
-                result.append(meta)
-        result.reverse()
-        return result
+        for record in BACKUP_DIR.glob("*/meta.json"):
+            meta = self._load(record.parent.name)
+            meta.setdefault("id", record.parent.name)
+            result.append(meta)
+        return sorted(result, key=lambda item: item["timestamp"], reverse=True)
 
-    def rollback_last_batch(self, window_seconds: int = 120) -> str:
-        """Rollback all snapshots from the most recent operation batch.
+    def peek_last_batch(self):
+        active = []
+        for meta in self.list_snapshots():
+            if "job_id" not in meta:
+                continue  # Legacy backups remain available for manual recovery.
+            if meta["state"] == "prepared" and meta["destination"]:
+                src, dst = Path(meta["original_path"]), Path(meta["destination"])
+                if not os.path.lexists(src) and _matches(dst, meta):
+                    self.commit(meta["id"])
+                    meta["state"] = "committed"
+            if meta["state"] != "undone":
+                active.append(meta)
+        return [m for m in active if m["job_id"] == active[0]["job_id"]]
 
-        Groups snapshots by the same operation name and timestamp proximity
-        (within window_seconds of the newest snapshot).  After restoring files
-        to their original locations it removes any moved copies that still
-        exist in sub-directories, then cleans up empty sub-directories
-        that were created by the organize operation.
+    def has_snapshots(self):
+        return bool(self.peek_last_batch())
 
-        Returns a human-readable summary.
-        """
-        snapshots = self._get_snapshot_dirs()  # oldest → newest
-        if not snapshots:
-            return "Nothing to undo — no recent operations found."
-
-        # Reference point: the most recent snapshot
-        most_recent = snapshots[-1]
+    def rollback_by_id(self, ident):
         try:
-            with open(most_recent / "meta.json", "r", encoding="utf-8") as f:
-                ref_meta = json.load(f)
-        except Exception as e:
-            return f"Could not read snapshot metadata: {e}"
-
-        ref_dt = datetime.fromisoformat(ref_meta["timestamp"])
-        ref_op = ref_meta.get("operation", "")
-
-        # Collect the batch — same operation, within the time window
-        batch: list[tuple[Path, dict]] = []
-        for snap_dir in reversed(snapshots):  # newest → oldest
-            try:
-                with open(snap_dir / "meta.json", "r", encoding="utf-8") as f:
-                    meta = json.load(f)
-            except Exception:
-                continue
-            snap_dt = datetime.fromisoformat(meta["timestamp"])
-            if (ref_dt - snap_dt).total_seconds() > window_seconds:
-                break
-            if meta.get("operation") != ref_op:
-                continue
-            batch.append((snap_dir, meta))
-
-        if not batch:
-            return "No operation found to undo."
-
-        # Restore every file to its original location
-        original_parents: set[Path] = set()
-        restored_names: list[str] = []
-        failed_names: list[str] = []
-
-        for snap_dir, meta in batch:
-            orig_path = Path(meta["original_path"])
-            original_parents.add(orig_path.parent)
-            msg = self._restore(snap_dir)
-            if msg.startswith("Restored:"):
-                restored_names.append(orig_path.name)
+            meta = self._load(ident)
+            if meta.get("state") != "committed":
+                return f"Review required ({meta.get('state', 'legacy')}): {ident}"
+            src = Path(meta["original_path"])
+            dst = Path(meta["destination"]) if meta["destination"] else None
+            backup = BACKUP_DIR / ident / "original"
+            if src.resolve() != src or os.path.lexists(src) or _digest(backup) != meta["digest"]:
+                return f"Conflict: source occupied, redirected, or backup changed: {src}"
+            if dst and not _matches(dst, meta):
+                return f"Conflict: moved file missing or modified: {dst}"
+            meta["state"] = "undoing"
+            _save(BACKUP_DIR / ident, meta)
+            if dst:
+                move_exclusive(dst, src)
             else:
-                failed_names.append(orig_path.name)
-
-        # Remove the moved copies still sitting in organize sub-directories.
-        # After _restore the file is back at original_path; the copy inside the
-        # sub-folder created by organize is now a duplicate — delete it.
-        removed_dupes: list[str] = []
-        for parent in original_parents:
-            if not parent.exists():
-                continue
-            restored_here = {n for n in restored_names if (parent / n).exists()}
-            try:
-                for subdir in parent.iterdir():
-                    if not subdir.is_dir():
-                        continue
-                    for f in list(subdir.iterdir()):
-                        if f.is_file() and f.name in restored_here:
-                            try:
-                                f.unlink()
-                                removed_dupes.append(f.name)
-                            except Exception:
-                                pass
-            except Exception:
-                pass
-
-        # Remove sub-directories that are now empty
-        emptied_dirs: list[str] = []
-        for parent in original_parents:
-            if not parent.exists():
-                continue
-            try:
-                for subdir in parent.iterdir():
-                    if subdir.is_dir() and not any(subdir.iterdir()):
-                        shutil.rmtree(str(subdir), ignore_errors=True)
-                        emptied_dirs.append(subdir.name)
-            except Exception:
-                pass
-
-        lines = [
-            f"Undone: {len(restored_names)} file(s) moved back to their "
-            "original location(s)."
-        ]
-        if emptied_dirs:
-            dir_list = ", ".join(emptied_dirs[:5])
-            lines.append(
-                f"Removed {len(emptied_dirs)} empty folder(s): {dir_list}"
-            )
-        if failed_names:
-            lines.append(f"Note: {len(failed_names)} file(s) could not be restored.")
-        return "\n".join(lines)
-
-    def peek_last_batch(self, window_seconds: int = 120) -> list[dict]:
-        """Return metadata for the most recent operation batch without restoring."""
-        snapshots = self._get_snapshot_dirs()
-        if not snapshots:
-            return []
-        try:
-            with open(snapshots[-1] / "meta.json", "r", encoding="utf-8") as f:
-                ref_meta = json.load(f)
-        except Exception:
-            return []
-
-        ref_dt = datetime.fromisoformat(ref_meta["timestamp"])
-        ref_op = ref_meta.get("operation", "")
-
-        batch: list[dict] = []
-        for snap_dir in reversed(snapshots):
-            try:
-                with open(snap_dir / "meta.json", "r", encoding="utf-8") as f:
-                    meta = json.load(f)
-            except Exception:
-                continue
-            snap_dt = datetime.fromisoformat(meta["timestamp"])
-            if (ref_dt - snap_dt).total_seconds() > window_seconds:
-                break
-            if meta.get("operation") != ref_op:
-                continue
-            batch.append(meta)
-        return batch
-
-    def has_snapshots(self) -> bool:
-        return len(self._get_snapshot_dirs()) > 0
-
-    def cleanup_old(self, days: int = 7):
-        """Delete snapshot folders older than N days."""
-        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-        for snap_dir in self._get_snapshot_dirs():
-            meta_file = snap_dir / "meta.json"
-            if meta_file.exists():
+                # Publish a complete copy without replacing a new file at src.
+                import tempfile
+                with tempfile.TemporaryDirectory(dir=src.parent) as stage:
+                    restored = Path(stage) / "original"
+                    shutil.copy2(backup, restored)
+                    move_exclusive(restored, src)
+            meta["state"] = "undone"
+            _save(BACKUP_DIR / ident, meta)
+            owned = meta.get("created_dir_id")
+            if dst and owned and dst.parent.parent == src.parent:
                 try:
-                    with open(meta_file, "r", encoding="utf-8") as f:
-                        meta = json.load(f)
-                    ts = datetime.fromisoformat(meta["timestamp"])
-                    if ts < cutoff:
-                        shutil.rmtree(str(snap_dir), ignore_errors=True)
-                        logger.info("Cleaned old snapshot: %s", snap_dir.name)
-                except Exception:
-                    pass
+                    info = dst.parent.lstat()
+                    if (dst.parent.resolve() == dst.parent and
+                            [info.st_dev, info.st_ino] == owned):
+                        dst.parent.rmdir()  # Only succeeds when still empty.
+                except OSError:
+                    pass  # Non-empty, absent, locked or inaccessible: leave it alone.
+            return f"Restored: {src}"
+        except (ValueError, OSError) as exc:
+            return f"Recovery requires inspection: {exc}"
 
-    def _get_snapshot_dirs(self) -> list[Path]:
-        """Return snapshot dirs sorted by name (oldest first)."""
-        if not BACKUP_DIR.exists():
-            return []
-        dirs = [d for d in BACKUP_DIR.iterdir() if d.is_dir() and (d / "meta.json").exists()]
-        dirs.sort(key=lambda d: d.name)
-        return dirs
+    def rollback_last_batch(self):
+        batch = self.peek_last_batch()
+        return "\n".join(self.rollback_by_id(m["id"]) for m in batch) or "Nothing to undo."
 
-    def _restore(self, snap_dir: Path) -> str:
-        """Restore a snapshot."""
-        meta_file = snap_dir / "meta.json"
-        with open(meta_file, "r", encoding="utf-8") as f:
-            meta = json.load(f)
+    def rollback_last(self):
+        return self.rollback_last_batch()
 
-        original_path = Path(meta["original_path"])
-        backup_src = snap_dir / "original"
-
-        if not backup_src.exists():
-            return f"Snapshot data missing for: {snap_dir.name}"
-
-        try:
-            if meta.get("is_dir"):
-                if original_path.exists():
-                    shutil.rmtree(str(original_path))
-                shutil.copytree(str(backup_src), str(original_path))
-            else:
-                original_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(backup_src), str(original_path))
-
-            shutil.rmtree(str(snap_dir), ignore_errors=True)
-            logger.info("Restored: %s", original_path)
-            return f"Restored: {original_path}"
-        except Exception as e:
-            return f"Rollback failed: {e}"
+    def cleanup_old(self, days=7):
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        for meta in self.list_snapshots():
+            if meta.get("state") == "undone" and datetime.fromisoformat(meta["timestamp"]) < cutoff:
+                shutil.rmtree(BACKUP_DIR / meta["id"])

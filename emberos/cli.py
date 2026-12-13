@@ -570,7 +570,7 @@ def _do_rollback(console, base: str):
             detail = data.get("detail", "Rollback complete.")
             console.print(Panel(
                 f"[{EMBER_SUCCESS}]{detail}[/{EMBER_SUCCESS}]",
-                title=f"[bold {EMBER_SUCCESS}]Rollback Complete[/bold {EMBER_SUCCESS}]",
+                title=f"[bold {EMBER_SUCCESS}]Rollback Preview[/bold {EMBER_SUCCESS}]",
                 border_style=EMBER_SUCCESS,
                 padding=(0, 1),
             ))

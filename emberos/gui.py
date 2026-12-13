@@ -168,10 +168,6 @@ class EmberGUI:
                                    command=self._toggle_theme)
         self.theme_btn.pack(side=tk.LEFT, padx=2)
 
-        self.min_btn = tk.Button(btn_frame, text="\u2014", width=3, bd=0,
-                                 command=lambda: self.root.iconify())
-        self.min_btn.pack(side=tk.LEFT, padx=1)
-
         self.max_btn = tk.Button(btn_frame, text="\u25A1", width=3, bd=0,
                                  command=self._toggle_maximize)
         self.max_btn.pack(side=tk.LEFT, padx=1)
@@ -310,7 +306,7 @@ class EmberGUI:
         for w in (self.title_bar, self.logo_label):
             w.configure(bg=t["bg2"])
         self.logo_label.configure(fg=t["text"])
-        for btn in (self.theme_btn, self.min_btn, self.max_btn):
+        for btn in (self.theme_btn, self.max_btn):
             btn.configure(bg=t["btn_bg"], fg=t["btn_text"], activebackground=t["accent"])
         self.close_btn.configure(bg="#c0392b", fg="#ffffff", activebackground="#e74c3c")
 
@@ -465,6 +461,7 @@ class EmberGUI:
 
         # Build user message with attachments
         if self.attached_files:
+
             file_info = "\n".join(f"[Attached: {Path(f).name}]" for f in self.attached_files)
             user_msg = f"{text}\n{file_info}" if text else file_info
             send_text = text or "Analyze the attached files"
@@ -552,7 +549,7 @@ class EmberGUI:
             resp = requests.post(f"{self.api_base}/control",
                                  json={"action": "rollback"}, timeout=10)
             if resp.status_code == 200:
-                msg = resp.json().get("result", "Rollback complete")
+                msg = resp.json().get("detail", "No recovery details returned")
             else:
                 msg = f"Rollback failed: {resp.text}"
         except Exception as e:

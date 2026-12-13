@@ -9,6 +9,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
+from emberos.known_folders import user_folder
+from emberos.file_intent import organize_request, looks_like_file_action, HELP as FILE_HELP
 from emberos.bitnet_manager import BitNetManager
 from emberos.config import Config, load_config
 from emberos.context import SystemContextMonitor
@@ -64,13 +66,6 @@ _FILE_FIND_KEYWORDS = (
     "find python files", "find all files", "search for files", "find files",
     "look for files", "find files named", "search files named",
 )
-_FILE_ORGANIZE_KEYWORDS = (
-    "organize my downloads", "organize the downloads", "organize downloads",
-    "organize my documents", "organize my desktop", "organize my pictures",
-    "organize folder", "sort files by type", "group files by type",
-    "organize files by type",
-)
-
 _SMART_ORGANIZE_KEYWORDS = (
     "organize by content", "organise by content",
     "group by content", "group similar files", "group similar documents",
@@ -385,7 +380,7 @@ def _parse_file_query(text: str):
     # 5. Build search root
     home = os.path.expanduser("~")
     _folder_map = {
-        "downloads":  os.path.join(home, "Downloads"),
+        "downloads":  user_folder("Downloads"),
         "documents":  os.path.join(home, "Documents"),
         "desktop":    os.path.join(home, "Desktop"),
         "pictures":   os.path.join(home, "Pictures"),
@@ -598,6 +593,15 @@ class EmberAgent:
         if not self.pending_confirmation:
             return None
         lower = user_input.lower().strip()
+        if self.pending_confirmation["action"] == "undo_last" and lower.startswith("undo file"):
+            ids = self.pending_confirmation["params"]["ids"]
+            match = re.fullmatch(r"undo file ([0-9]{1,6})", lower)
+            if not match or not 1 <= int(match.group(1)) <= len(ids):
+                self.pending_confirmation = None
+                return "Invalid file number. Request an undo preview again."
+            selected = ids[int(match.group(1)) - 1]
+            self.pending_confirmation["params"]["ids"] = [selected]
+            return f"Restore selected action {selected}? Type yes or no."
         if lower in _CONFIRM_YES:
             action = self.pending_confirmation
             self.pending_confirmation = None
@@ -615,20 +619,12 @@ class EmberAgent:
         act = action.get("action")
         params = action.get("params", {})
         try:
-            if act == "organize_folder":
-                from use_cases.file_ops import organize_folder_by_type
-                result = organize_folder_by_type(params["folder"], preview_only=False,
-                                                 snapshot_mgr=self.snapshot_mgr)
-                moved = result.get("moved", {})
-                lines = [f"\u2713 Moved {count} {cat}" for cat, count in moved.items()]
-                return "Done!\n" + "\n".join(lines)
-            elif act == "smart_organize":
-                from use_cases.file_ops import smart_organize_folder
-                result = smart_organize_folder(
-                    params["folder"],
-                    llm_client=self.llm,
-                    preview_only=False,
+            if act in ("smart_organize", "organize_folder"):
+                from use_cases.file_ops import execute_move_plan
+                result = execute_move_plan(
+                    params["folder"], params["move_plan"],
                     snapshot_mgr=self.snapshot_mgr,
+                    operation="organize" if act == "organize_folder" else act,
                 )
                 if "error" in result:
                     return result["error"]
@@ -643,12 +639,13 @@ class EmberAgent:
             elif act == "bulk_move":
                 from use_cases.file_ops import move_file
                 results = []
+                job = self.snapshot_mgr.new_job()
                 for src, dst in zip(params["sources"], params["destinations"]):
                     if self.interrupt_flag:
                         self.interrupt_flag = False
                         results.append("Interrupted.")
                         break
-                    results.append(move_file(src, dst, snapshot_mgr=self.snapshot_mgr))
+                    results.append(move_file(src, dst, snapshot_mgr=self.snapshot_mgr, job_id=job))
                 return "\n".join(results)
             elif act == "run_shell":
                 result = self.tools.execute_tool("run_shell", {"cmd": params["cmd"]})
@@ -659,20 +656,21 @@ class EmberAgent:
                 if not paths:
                     return "No files to delete."
                 results = []
+                job = self.snapshot_mgr.new_job()
                 for path in paths:
                     if self.interrupt_flag:
                         self.interrupt_flag = False
                         results.append("Interrupted.")
                         break
                     try:
-                        msg = delete_file(path, snapshot_mgr=self.snapshot_mgr)
+                        msg = delete_file(path, snapshot_mgr=self.snapshot_mgr, job_id=job)
                         results.append(msg)
                     except Exception as e:
                         results.append(f"Failed to delete {path}: {e}")
                 self._ctx["last_files"] = []
                 return "\n".join(results) if results else "No files were deleted."
             elif act == "undo_last":
-                return self.snapshot_mgr.rollback_last_batch()
+                return "\n".join(self.snapshot_mgr.rollback_by_id(i) for i in params["ids"])
             else:
                 return f"Unknown confirmed action: {act}"
         except Exception as e:
@@ -796,6 +794,11 @@ class EmberAgent:
         """Check for special intents and handle them directly. Returns response or None."""
         lower = user_input.lower().strip()
 
+        request = None if re.match(r"^(?:undo|rollback)\b", lower) else organize_request(user_input)
+        if request is not None:
+            folder, by_type = request
+            return self._preview_organize(folder, by_type=by_type) if folder else FILE_HELP
+
         # Identity / self-description
         if any(kw in lower for kw in _IDENTITY_KEYWORDS):
             return self._handle_identity()
@@ -864,11 +867,6 @@ class EmberAgent:
                 return self._handle_task_remove(user_input)
             if first in ("complete", "done", "finish", "mark", "finished", "close"):
                 return self._handle_task_complete(user_input)
-
-        # Folder organization with confirmation
-        file_org = self._handle_file_organize(user_input)
-        if file_org is not None:
-            return file_org
 
         # ── Deterministic ops — run before LLM routing ───────────────────────
         # All of these are pure local operations. Moving them here ensures they
@@ -965,9 +963,11 @@ class EmberAgent:
         # The LLM reads a compact tool manifest and picks the right handler.
         # This replaces the need to keep growing the keyword lists below.
         # If the LLM is unavailable, execution falls through to keyword fallback.
-        manifest_result = self._route_via_manifest(user_input)
-        if manifest_result is not None:
-            return manifest_result
+        local_file_request = looks_like_file_action(user_input)
+        if not local_file_request:
+            manifest_result = self._route_via_manifest(user_input)
+            if manifest_result is not None:
+                return manifest_result
 
         # ── Keyword fallback (when LLM is unavailable) ────────────────────────
         # File summarization ("what's in X.pdf", "summarize report.docx in E:\Quant")
@@ -1111,7 +1111,7 @@ class EmberAgent:
             if result is not None:
                 return result
 
-        return None
+        return FILE_HELP if local_file_request else None
 
     def _store_doc_context(self, file_path: str, summary: str) -> None:
         """Store summary + raw content into conversation context for follow-up doc_qa."""
@@ -1155,7 +1155,7 @@ class EmberAgent:
             folder = self._resolve_folder_from_text(user_input.lower(), user_input)
             home = os.path.expanduser("~")
             search_dirs = [folder] if folder else [
-                os.path.join(home, "Downloads"),
+                user_folder("Downloads"),
                 os.path.join(home, "Documents"),
                 os.path.join(home, "Desktop"),
             ]
@@ -1250,7 +1250,7 @@ class EmberAgent:
         home = os.path.expanduser("~")
         default_roots = [
             os.path.join(home, "Desktop"),
-            os.path.join(home, "Downloads"),
+            user_folder("Downloads"),
             os.path.join(home, "Documents"),
             os.path.join(home, "Pictures"),
             os.path.join(home, "Videos"),
@@ -1348,7 +1348,7 @@ class EmberAgent:
             home = os.path.expanduser("~")
             default_roots = [
                 os.path.join(home, "Desktop"),
-                os.path.join(home, "Downloads"),
+                user_folder("Downloads"),
                 os.path.join(home, "Documents"),
                 home,
             ]
@@ -1609,7 +1609,7 @@ class EmberAgent:
         home = os.path.expanduser("~")
         search_root = None
         for folder_kw, folder_path in [
-            ("downloads", os.path.join(home, "Downloads")),
+            ("downloads", user_folder("Downloads")),
             ("documents", os.path.join(home, "Documents")),
             ("desktop", os.path.join(home, "Desktop")),
             ("pictures", os.path.join(home, "Pictures")),
@@ -1655,57 +1655,6 @@ class EmberAgent:
             lines.append(f"  ... and {len(results) - 20} more")
         return "\n".join(lines)
 
-    def _handle_file_organize(self, user_input: str) -> Optional[str]:
-        """Handle folder organization with preview → confirmation flow."""
-        lower = user_input.lower()
-        if not any(kw in lower for kw in _FILE_ORGANIZE_KEYWORDS):
-            return None
-
-        import os
-        from pathlib import Path
-        home = os.path.expanduser("~")
-        folder = None
-        for folder_kw, folder_path in [
-            ("downloads", os.path.join(home, "Downloads")),
-            ("documents", os.path.join(home, "Documents")),
-            ("desktop", os.path.join(home, "Desktop")),
-            ("pictures", os.path.join(home, "Pictures")),
-        ]:
-            if folder_kw in lower:
-                folder = folder_path
-                break
-
-        if not folder:
-            return None
-
-        from use_cases.file_ops import smart_organize_folder
-        result = smart_organize_folder(folder, llm_client=self.llm, preview_only=True)
-
-        if "error" in result:
-            return result["error"]
-
-        groups = result.get("groups", {})
-        total = result.get("total_files", 0)
-
-        if total == 0:
-            return f"No files to organize in {Path(folder).name}."
-
-        lines = [f"Here's how I'll organize {Path(folder).name} ({total} file(s)):\n"]
-        for group_name, files in groups.items():
-            lines.append(f"  [{group_name}/]  — {len(files)} file(s)")
-            for fname in files[:4]:
-                lines.append(f"      • {fname}")
-            if len(files) > 4:
-                lines.append(f"      ... and {len(files) - 4} more")
-        lines.append("\nShall I proceed? (yes/no)")
-
-        self.pending_confirmation = {
-            "action": "smart_organize",
-            "params": {"folder": folder},
-            "description": f"Organize folder: {Path(folder).name}",
-        }
-        return "\n".join(lines)
-
     def _handle_smart_organize(self, user_input: str) -> str:
         """Organize a folder by content similarity (LLM clusters docs; images by filename)."""
         import os
@@ -1721,33 +1670,30 @@ class EmberAgent:
                 "'group similar files in Downloads'"
             )
 
-        from use_cases.file_ops import smart_organize_folder
-        result = smart_organize_folder(folder, llm_client=self.llm, preview_only=True)
+        return self._preview_organize(folder)
 
+    def _preview_organize(self, folder: str, by_type: bool = False) -> str:
+        from use_cases.file_ops import organize_folder_by_type, smart_organize_folder
+
+        if by_type:
+            result = organize_folder_by_type(folder)
+        else:
+            result = smart_organize_folder(folder, llm_client=self.llm, preview_only=True)
         if "error" in result:
             return result["error"]
 
-        groups = result.get("groups", {})
-        total = result.get("total_files", 0)
+        moves = result["move_plan"]
+        if not moves:
+            return f"No files to organize in {folder}."
 
-        if total == 0:
-            return f"No files to organize in {Path(folder).name}."
-
-        lines = [
-            f"Smart organization preview for {Path(folder).name} ({total} file(s)):\n"
-        ]
-        for group_name, files in groups.items():
-            lines.append(f"  [{group_name}/]  — {len(files)} file(s)")
-            for fname in files[:4]:
-                lines.append(f"      • {fname}")
-            if len(files) > 4:
-                lines.append(f"      ... and {len(files) - 4} more")
-        lines.append("\nType 'yes' to proceed, or 'no' to cancel.")
-
+        lines = [f"Organization preview ({len(moves)} files):"]
+        for move in moves:
+            lines.append(f"  {move['source']} → {move['destination']}")
+        lines.append("Type 'yes' to proceed, or 'no' to cancel.")
         self.pending_confirmation = {
-            "action": "smart_organize",
-            "params": {"folder": folder},
-            "description": f"Smart organize: {folder}",
+            "action": "organize_folder" if by_type else "smart_organize",
+            "params": {"folder": result["folder"], "move_plan": moves},
+            "description": f"Organize: {folder}",
         }
         return "\n".join(lines)
 
@@ -1992,7 +1938,7 @@ class EmberAgent:
                 resolved = candidate
         if not resolved:
             home = os.path.expanduser("~")
-            for root in [os.path.join(home, d) for d in ("Downloads", "Documents", "Desktop")]:
+            for root in [user_folder(d) for d in ("Downloads", "Documents", "Desktop")]:
                 candidate = os.path.join(root, filename)
                 if os.path.exists(candidate):
                     resolved = candidate
@@ -2016,7 +1962,7 @@ class EmberAgent:
                 resolved = candidate
         if not resolved:
             home = os.path.expanduser("~")
-            for root in [os.path.join(home, d) for d in ("Downloads", "Documents", "Desktop")]:
+            for root in [user_folder(d) for d in ("Downloads", "Documents", "Desktop")]:
                 candidate = os.path.join(root, filename)
                 if os.path.exists(candidate):
                     resolved = candidate
@@ -2032,7 +1978,7 @@ class EmberAgent:
         home = os.path.expanduser("~")
         root = None
         for folder_kw, folder_path in [
-            ("downloads", os.path.join(home, "Downloads")),
+            ("downloads", user_folder("Downloads")),
             ("documents", os.path.join(home, "Documents")),
             ("desktop", os.path.join(home, "Desktop")),
         ]:
@@ -2082,7 +2028,7 @@ class EmberAgent:
         home = os.path.expanduser("~")
         root = None
         for folder_kw, folder_path in [
-            ("downloads", os.path.join(home, "Downloads")),
+            ("downloads", user_folder("Downloads")),
             ("documents", os.path.join(home, "Documents")),
             ("desktop", os.path.join(home, "Desktop")),
         ]:
@@ -2111,32 +2057,22 @@ class EmberAgent:
         if not batch:
             return "Nothing to undo — no recent operations found."
 
-        ref_op = batch[0].get("operation", "unknown")
-        op_labels = {
-            "smart_organize": "smart organize",
-            "organize": "organize by type",
-            "delete": "delete",
-            "move": "move",
-            "rename": "rename",
-        }
-        op_label = op_labels.get(ref_op, ref_op)
+        selection = re.fullmatch(r"undo file ([0-9]{1,6})", user_input.strip(), re.I)
+        if user_input.lower().strip().startswith("undo file") and not selection:
+            return "Invalid file number."
+        if selection:
+            index = int(selection.group(1)) - 1
+            if not 0 <= index < len(batch):
+                return "Invalid file number."
+            batch = [batch[index]]
 
-        from pathlib import Path as _P
-        lines = [
-            f"This will undo the last '{op_label}' ({len(batch)} file(s)):",
-        ]
-        for s in batch[:6]:
-            parent = _P(s["original_path"]).parent.name
-            name = _P(s["original_path"]).name
-            lines.append(f"  • {name}  →  {parent}/")
-        if len(batch) > 6:
-            lines.append(f"  ... and {len(batch) - 6} more")
-        lines.append("\nType 'yes' to restore everything, or 'no' to cancel.")
-
+        lines = [f"Undo job {batch[0]['job_id']}:"]
+        for index, entry in enumerate(batch, 1):
+            lines.append(f"{index}. {entry['original_path']} ({entry['state']})")
+        lines.append("Type yes to confirm, no to cancel, or undo file N to select a file.")
         self.pending_confirmation = {
-            "action": "undo_last",
-            "description": f"undo {op_label}",
-            "params": {},
+            "action": "undo_last", "description": "restore selected files",
+            "params": {"ids": [entry["id"] for entry in batch]},
         }
         return "\n".join(lines)
 
@@ -2161,7 +2097,7 @@ class EmberAgent:
                 resolved = candidate
         if not resolved:
             home = os.path.expanduser("~")
-            for root in [os.path.join(home, d) for d in ("Downloads", "Documents", "Desktop")]:
+            for root in [user_folder(d) for d in ("Downloads", "Documents", "Desktop")]:
                 candidate = os.path.join(root, filename)
                 if os.path.exists(candidate):
                     resolved = candidate
@@ -2292,7 +2228,7 @@ class EmberAgent:
                 resolved = candidate
         if not resolved:
             home = os.path.expanduser("~")
-            for root in [os.path.join(home, d) for d in ("Downloads", "Documents", "Desktop")]:
+            for root in [user_folder(d) for d in ("Downloads", "Documents", "Desktop")]:
                 candidate = os.path.join(root, filename)
                 if os.path.exists(candidate):
                     resolved = candidate
@@ -2336,7 +2272,7 @@ class EmberAgent:
 
         home = os.path.expanduser("~")
         _KNOWN = [
-            ("downloads",  os.path.join(home, "Downloads")),
+            ("downloads",  user_folder("Downloads")),
             ("documents",  os.path.join(home, "Documents")),
             ("desktop",    os.path.join(home, "Desktop")),
             ("pictures",   os.path.join(home, "Pictures")),
@@ -2594,7 +2530,7 @@ class EmberAgent:
         home = os.path.expanduser("~")
         dir_map = {
             "desktop":   os.path.join(home, "Desktop"),
-            "downloads": os.path.join(home, "Downloads"),
+            "downloads": user_folder("Downloads"),
             "documents": os.path.join(home, "Documents"),
         }
         save_dir = dir_map.get(raw_dir.lower())
@@ -2984,7 +2920,7 @@ class EmberAgent:
         import os
         home = os.path.expanduser("~")
         for kw, path in [
-            ("downloads",  os.path.join(home, "Downloads")),
+            ("downloads",  user_folder("Downloads")),
             ("documents",  os.path.join(home, "Documents")),
             ("desktop",    os.path.join(home, "Desktop")),
         ]:
@@ -3223,12 +3159,9 @@ class EmberAgent:
             elif tool_name == "organize_folder":
                 if not params.get("preview_only", True):
                     folder = params.get("folder", "")
-                    self.pending_confirmation = {
-                        "action": "organize_folder",
-                        "params": params,
-                        "description": f"Organize folder: {folder}",
-                    }
-                    return f"About to organize `{folder}` by file type into subfolders.\nProceed? (yes/no)"
+                    if not folder or not os.path.isdir(folder):
+                        return "Please specify an existing folder to organize."
+                    return self._preview_organize(folder, by_type=True)
 
         return None
 

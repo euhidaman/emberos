@@ -856,12 +856,14 @@ def _tool_find_files(query: str = "", search_root: str = None,
 
 def _tool_organize_folder(folder: str, preview_only: bool = True) -> dict:
     from use_cases.file_ops import organize_folder_by_type
-    return organize_folder_by_type(folder, preview_only=bool(preview_only))
+    from emberos.snapshot import SnapshotManager
+    return organize_folder_by_type(folder, preview_only=bool(preview_only), snapshot_mgr=SnapshotManager())
 
 
 def _tool_move_file(src: str, dst: str) -> str:
     from use_cases.file_ops import move_file
-    return move_file(src, dst)
+    from emberos.snapshot import SnapshotManager
+    return move_file(src, dst, SnapshotManager())
 
 
 def _tool_copy_file(src: str, dst: str) -> str:
@@ -871,12 +873,14 @@ def _tool_copy_file(src: str, dst: str) -> str:
 
 def _tool_rename_file(path: str, new_name: str) -> str:
     from use_cases.file_ops import rename_file
-    return rename_file(path, new_name)
+    from emberos.snapshot import SnapshotManager
+    return rename_file(path, new_name, SnapshotManager())
 
 
 def _tool_delete_file(path: str) -> str:
     from use_cases.file_ops import delete_file
-    return delete_file(path)
+    from emberos.snapshot import SnapshotManager
+    return delete_file(path, SnapshotManager())
 
 
 def _tool_get_file_info(path: str) -> dict:

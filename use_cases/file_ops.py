@@ -7,7 +7,7 @@ import shutil
 import tarfile
 import zipfile
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 logger = logging.getLogger("emberos.use_cases.file_ops")
 
@@ -21,6 +21,7 @@ _FILE_CATEGORIES = {
     "PDFs": {".pdf"},
     "Images": {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp", ".tiff"},
     "Documents": {".doc", ".docx", ".txt", ".md", ".odt", ".rtf"},
+    "Presentations": {".ppt", ".pptx", ".pptm", ".odp"},
     "Spreadsheets": {".xls", ".xlsx", ".csv", ".ods"},
     "Videos": {".mp4", ".mkv", ".avi", ".mov", ".wmv"},
     "Audio": {".mp3", ".wav", ".flac", ".aac", ".ogg"},
@@ -136,13 +137,18 @@ def create_directory(path: str) -> str:
     return f"Directory created: {p.resolve()}"
 
 
-def move_file(src: str, dst: str, snapshot_mgr=None) -> str:
+def move_file(src: str, dst: str, snapshot_mgr=None, job_id=None) -> str:
     s = Path(src)
     if not s.exists():
         return f"Source not found: {src}"
     if snapshot_mgr:
-        snapshot_mgr.snapshot_file(src, "move")
-    shutil.move(str(s), dst)
+        target = Path(dst) / s.name if Path(dst).is_dir() else Path(dst)
+        ident = snapshot_mgr.snapshot_file(src, "move", target, job_id)
+        from emberos.snapshot import move_exclusive
+        move_exclusive(s, target)
+        snapshot_mgr.commit(ident)
+    else:
+        shutil.move(str(s), dst)
     return f"Moved: {src} → {dst}"
 
 
@@ -162,30 +168,36 @@ def rename_file(path: str, new_name: str, snapshot_mgr=None) -> str:
     p = Path(path)
     if not p.exists():
         return f"Not found: {path}"
-    if snapshot_mgr:
-        snapshot_mgr.snapshot_file(path, "rename")
     new_path = p.parent / new_name
-    p.rename(new_path)
+    if snapshot_mgr:
+        from emberos.snapshot import move_exclusive
+        ident = snapshot_mgr.snapshot_file(path, "rename", new_path)
+        move_exclusive(p, new_path)
+        snapshot_mgr.commit(ident)
+    else:
+        p.rename(new_path)
     return f"Renamed: {p.name} → {new_name}"
 
 
-def delete_file(path: str, snapshot_mgr=None) -> str:
+def delete_file(path: str, snapshot_mgr=None, job_id=None) -> str:
     p = Path(path)
     if not p.exists():
         return f"Not found: {path}"
     if snapshot_mgr:
-        snapshot_mgr.snapshot_file(path, "delete")
+        ident = snapshot_mgr.snapshot_file(path, "delete", job_id=job_id)
     if p.is_dir():
         shutil.rmtree(str(p))
         return f"Deleted directory: {path}"
     else:
         os.remove(str(p))
+        if snapshot_mgr:
+            snapshot_mgr.commit(ident)
         return f"Deleted: {path}"
 
 
 def organize_folder_by_type(folder: str, preview_only: bool = True,
                             snapshot_mgr=None) -> dict:
-    root = Path(folder)
+    root = Path(folder).resolve()
     if not root.exists() or not root.is_dir():
         return {"error": f"Not a directory: {folder}"}
 
@@ -203,22 +215,11 @@ def organize_folder_by_type(folder: str, preview_only: bool = True,
 
     summary = {cat: len(files) for cat, files in groups.items()}
 
-    if preview_only:
-        return {"preview": summary, "total_files": sum(summary.values())}
-
-    moved = {}
-    for category, files in groups.items():
-        cat_dir = root / category
-        cat_dir.mkdir(exist_ok=True)
-        count = 0
-        for f in files:
-            dst = cat_dir / f.name
-            if snapshot_mgr:
-                snapshot_mgr.snapshot_file(str(f), "organize")
-            shutil.move(str(f), str(dst))
-            count += 1
-        moved[category] = count
-    return {"moved": moved, "total_moved": sum(moved.values())}
+    result = _plan_groups(root, groups)
+    if preview_only or "error" in result:
+        result["preview"] = summary
+        return result
+    return execute_move_plan(str(root), result["move_plan"], snapshot_mgr, "organize")
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +374,7 @@ def smart_organize_folder(folder: str, llm_client=None,
     On error:
         {"error": str}
     """
-    root = Path(folder)
+    root = Path(folder).resolve()
     if not root.exists() or not root.is_dir():
         return {"error": f"Not a directory: {folder}"}
 
@@ -424,28 +425,100 @@ def smart_organize_folder(folder: str, llm_client=None,
                 break
         groups.setdefault(cat, []).append(f)
 
-    if preview_only:
-        return {
-            "groups": {name: [f.name for f in files] for name, files in groups.items()},
-            "total_files": sum(len(v) for v in groups.values()),
-        }
+    result = _plan_groups(root, groups)
+    if preview_only or "error" in result:
+        return result
+    return execute_move_plan(str(root), result["move_plan"], snapshot_mgr)
 
-    # Execute moves
-    moved: dict = {}
-    for folder_name, files in groups.items():
-        target = root / folder_name
-        target.mkdir(exist_ok=True)
-        count = 0
-        for f in files:
-            dst = target / f.name
-            if dst.exists():
-                dst = target / f"{f.stem}_1{f.suffix}"
+
+def _plan_groups(root, groups):
+    moves = []
+    destinations = set()
+    try:
+        for group, files in groups.items():
+            if (not group or group.endswith((" ", ".")) or PureWindowsPath(group).is_reserved()
+                    or any(ord(c) < 32 or c in '<>:"/\\|?*' for c in group)):
+                raise ValueError(f"Invalid destination folder: {group!r}")
+            for source in files:
+                destination = root / group / source.name
+                suffix = 0
+                while destination in destinations or os.path.lexists(destination):
+                    suffix += 1
+                    destination = root / group / f"{source.stem}_{suffix}{source.suffix}"
+                info = source.stat()
+                move = {
+                    "source": str(source), "destination": str(destination),
+                    "size": info.st_size, "mtime_ns": info.st_mtime_ns,
+                }
+                _validate_move(root, move)
+                destinations.add(destination)
+                moves.append(move)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {"error": f"Cannot prepare preview: {exc}"}
+
+    return {
+        "folder": str(root), "move_plan": moves,
+        "groups": {name: [f.name for f in files] for name, files in groups.items()},
+        "total_files": len(moves),
+    }
+
+
+def _validate_move(root: Path, move: dict) -> None:
+    source = Path(move["source"])
+    destination = Path(move["destination"])
+    if (source.parent != root or destination.parent.parent != root
+            or source.resolve(strict=True) != source or destination.resolve() != destination):
+        raise ValueError("A planned path is outside the selected folder or redirected.")
+    info = source.stat()
+    if (not source.is_file() or info.st_size != move["size"]
+            or info.st_mtime_ns != move["mtime_ns"]):
+        raise ValueError(f"Source changed: {source}")
+    if destination.parent.exists() and not destination.parent.is_dir():
+        raise ValueError(f"Destination folder unavailable: {destination.parent}")
+    if os.path.lexists(destination):
+        raise FileExistsError(f"Destination already exists: {destination}")
+
+
+def execute_move_plan(folder: str, moves: list[dict], snapshot_mgr=None, operation="smart_organize") -> dict:
+    """Preflight the whole approved list, then move only its entries."""
+    root = Path(folder)
+    job = snapshot_mgr.new_job() if snapshot_mgr else None
+    moved = {}
+    created_dirs = {}
+    try:
+        for move in moves:
+            _validate_move(root, move)
+
+        for move in moves:
+            source = Path(move["source"])
+            destination = Path(move["destination"])
+            _validate_move(root, move)
+            parent = destination.parent
+            try:
+                parent.mkdir()
+            except FileExistsError:
+                pass
+            else:
+                info = parent.stat()
+                if info.st_ino:
+                    created_dirs[parent] = [info.st_dev, info.st_ino]
             if snapshot_mgr:
-                snapshot_mgr.snapshot_file(str(f), "smart_organize")
-            shutil.move(str(f), str(dst))
-            count += 1
-        moved[folder_name] = count
-
+                ident = snapshot_mgr.snapshot_file(str(source), operation, destination, job,
+                                                   created_dir_id=created_dirs.get(parent))
+            _validate_move(root, move)
+            if os.name == "nt":
+                source.rename(destination)  # Windows rename refuses existing destinations.
+            else:
+                os.link(source, destination)
+                source.unlink()
+            if snapshot_mgr:
+                snapshot_mgr.commit(ident)
+            group = destination.parent.name
+            moved[group] = moved.get(group, 0) + 1
+    except (OSError, ValueError, RuntimeError) as exc:
+        count = sum(moved.values())
+        return {"error": f"Stopped after {count} moves: {exc}. Request a new preview.",
+                "moved": moved, "total_moved": count}
     return {"moved": moved, "total_moved": sum(moved.values())}
 
 
@@ -497,34 +570,25 @@ def compress_to_zip(sources: list[str], dst: str = None) -> str:
         return f"Compression failed: {e}"
 
 
+ARCHIVE_EXTRACTION_ENABLED = False
+
+
 def extract_archive(src: str, dst: str = None) -> str:
     """Extract a .zip or .tar/.tar.gz/.tar.bz2 archive."""
     p = Path(src)
     if not p.exists():
         return f"File not found: {src}"
 
-    out_dir = Path(dst) if dst else p.parent / p.stem
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if not ARCHIVE_EXTRACTION_ENABLED:
+        return "Archive extraction is disabled pending Windows validation."
+    from use_cases.archive_extract import unpack
 
+    out_dir = Path(dst) if dst else p.parent / p.stem
     try:
-        ext = p.suffix.lower()
-        name_lower = p.name.lower()
-        if ext == ".zip":
-            with zipfile.ZipFile(str(p), "r") as zf:
-                zf.extractall(str(out_dir))
-        elif ext in (".tar",) or name_lower.endswith((".tar.gz", ".tgz", ".tar.bz2")):
-            mode = "r:*"
-            with tarfile.open(str(p), mode) as tf:
-                tf.extractall(str(out_dir))
-        elif ext in (".gz", ".bz2"):
-            mode = f"r:{ext.lstrip('.')}"
-            with tarfile.open(str(p), mode) as tf:
-                tf.extractall(str(out_dir))
-        else:
-            return f"Unsupported archive format: {ext}"
-        return f"Extracted to: {out_dir}"
-    except Exception as e:
-        return f"Extraction failed: {e}"
+        unpack(p, out_dir)
+    except Exception as exc:
+        return f"Extraction stopped: {exc}"
+    return f"Extracted to: {out_dir}"
 
 
 def list_archive_contents(src: str) -> str:
@@ -610,32 +674,51 @@ def find_old_files(root: str = None, older_than_days: int = 365,
 
 
 def find_duplicate_files(root: str = None, limit: int = 50) -> dict:
-    """Find duplicate files (same content) using MD5 hashing."""
+    """Find equal-sized files with matching full SHA-256 digests."""
     search_root = Path(root) if root else Path.home()
-    hashes: dict[str, list[str]] = {}
+    by_size = {}
+    hashes = {}
+    sizes = {}
     count = 0
-    try:
-        for p in search_root.rglob("*"):
-            if not p.is_file():
-                continue
+    for directory, _, names in os.walk(search_root):
+        for name in names:
+            path = Path(directory) / name
             try:
-                h = hashlib.md5(p.read_bytes()).hexdigest()
-                hashes.setdefault(h, []).append(str(p))
-                count += 1
-                if count >= 2000:
-                    break
-            except (OSError, PermissionError):
+                if path.is_file():
+                    by_size.setdefault(path.stat().st_size, []).append(path)
+                    count += 1
+            except OSError:
                 continue
-    except PermissionError:
-        pass
+            if count >= 2000:
+                break
+        if count >= 2000:
+            break
+    for size, paths in by_size.items():
+        if len(paths) < 2:
+            continue
+        for path in paths:
+            digest = hashlib.sha256()
+            try:
+                with path.open("rb") as reader:
+                    before = os.fstat(reader.fileno())
+                    if before.st_size != size:
+                        continue
+                    for block in iter(lambda: reader.read(1024 * 1024), b""):
+                        digest.update(block)
+                    after = path.stat()
+                    if not os.path.samestat(before, after) or (
+                        after.st_size, after.st_mtime_ns
+                    ) != (size, before.st_mtime_ns):
+                        continue
+            except OSError:
+                continue
+            key = digest.hexdigest()
+            hashes.setdefault(key, []).append(str(path))
+            sizes[key] = size
     duplicates = {h: paths for h, paths in hashes.items() if len(paths) > 1}
     # Return up to `limit` groups
     subset = dict(list(duplicates.items())[:limit])
-    total_wasted = sum(
-        Path(paths[0]).stat().st_size * (len(paths) - 1)
-        for paths in subset.values()
-        if Path(paths[0]).exists()
-    )
+    total_wasted = sum(sizes[key] * (len(paths) - 1) for key, paths in subset.items())
     return {
         "duplicate_groups": len(duplicates),
         "shown": len(subset),
