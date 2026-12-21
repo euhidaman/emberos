@@ -6,7 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from emberos.config import ROOT_DIR, load_config, save_hardware, Config
+from emberos.config import available_cpus, load_config, save_hardware, Config
 
 
 @dataclass
@@ -32,9 +32,12 @@ def detect_cpu() -> dict:
     else:
         cpu_arch = arch
 
-    cpu_cores = os.cpu_count() or 4
-    # Physical cores estimate (logical / 2 for hyper-threaded)
-    physical = cpu_cores // 2 if cpu_cores > 1 else 1
+    cpu_cores = available_cpus()
+    try:
+        import psutil
+        physical = psutil.cpu_count(logical=False) or 0
+    except (ImportError, OSError):
+        physical = 0  # Unknown. Do not estimate physical cores from SMT.
 
     return {
         "cpu_arch": cpu_arch,
@@ -49,6 +52,11 @@ def detect_ram() -> float:
         import psutil
         return round(psutil.virtual_memory().total / (1024 ** 3), 1)
     except ImportError:
+        if os.name != "nt":
+            try:
+                return round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / (1024 ** 3), 1)
+            except (AttributeError, OSError, ValueError):
+                return 0.0
         # Fallback via wmic
         try:
             result = subprocess.run(
@@ -126,7 +134,7 @@ def detect_hardware() -> HardwareProfile:
     nvidia = detect_nvidia_gpu()
 
     gpu_mode = "cpu"
-    if nvidia["gpu_available"]:
+    if os.environ.get("EMBEROS_ENABLE_CUDA") == "1" and nvidia["gpu_available"]:
         cuda_ver = nvidia["cuda_version"]
         if cuda_ver:
             try:
@@ -151,7 +159,7 @@ def detect_hardware() -> HardwareProfile:
     )
 
 
-def write_hardware_config(profile: HardwareProfile) -> None:
+def write_hardware_config(profile: HardwareProfile) -> Config:
     """Write hardware profile into the config system."""
     cfg = load_config()
     cfg.cpu_arch = profile.cpu_arch
@@ -166,7 +174,8 @@ def write_hardware_config(profile: HardwareProfile) -> None:
 
     quant_type = "tl1" if profile.cpu_arch == "arm64" else "i2_s"
     cfg.quant_type = quant_type
-    cfg.gpu_layers = 99 if profile.gpu_mode == "cuda" else 0
+    if profile.gpu_mode != "cuda":
+        cfg.gpu_layers = 0
 
     save_hardware(cfg)
     return cfg

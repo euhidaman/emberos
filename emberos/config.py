@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Optional
@@ -31,7 +32,7 @@ class Config:
     temperature: float = 0.7
     max_tokens: int = 512
     system_prompt: str = (
-        "You are EmberOS, an AI agent layer running on this Windows machine. "
+        "You are EmberOS, an AI agent layer running on this computer. "
         "You can observe system context (active window, clipboard), execute tools, "
         "manage files, run shell commands, and assist the user with any task. "
         "Be concise, practical, and proactive."
@@ -98,14 +99,21 @@ class Config:
         return self.resolve_path(self.log_file)
 
 
+def available_cpus() -> int:
+    """Use the CPU set that the OS permits for this process."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        counter = getattr(os, "process_cpu_count", os.cpu_count)
+        return counter() or 1
+
+
 def load_config() -> Config:
     """Load config from default.json, emberos.toml, and hardware.json, merging them."""
     cfg = Config()
 
     # Auto-detect threads
-    cpu_count = os.cpu_count() or 4
-    cfg.threads = cpu_count
-    cfg.cpu_threads = cpu_count
+    cpu_count = available_cpus()
 
     default_path = ROOT_DIR / "config" / "default.json"
     if default_path.exists():
@@ -124,11 +132,20 @@ def load_config() -> Config:
     if hardware_path.exists():
         with open(hardware_path, "r", encoding="utf-8") as f:
             hw = json.load(f)
-        _apply_dict(cfg, hw)
+        # A saved inventory must never override executable or inference settings.
+        _apply_dict(cfg, {k: hw[k] for k in ("cpu_cores", "ram_gb") if k in hw})
 
-    # Re-resolve auto threads
-    if cfg.threads == 0:
-        cfg.threads = cpu_count
+    cfg.cpu_arch = platform.machine().lower()
+    cfg.cpu_threads = cpu_count
+    if not isinstance(cfg.threads, int) or cfg.threads < 1:
+        cfg.threads = max(1, cpu_count - 1)
+    cfg.threads = min(cfg.threads, cpu_count)
+    # Legacy installers selected CUDA automatically. Require explicit runtime
+    # opt-in to use a CUDA build; ordinary startup needs no GPU driver.
+    if (os.environ.get("EMBEROS_ENABLE_CUDA") != "1" or cfg.gpu_mode != "cuda"
+            or not isinstance(cfg.gpu_layers, int) or cfg.gpu_layers <= 0):
+        cfg.gpu_mode = "cpu"
+        cfg.gpu_layers = 0
 
     return cfg
 

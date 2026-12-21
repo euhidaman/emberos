@@ -24,7 +24,7 @@
           <Viewbox Width="24" Height="28" Margin="0,0,10,0">
             <Canvas Width="24" Height="28">
               <Path Fill="{StaticResource Accent}" Data="M12,0 Q12,8 5,13 Q0,20 9,27 Q6,21 13,16 Q19,11 12,0Z"/>
-              <Path Fill="{StaticResource Apricot}" Data="M19,9 Q21,14 15,19 Q11,22 13,28 Q26,24 19,9Z"/>
+              <Path Fill="{StaticResource SkyBlue}" Data="M19,9 Q21,14 15,19 Q11,22 13,28 Q26,24 19,9Z"/>
             </Canvas>
           </Viewbox>
           <TextBlock Text="EmberOS" FontWeight="SemiBold" FontSize="19" VerticalAlignment="Center"/>

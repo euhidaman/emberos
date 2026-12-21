@@ -70,7 +70,9 @@ if ([System.Environment]::Is64BitOperatingSystem) {
     if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { $cpuArch = "arm64" }
 }
 
-$cpuCountObj = Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfLogicalProcessors -Sum
+$processors = Get-CimInstance Win32_Processor
+$physicalCores = ($processors | Measure-Object -Property NumberOfCores -Sum).Sum
+$cpuCountObj = $processors | Measure-Object -Property NumberOfLogicalProcessors -Sum
 $cpuCount = [int]$cpuCountObj.Sum
 if (-not $cpuCount) { $cpuCount = [int]$env:NUMBER_OF_PROCESSORS }
 
@@ -85,7 +87,7 @@ $gpuName    = ""
 $gpuVram    = 0
 $cudaVersion = ""
 
-if (-not $CpuOnly) {
+if (-not $CpuOnly -and $env:EMBEROS_ENABLE_CUDA -eq "1") {
     try {
         $nvsmiOut = & nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null
         if ($LASTEXITCODE -eq 0 -and $nvsmiOut) {
@@ -110,14 +112,14 @@ if (-not $CpuOnly) {
 }
 
 $gpuLayersVal = 0
-if ($gpuMode -eq "cuda") { $gpuLayersVal = 99 }
+if ($gpuMode -eq "cuda" -and $env:EMBEROS_GPU_LAYERS) { $gpuLayersVal = [Math]::Max(0, [int]$env:EMBEROS_GPU_LAYERS) }
 
 $ramObj = Get-CimInstance Win32_ComputerSystem
 $ramGb  = [math]::Round($ramObj.TotalPhysicalMemory / 1GB, 1)
 
 $hardwareData = [ordered]@{
     cpu_arch      = $cpuArch
-    cpu_cores     = [int]($cpuCount / 2)
+    cpu_cores     = [int]$physicalCores
     cpu_threads   = [int]$cpuCount
     ram_gb        = $ramGb
     gpu_available = ($gpuMode -eq "cuda")
@@ -394,7 +396,7 @@ Write-Host "[7/7] Finalizing configuration..." -ForegroundColor Yellow
 $cfgPath = "$ROOT\config\default.json"
 $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
 $cfg.model_path = "models/BitNet-b1.58-2B-4T/ggml-model-$quantType.gguf"
-$cfg.threads    = [int]$cpuCount
+$cfg.threads    = 'auto'
 $cfg.gpu_mode   = $gpuMode
 $cfg.quant_type = $quantType
 $cfg.gpu_layers = $gpuLayersVal

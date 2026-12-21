@@ -31,3 +31,6 @@ build/
 # .NET SDK build output
 desktop/bin/
 desktop/obj/
+
+# Local measurements belong to this installation.
+/config/hardware.json

@@ -424,10 +424,18 @@ class EmberAgent:
         self.tools = ToolRegistry()
         self.session_id = str(uuid.uuid4())
         self.conv_store = ConversationStore(str(self.config.abs_memory_db_path))
-        self.vector_store = VectorStore(
-            str(self.config.abs_vector_store_path),
-            cache_dir=str(self.config.abs_sentence_transformer_cache),
-        )
+        self.vector_store = None
+        embedding_path = os.environ.get("EMBEROS_EMBEDDING_PATH")
+        if embedding_path and os.path.isdir(embedding_path):
+            try:
+                self.vector_store = VectorStore(
+                    str(self.config.abs_vector_store_path),
+                    cache_dir=str(self.config.abs_sentence_transformer_cache),
+                    model_path=os.path.abspath(embedding_path),
+                )
+            except Exception as error:
+                logger.warning("Local embeddings unavailable (%s). SQLite remains active.",
+                               type(error).__name__)
         self.ctx_manager = ContextWindowManager(self.config)
         self.ctx_manager.bind_stores(self.conv_store, self.vector_store)
         self.context_monitor = SystemContextMonitor()
@@ -483,7 +491,7 @@ class EmberAgent:
             + ", ".join(tool_signatures)
         )
 
-        if any(kw in user_input.lower() for kw in _RECALL_KEYWORDS):
+        if self.vector_store is not None and any(kw in user_input.lower() for kw in _RECALL_KEYWORDS):
             try:
                 past_hits = self.vector_store.search(user_input, top_k=2)
                 if past_hits:
@@ -539,8 +547,8 @@ class EmberAgent:
                 logger.info("Agent fully started")
             else:
                 logger.error("BitNet server failed to start")
-        except FileNotFoundError as e:
-            logger.warning("BitNet binary not found — agent running without local LLM: %s", e)
+        except OSError as e:
+            logger.warning("Local inference unavailable. Direct commands remain active: %s", e)
 
     def _warmup_llm(self) -> None:
         """Send a trivial request to prime the model's KV cache.
@@ -3298,14 +3306,15 @@ class EmberAgent:
         row_id_assistant = self.conv_store.add(
             self.session_id, "assistant", response, tool_calls=tool_calls_json,
         )
-        self.vector_store.add(
-            str(row_id_user), user_input,
-            {"session_id": self.session_id, "role": "user", "timestamp": timestamp},
-        )
-        self.vector_store.add(
-            str(row_id_assistant), response,
-            {"session_id": self.session_id, "role": "assistant", "timestamp": timestamp},
-        )
+        if self.vector_store is not None:
+            self.vector_store.add(
+                str(row_id_user), user_input,
+                {"session_id": self.session_id, "role": "user", "timestamp": timestamp},
+            )
+            self.vector_store.add(
+                str(row_id_assistant), response,
+                {"session_id": self.session_id, "role": "assistant", "timestamp": timestamp},
+            )
         self.conv_store.enforce_max(self.config.max_total_conversations)
         threading.Thread(
             target=self.ctx_manager.maybe_trigger_summarization,

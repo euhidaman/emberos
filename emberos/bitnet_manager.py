@@ -43,25 +43,34 @@ class BitNetManager:
 
     @property
     def server_binary(self) -> Path:
-        # Primary: pre-copied binary
-        primary = ROOT_DIR / "bitnet" / "llama-server.exe"
-        if primary.exists():
-            return primary
-        # Fallback: build output (Windows multi-config puts binaries in Release/)
-        for subpath in [
-            "bitnet/src/build/bin/Release/llama-server.exe",
-            "bitnet/src/build/bin/llama-server.exe",
-        ]:
-            p = ROOT_DIR / subpath
-            if p.exists():
-                return p
-        return primary  # Return primary path even if missing (error handled at start)
+        name = "llama-server.exe" if os.name == "nt" else "llama-server"
+        local = ROOT_DIR / "bitnet"
+        build = local / "src" / "build" / "bin"
+        for directory in (local, build / "Release", build):
+            binary = directory / name
+            if binary.is_file() and os.access(binary, os.X_OK):
+                return binary
+        return local / name
 
     @property
     def server_port(self) -> int:
         return self._server_port
 
-    def start_server(self) -> subprocess.Popen:
+    def _use_cpu(self) -> None:
+        self.config.gpu_mode = "cpu"
+        self.config.gpu_layers = 0
+        logger.warning("The optional accelerator failed. Retry the model on the CPU.")
+
+    def start_server(self) -> Optional[subprocess.Popen]:
+        try:
+            return self._launch()
+        except OSError:
+            if self.config.gpu_mode != "cuda":
+                raise
+            self._use_cpu()
+            return self._launch()
+
+    def _launch(self) -> Optional[subprocess.Popen]:
         """Start the BitNet inference server as a subprocess."""
         # If a server is already answering on the configured port, reuse it
         _sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -87,7 +96,7 @@ class BitNetManager:
                 pass  # Not a live BitNet; fall through to normal startup
 
         binary = self.server_binary
-        if not binary.exists():
+        if not binary.is_file() or not os.access(binary, os.X_OK):
             raise FileNotFoundError(f"BitNet server binary not found at {binary}")
 
         model_path = self.config.abs_model_path
@@ -116,7 +125,7 @@ class BitNetManager:
             "--port", str(self._server_port),
             "--ctx-size", str(self.config.context_size),
             "--threads", str(self.config.threads),
-            "--n-gpu-layers", str(self.config.gpu_layers),
+            "--n-gpu-layers", str(self.config.gpu_layers if self.config.gpu_mode == "cuda" else 0),
         ]
 
         logger.info("Starting BitNet server: %s", " ".join(cmd))
@@ -128,14 +137,28 @@ class BitNetManager:
                 stdout=lf,
                 stderr=subprocess.STDOUT,
                 cwd=str(ROOT_DIR),
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
 
         logger.info("BitNet server started with PID %d", self._proc.pid)
         return self._proc
 
     def wait_for_server(self, timeout: int = 60) -> bool:
-        """Poll the server health endpoint until ready or timeout."""
+        """Try the CPU once if the optional accelerated server cannot start."""
+        if self._wait(timeout):
+            return True
+        if self.config.gpu_mode != "cuda" or self._proc is None:
+            return False
+        self.stop_server()
+        self._use_cpu()
+        try:
+            self._launch()
+        except OSError:
+            logger.exception("CPU model startup failed.")
+            return False
+        return self._wait(timeout)
+
+    def _wait(self, timeout: int) -> bool:
         import requests
 
         url = f"http://{self.config.server_host}:{self._server_port}/health"

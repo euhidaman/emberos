@@ -3,11 +3,11 @@
     "server_host":  "127.0.0.1",
     "server_port":  8765,
     "context_size":  4096,
-    "threads":  8,
-    "gpu_layers":  99,
+    "threads":  "auto",
+    "gpu_layers":  0,
     "temperature":  0.7,
     "max_tokens":  512,
-    "system_prompt":  "You are EmberOS, an AI agent layer running on this Windows machine. You can observe system context (active window, clipboard), execute tools, manage files, run shell commands, and assist the user with any task. Be concise, practical, and proactive.",
+    "system_prompt":  "You are EmberOS, an AI agent layer running on this computer. You can observe system context (active window, clipboard), execute tools, manage files, run shell commands, and assist the user with any task. Be concise, practical, and proactive.",
     "memory_db_path":  "data/ember.db",
     "vector_store_path":  "data/vectors",
     "sentence_transformer_cache":  "data/models/sentence_transformer",
@@ -18,7 +18,7 @@
     "log_file":  "logs/emberos.log",
     "service_name":  "EmberOSAgent",
     "tray_autostart":  true,
-    "gpu_mode":  "cuda",
+    "gpu_mode":  "cpu",
     "quant_type":  "i2_s",
     "agent_api_port":  8766
 }

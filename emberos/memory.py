@@ -131,7 +131,7 @@ class ConversationStore:
 class VectorStore:
     """ChromaDB-backed semantic search over past conversations."""
 
-    def __init__(self, vector_path: str, cache_dir: str = "data/models/sentence_transformer"):
+    def __init__(self, vector_path: str, cache_dir: str = "data/models/sentence_transformer", *, model_path: str):
         path = Path(vector_path)
         path.mkdir(parents=True, exist_ok=True)
         cache = Path(cache_dir)
@@ -141,7 +141,7 @@ class VectorStore:
         from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
 
         os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", str(cache))
-        self._ef = SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")
+        self._ef = SentenceTransformerEmbeddingFunction(model_name=model_path, device="cpu")
         self._client = chromadb.PersistentClient(path=str(path))
         self._collection = self._client.get_or_create_collection(
             name="ember_conversations",
@@ -194,7 +194,7 @@ class ContextWindowManager:
         self.conv_store: Optional[ConversationStore] = None
         self.vector_store: Optional[VectorStore] = None
 
-    def bind_stores(self, conv_store: ConversationStore, vector_store: VectorStore):
+    def bind_stores(self, conv_store: ConversationStore, vector_store: Optional[VectorStore]):
         self.conv_store = conv_store
         self.vector_store = vector_store
 
