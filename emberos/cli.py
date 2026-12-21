@@ -55,9 +55,9 @@ def _service_name() -> str:
     return "EmberOSAgent"
 
 
-def _control_action(action: str, base: str) -> dict:
+def _control_action(action: str, base: str, request_id=None) -> dict:
     try:
-        resp = requests.post(f"{base}/control", json={"action": action}, timeout=30)
+        resp = requests.post(f"{base}/control", json={"action": action, "request_id": request_id}, timeout=30)
         return resp.json() if resp.status_code == 200 else {"error": resp.text}
     except requests.ConnectionError:
         return {"error": "Cannot connect to EmberOS service."}
@@ -105,6 +105,17 @@ def status():
     from rich.console import Console
     console = Console()
     _show_status(console, _api_base())
+
+
+@cli.command("task-control")
+@click.argument("action", type=click.Choice(["pause", "resume", "interrupt"]))
+@click.argument("request_id")
+def task_control(action, request_id):
+    """Control the task ID from the status command."""
+    result = _control_action(action, _api_base(), request_id)
+    if "error" in result:
+        raise click.ClickException(result["error"])
+    click.echo(result["status"])
 
 
 @cli.command("query")
@@ -363,6 +374,8 @@ def _show_status(console, base: str):
             _row(t, "Runtime server", runtime, ok=(runtime == "running"))
             _row(t, "GPU mode",       d.get("gpu_mode", "?"))
             _row(t, "Model",          d.get("model", "?"))
+            _row(t, "Task state",     d.get("task_state", "?"))
+            _row(t, "Task ID",        d.get("request_id") or "None")
             _row(t, "Inference port", d.get("server_port", "?"))
             mem = d.get("memory_entries", 0)
             _row(t, "Memory entries", mem)

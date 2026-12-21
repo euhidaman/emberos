@@ -29,6 +29,7 @@ class LLMClient:
         self._session = requests.Session()
         self._lock = _BITNET_LOCK
         self._cooldown_until = 0.0   # timestamp — skip all calls until then
+        self.cancelled = None
 
     def _url(self, path: str) -> str:
         return f"{self.base_url}{path}"
@@ -64,6 +65,8 @@ class LLMClient:
         last_error = None
         with self._lock:
             for attempt, delay in enumerate(_RETRY_DELAYS, start=1):
+                if self.cancelled is not None and self.cancelled():
+                    raise InterruptedError("Task stopped.")
                 try:
                     resp = self._session.post(
                         self._url("/v1/chat/completions"),
@@ -72,6 +75,8 @@ class LLMClient:
                     )
                     resp.raise_for_status()
                     data = resp.json()
+                    if self.cancelled is not None and self.cancelled():
+                        raise InterruptedError("Task stopped.")
                     choices = data.get("choices", [])
                     self._cooldown_until = 0.0  # success — clear cooldown
                     return choices[0]["message"]["content"] if choices else ""
@@ -80,8 +85,12 @@ class LLMClient:
                     logger.warning("LLM connection error (attempt %d/3): %s", attempt, e)
                     if "10054" in str(e) or "ConnectionResetError" in str(e):
                         self._new_session()
+                    if self.cancelled is not None and self.cancelled():
+                        raise InterruptedError("Task stopped.")
                     if attempt < 3:
                         time.sleep(delay)
+                except InterruptedError:
+                    raise
                 except requests.HTTPError as e:
                     logger.error("LLM HTTP error: %s", e)
                     raise

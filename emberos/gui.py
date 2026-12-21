@@ -9,6 +9,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
@@ -107,6 +108,7 @@ class EmberGUI:
         self.theme = THEMES.get(self.theme_name, THEMES["dark"])
         self.attached_files: list[str] = []
         self.response_queue: queue.Queue = queue.Queue()
+        self.active_request = None
         self.maximized = False
         self._drag_x = 0
         self._drag_y = 0
@@ -455,6 +457,8 @@ class EmberGUI:
     # ── Send / Execute ───────────────────────────────────────────
 
     def _send_message(self):
+        if self.active_request is not None:
+            return
         text = self._get_input_text()
         if not text and not self.attached_files:
             return
@@ -492,9 +496,11 @@ class EmberGUI:
             self.attach_btn.configure(text="\U0001F4CE Attach Files")
 
         # Send in background
-        threading.Thread(target=self._do_query, args=(payload,), daemon=True).start()
+        self._start_query(payload)
 
     def _on_execute(self):
+        if self.active_request is not None:
+            return
         text = self._get_input_text()
         if not text:
             return
@@ -504,6 +510,12 @@ class EmberGUI:
         self._append_chat(f"[{ts}] You (execute): {text}", "user")
         self.input_box.delete("1.0", tk.END)
         payload = {"input": f'{{"tool": "run_shell", "params": {{"cmd": "{text}"}}}}'}
+        self._start_query(payload)
+
+    def _start_query(self, payload):
+        self.active_request = uuid4().hex
+        payload["request_id"] = self.active_request
+        self.interrupt_btn.configure(state=tk.NORMAL)
         threading.Thread(target=self._do_query, args=(payload,), daemon=True).start()
 
     def _do_query(self, payload: dict):
@@ -520,16 +532,22 @@ class EmberGUI:
             answer = "[Error] Cannot connect to EmberOS service. Is it running?"
         except Exception as e:
             answer = f"[Error] {e}"
-        self.response_queue.put(answer)
+        self.response_queue.put((payload["request_id"], answer, True))
 
     def _poll_responses(self):
         try:
             while True:
-                answer = self.response_queue.get_nowait()
+                target, answer, final = self.response_queue.get_nowait()
+                if target != self.active_request:
+                    continue
                 ts = datetime.now().strftime("%H:%M")
                 self._append_chat(f"[{ts}] EmberOS: {answer}", "agent")
-                self.agent_status = "Ready"
-                self.interrupt_btn.configure(state=tk.DISABLED)
+                if final:
+                    self.active_request = None
+                    self.agent_status = "Ready"
+                    self.interrupt_btn.configure(state=tk.DISABLED)
+                else:
+                    self.interrupt_btn.configure(state=tk.NORMAL)
         except queue.Empty:
             pass
         self.root.after(100, self._poll_responses)
@@ -537,24 +555,26 @@ class EmberGUI:
     # ── Interrupt / Rollback / Cancel ────────────────────────────
 
     def _on_interrupt(self):
-        try:
-            requests.post(f"{self.api_base}/control",
-                          json={"action": "interrupt"}, timeout=5)
-        except Exception:
-            pass
-        self._append_chat("[Interrupt requested]", "system")
+        target = self.active_request
+        if target is None:
+            return
+        self.interrupt_btn.configure(state=tk.DISABLED)
+
+        def request_stop():
+            try:
+                resp = requests.post(f"{self.api_base}/control",
+                                     json={"action": "interrupt", "request_id": target}, timeout=5)
+                message = resp.json().get("status") if resp.ok else "Stop request failed."
+            except Exception:
+                message = "The service did not confirm Stop."
+            self.response_queue.put((target, message, False))
+
+        threading.Thread(target=request_stop, daemon=True).start()
 
     def _on_rollback(self):
-        try:
-            resp = requests.post(f"{self.api_base}/control",
-                                 json={"action": "rollback"}, timeout=10)
-            if resp.status_code == 200:
-                msg = resp.json().get("detail", "No recovery details returned")
-            else:
-                msg = f"Rollback failed: {resp.text}"
-        except Exception as e:
-            msg = f"Rollback error: {e}"
-        self._append_chat(f"[Rollback] {msg}", "system")
+        if self.active_request is not None:
+            return
+        self._start_query({"input": "undo"})
 
     def _on_cancel(self):
         self.input_box.delete("1.0", tk.END)

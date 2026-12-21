@@ -58,6 +58,7 @@
             <Button Name="StopTask" DockPanel.Dock="Right" Content="■   Stop" Background="{StaticResource Danger}"
                     Foreground="{StaticResource Ink}" FontWeight="SemiBold" MinWidth="84" Margin="8,0,0,0"
                     AutomationProperties.Name="Stop the active task" ToolTip="Press Escape twice to stop." Visibility="Collapsed"/>
+            <Button Name="PauseTask" DockPanel.Dock="Right" Content="Pause" Margin="8,0,0,0" Visibility="Collapsed"/>
             <TextBox Name="Input" AutomationProperties.Name="Message to EmberOS" FontSize="16"/>
           </DockPanel>
         </Border>

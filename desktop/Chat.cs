@@ -24,6 +24,8 @@ internal sealed class EmberChat
     StackPanel approval;
     bool busy;
     string activeRequest;
+    string approvalId;
+    bool paused;
     readonly System.Diagnostics.Stopwatch escape = new System.Diagnostics.Stopwatch();
 
     static T Load<T>(string name) where T : class {
@@ -65,6 +67,7 @@ internal sealed class EmberChat
         window.StateChanged += (s,e) => Find<Button>("Maximize").Content = window.WindowState == WindowState.Maximized ? "❐" : "□";
         Find<Button>("CloseWindow").Click += (s,e) => SystemCommands.CloseWindow(window);
         Find<Button>("StopTask").Click += async (s,e) => await StopTask();
+        Find<Button>("PauseTask").Click += async (s,e) => await PauseTask();
         window.PreviewKeyDown += async (s,e) => {
             if (!busy || e.Key != Key.Escape || e.IsRepeat) return;
             e.Handled = true;
@@ -134,7 +137,7 @@ internal sealed class EmberChat
         string message = input.Text.Trim();
         if (busy || message.Length == 0) return;
         input.Clear();
-        await Query(message);
+        await Query(message, approvalId);
     }
     static string FileIcon(string source) {
         string ext = Path.GetExtension(source).ToLowerInvariant();
@@ -171,8 +174,9 @@ internal sealed class EmberChat
             approval = new StackPanel { Orientation=Orientation.Horizontal, Margin=new Thickness(0,10,0,0) };
             var yes = new Button { Content="Confirm", Style=(Style)window.FindResource("Primary") };
             var no = new Button { Content="Cancel", Background=Brushes.Transparent };
-            yes.Click += async (s,e) => await Query("yes");
-            no.Click += async (s,e) => await Query("no");
+            string preview = approvalId;
+            yes.Click += async (s,e) => { if (approvalId == preview) await Query("yes", preview); };
+            no.Click += async (s,e) => { if (approvalId == preview) await Query("no", preview); };
             approval.Children.Add(yes); approval.Children.Add(no); panel.Children.Add(approval);
         }
         var bubble = new Border { Child=panel, CornerRadius=new CornerRadius(18), Padding=new Thickness(16,12,16,12),
@@ -189,8 +193,9 @@ internal sealed class EmberChat
         var stop = Find<Button>("StopTask");
         if (target == null || !stop.IsEnabled) return;
         stop.IsEnabled = false;
+        Find<Button>("PauseTask").IsEnabled = false;
         var hint = Find<TextBlock>("Hint");
-        hint.Text = "Stop requested. The current file may still change.";
+        hint.Text = "Stop requested. The current action may still complete.";
         try {
             var command = new { action="interrupt", request_id=target };
             using (var timeout = new System.Threading.CancellationTokenSource(3000))
@@ -205,12 +210,44 @@ internal sealed class EmberChat
             if (activeRequest != target) return;
             hint.Text = "The service did not confirm the stop. Try again.";
             stop.IsEnabled = true;
+            Find<Button>("PauseTask").IsEnabled = true;
         }
     }
-    async Task Query(string message) {
+    async Task PauseTask() {
+        string target = activeRequest;
+        var button = Find<Button>("PauseTask");
+        if (target == null || !button.IsEnabled) return;
+        button.IsEnabled = false;
+        string action = paused ? "resume" : "pause";
+        try {
+            using (var timeout = new System.Threading.CancellationTokenSource(3000))
+            using (var body = new StringContent(json.Serialize(new { action=action, request_id=target }), Encoding.UTF8, "application/json"))
+            using (var response = await client.PostAsync("control", body, timeout.Token)) {
+                if (activeRequest != target) return;
+                response.EnsureSuccessStatusCode();
+                paused = !paused;
+                button.Content = paused ? "Resume" : "Pause";
+                if (Find<Button>("StopTask").IsEnabled)
+                    Find<TextBlock>("Status").Text = paused ? "Pause requested" : "Task active";
+            }
+        } catch (Exception) {
+            if (activeRequest == target && Find<Button>("StopTask").IsEnabled)
+                Find<TextBlock>("Hint").Text = "The service did not confirm the control request.";
+        } finally {
+            if (activeRequest == target && Find<Button>("StopTask").IsEnabled)
+                button.IsEnabled = true;
+        }
+    }
+    async Task Query(string message, string preview=null) {
         if (busy) return;
         busy=true;
         activeRequest=Guid.NewGuid().ToString("N");
+        string target = activeRequest;
+        approvalId=null;
+        paused=false;
+        Find<Button>("PauseTask").Content="Pause";
+        Find<Button>("PauseTask").IsEnabled=true;
+        Find<Button>("PauseTask").Visibility=Visibility.Visible;
         escape.Reset();
         Find<StackPanel>("Welcome").Visibility=Visibility.Collapsed;
         Find<Button>("StopTask").IsEnabled=true;
@@ -227,22 +264,31 @@ internal sealed class EmberChat
             AutoReverse=true, RepeatBehavior=RepeatBehavior.Forever });
         Bubble(message,true,false);
         try {
-            using (var body=new StringContent(json.Serialize(new { input=message, request_id=activeRequest }),Encoding.UTF8,"application/json"))
+            using (var body=new StringContent(json.Serialize(new { input=message, request_id=target, approval_id=preview }),Encoding.UTF8,"application/json"))
             using (var response=await client.PostAsync("query",body)) {
-                response.EnsureSuccessStatusCode();
+                if (!response.IsSuccessStatusCode) {
+                    var failure=json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
+                    throw new InvalidOperationException(Convert.ToString(failure["error"]));
+                }
                 var data=json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
-                object pending;
-                Bubble((string)data["response"],false,data.TryGetValue("pending_confirmation",out pending) && Object.Equals(pending,true));
-                status.Text="Ready";
+                if (activeRequest != target || !Object.Equals(data["request_id"], target))
+                    throw new InvalidOperationException("Task ID mismatch.");
+                object pending, token;
+                bool needsApproval = data.TryGetValue("pending_confirmation",out pending) && Object.Equals(pending,true);
+                approvalId = needsApproval && data.TryGetValue("approval_id",out token) ? token as string : null;
+                Bubble((string)data["response"],false,approvalId != null);
+                status.Text=Object.Equals(data["task_state"],"stopped") ? "Stopped" :
+                    (approvalId != null ? "Approval required" : "Ready");
             }
         } catch (Exception ex) {
-            Bubble("Could not complete the request. Check the local service.\n"+ex.Message,false,false);
+            Bubble("Request failed.\n"+ex.Message,false,false);
             status.Text="Request failed";
         } finally {
             dot.BeginAnimation(UIElement.OpacityProperty,null);
             activeRequest=null;
             busy=false;
             Find<Button>("StopTask").Visibility=Visibility.Collapsed;
+            Find<Button>("PauseTask").Visibility=Visibility.Collapsed;
             Find<Button>("Send").Visibility=Visibility.Visible;
             Find<TextBlock>("Hint").Text="Press Enter to send a request.";
             foreach (string name in buttons) Find<Button>(name).IsEnabled=true;
@@ -258,7 +304,7 @@ internal sealed class EmberChat
             var address=new UriBuilder("http","127.0.0.1",config.TryGetValue("agent_api_port",out port) ? Convert.ToInt32(port) : 8766);
             using (var client=new HttpClient(new HttpClientHandler { AllowAutoRedirect=false, UseProxy=false })) {
                 client.BaseAddress=address.Uri;
-                client.Timeout=TimeSpan.FromMinutes(5);
+                client.Timeout=System.Threading.Timeout.InfiniteTimeSpan;
                 var app=new Application();
                 app.Resources=Load<ResourceDictionary>("Theme.xaml");
                 var window=Load<Window>("Chat.xaml");

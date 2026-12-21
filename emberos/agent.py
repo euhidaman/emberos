@@ -438,6 +438,7 @@ class EmberAgent:
 
         # Interrupt / confirmation state
         self.interrupt_flag = False
+        self.job_token = None
         self.pending_confirmation: Optional[dict] = None
         self.pending_clarification: Optional[dict] = None
 
@@ -534,6 +535,7 @@ class EmberAgent:
                     max_tokens=self.config.max_tokens,
                 )
                 self._warmup_llm()
+                self.llm.cancelled = self._cancelled
                 logger.info("Agent fully started")
             else:
                 logger.error("BitNet server failed to start")
@@ -584,7 +586,14 @@ class EmberAgent:
     def run_once(self, user_input: str) -> str:
         """Process a single user input and return the response."""
         with self._lock:
+            if self._cancelled():
+                return "Stopped."
             return self._process(user_input)
+
+    def _cancelled(self):
+        """Check the current job at a boundary before the next action."""
+        job = getattr(self, "job_token", None)
+        return job.checkpoint() if job is not None else getattr(self, "interrupt_flag", False)
 
     # ── Confirmation Flow ────────────────────────────────────────
 
@@ -619,13 +628,15 @@ class EmberAgent:
         act = action.get("action")
         params = action.get("params", {})
         try:
+            if self._cancelled():
+                return "Stopped."
             if act in ("smart_organize", "organize_folder"):
                 from use_cases.file_ops import execute_move_plan
                 result = execute_move_plan(
                     params["folder"], params["move_plan"],
                     snapshot_mgr=self.snapshot_mgr,
                     operation="organize" if act == "organize_folder" else act,
-                    cancelled=lambda: getattr(self, "interrupt_flag", False),
+                    cancelled=self._cancelled,
                 )
                 if result.get("interrupted"):
                     return (f"Stopped after {result['total_moved']} moves. "
@@ -645,7 +656,7 @@ class EmberAgent:
                 results = []
                 job = self.snapshot_mgr.new_job()
                 for src, dst in zip(params["sources"], params["destinations"]):
-                    if self.interrupt_flag:
+                    if self._cancelled():
                         results.append("Interrupted.")
                         break
                     results.append(move_file(src, dst, snapshot_mgr=self.snapshot_mgr, job_id=job))
@@ -661,7 +672,7 @@ class EmberAgent:
                 results = []
                 job = self.snapshot_mgr.new_job()
                 for path in paths:
-                    if self.interrupt_flag:
+                    if self._cancelled():
                         results.append("Interrupted.")
                         break
                     try:
@@ -672,7 +683,13 @@ class EmberAgent:
                 self._ctx["last_files"] = []
                 return "\n".join(results) if results else "No files were deleted."
             elif act == "undo_last":
-                return "\n".join(self.snapshot_mgr.rollback_by_id(i) for i in params["ids"])
+                results = []
+                for ident in params["ids"]:
+                    if self._cancelled():
+                        results.append("Stopped.")
+                        break
+                    results.append(self.snapshot_mgr.rollback_by_id(ident))
+                return "\n".join(results)
             else:
                 return f"Unknown confirmed action: {act}"
         except Exception as e:
@@ -754,7 +771,7 @@ class EmberAgent:
 
         from emberos.router import route
         result = route(user_input, self.llm)
-        if self.interrupt_flag:
+        if self._cancelled():
             return "Stopped."
         tool  = result.get("tool")
         chain = result.get("chain")
@@ -769,7 +786,7 @@ class EmberAgent:
             # Multi-step: run each handler in order and collect outputs
             outputs = []
             for step in chain:
-                if self.interrupt_flag:
+                if self._cancelled():
                     return "Stopped."
                 handler = self._tool_handler_map.get(step)
                 if not handler:
@@ -790,6 +807,8 @@ class EmberAgent:
         if not handler:
             return None
 
+        if self._cancelled():
+            return "Stopped."
         try:
             return handler(user_input)
         except Exception as e:
@@ -928,9 +947,13 @@ class EmberAgent:
         # Screen lock / sleep / power
         if any(kw in lower for kw in _LOCK_KEYWORDS):
             from use_cases.system_queries import lock_screen
+            if self._cancelled():
+                return "Stopped."
             return lock_screen()
         if any(kw in lower for kw in _SLEEP_KEYWORDS):
             from use_cases.system_queries import sleep_system
+            if self._cancelled():
+                return "Stopped."
             return sleep_system()
         if any(kw in lower for kw in _SHUTDOWN_KEYWORDS):
             return self._handle_power("shutdown", user_input)
@@ -943,6 +966,8 @@ class EmberAgent:
             return get_open_windows()
         if any(kw in lower for kw in _WINDOW_MIN_KEYWORDS):
             from use_cases.system_queries import minimize_all_windows
+            if self._cancelled():
+                return "Stopped."
             return minimize_all_windows()
         if any(kw in lower for kw in _WINDOW_FOCUS_KEYWORDS):
             return self._handle_window_focus(user_input)
@@ -972,6 +997,8 @@ class EmberAgent:
         local_file_request = looks_like_file_action(user_input)
         if not local_file_request:
             manifest_result = self._route_via_manifest(user_input)
+            if self._cancelled():
+                return "Stopped."
             if manifest_result is not None:
                 return manifest_result
 
@@ -1048,9 +1075,13 @@ class EmberAgent:
         # Screen lock / sleep / power
         if any(kw in lower for kw in _LOCK_KEYWORDS):
             from use_cases.system_queries import lock_screen
+            if self._cancelled():
+                return "Stopped."
             return lock_screen()
         if any(kw in lower for kw in _SLEEP_KEYWORDS):
             from use_cases.system_queries import sleep_system
+            if self._cancelled():
+                return "Stopped."
             return sleep_system()
         if any(kw in lower for kw in _SHUTDOWN_KEYWORDS):
             return self._handle_power("shutdown", user_input)
@@ -1063,6 +1094,8 @@ class EmberAgent:
             return get_open_windows()
         if any(kw in lower for kw in _WINDOW_MIN_KEYWORDS):
             from use_cases.system_queries import minimize_all_windows
+            if self._cancelled():
+                return "Stopped."
             return minimize_all_windows()
         if any(kw in lower for kw in _WINDOW_FOCUS_KEYWORDS):
             return self._handle_window_focus(user_input)
@@ -1457,6 +1490,8 @@ class EmberAgent:
             except Exception:
                 pass
 
+        if self._cancelled():
+            return "Stopped."
         note = self.notes_mgr.add(title, content, tags)
         tags_str = ", ".join(note["tags"]) if note["tags"] else "none"
         return f"I've saved that note.\nNote ID: #{note['id']}\nTags: {tags_str}"
@@ -1528,6 +1563,8 @@ class EmberAgent:
             else:
                 return "Please provide a URL to open."
         try:
+            if self._cancelled():
+                return "Stopped."
             os.startfile(url)
             return f"Opening {url} in your browser..."
         except Exception as e:
@@ -1543,6 +1580,8 @@ class EmberAgent:
                 app_hint = lower[len(prefix):].strip().rstrip(".")
                 # Direct alias match
                 if app_hint in APP_ALIASES:
+                    if self._cancelled():
+                        return "Stopped."
                     return launch_app(app_hint)
                 # Partial: find longest alias contained in app_hint
                 best = max(
@@ -1550,6 +1589,8 @@ class EmberAgent:
                     key=len, default=None,
                 )
                 if best:
+                    if self._cancelled():
+                        return "Stopped."
                     return launch_app(best)
         return None
 
@@ -1707,6 +1748,8 @@ class EmberAgent:
 
     def _handle_screenshot(self, user_input: str) -> str:
         from use_cases.media_ops import take_screenshot
+        if self._cancelled():
+            return "Stopped."
         return take_screenshot()
 
     def _handle_volume(self, direction: str, user_input: str) -> str:
@@ -1715,6 +1758,8 @@ class EmberAgent:
         # Try to extract a step count ("turn up volume by 5")
         m = _re.search(r'\b(\d+)\b', user_input)
         steps = int(m.group(1)) if m else 2
+        if self._cancelled():
+            return "Stopped."
         if direction == "up":
             result = volume_up(steps)
         else:
@@ -1727,17 +1772,27 @@ class EmberAgent:
 
     def _handle_mute(self) -> str:
         from use_cases.system_queries import mute_volume
+        if self._cancelled():
+            return "Stopped."
         return mute_volume()
 
     def _handle_dark_mode(self, user_input: str) -> str:
         from use_cases.system_queries import set_dark_mode, toggle_dark_mode
         lower = user_input.lower()
         if "dark" in lower and any(w in lower for w in ("enable", "turn on", "switch to", "on")):
+            if self._cancelled():
+                return "Stopped."
             return set_dark_mode(True)
         if "light" in lower and any(w in lower for w in ("enable", "turn on", "switch to", "on")):
+            if self._cancelled():
+                return "Stopped."
             return set_dark_mode(False)
         if "dark" in lower and any(w in lower for w in ("disable", "turn off", "off")):
+            if self._cancelled():
+                return "Stopped."
             return set_dark_mode(False)
+        if self._cancelled():
+            return "Stopped."
         return toggle_dark_mode()
 
     def _handle_brightness(self, user_input: str) -> str:
@@ -1746,6 +1801,8 @@ class EmberAgent:
         # Look for a percentage or number
         m = _re.search(r'\b(\d{1,3})\s*%?', user_input)
         if m:
+            if self._cancelled():
+                return "Stopped."
             return set_brightness(int(m.group(1)))
         lower = user_input.lower()
         if any(w in lower for w in ("increase", "higher", "brighter", "up", "raise")):
@@ -1753,11 +1810,15 @@ class EmberAgent:
             # Parse currently, add 20
             nm = _re.search(r'(\d+)', curr)
             new_val = min(100, int(nm.group(1)) + 20) if nm else 80
+            if self._cancelled():
+                return "Stopped."
             return set_brightness(new_val)
         if any(w in lower for w in ("decrease", "lower", "dimmer", "dim", "down", "reduce")):
             curr = get_brightness()
             nm = _re.search(r'(\d+)', curr)
             new_val = max(0, int(nm.group(1)) - 20) if nm else 40
+            if self._cancelled():
+                return "Stopped."
             return set_brightness(new_val)
         return get_brightness()
 
@@ -1770,6 +1831,8 @@ class EmberAgent:
             val = int(m.group(1))
             unit = m.group(2)
             delay = val * 60 if "min" in unit else val
+        if self._cancelled():
+            return "Stopped."
         if action == "shutdown":
             return shutdown_system(delay)
         return restart_system(delay)
@@ -1780,6 +1843,8 @@ class EmberAgent:
         # Extract what to focus
         m = _re.search(r'(?:focus on|switch to window|bring up|focus window)\s+(.+)', user_input, _re.IGNORECASE)
         fragment = m.group(1).strip() if m else user_input
+        if self._cancelled():
+            return "Stopped."
         return focus_window(fragment)
 
     # ── Task management handlers ──────────────────────────────────
@@ -1834,6 +1899,8 @@ class EmberAgent:
         if not title:
             return "What task would you like to add?"
 
+        if self._cancelled():
+            return "Stopped."
         task = self._task_mgr.add(title, due, priority)
         due_str = f" (due: {due})" if due else ""
         return f"Task added: {task['title']}{due_str}"
@@ -1862,6 +1929,8 @@ class EmberAgent:
             pending = self._task_mgr.list_pending()
             if n < 1 or n > len(pending):
                 return f"No task #{n}. You have {len(pending)} pending task(s)."
+            if self._cancelled():
+                return "Stopped."
             task = self._task_mgr.complete(pending[n - 1]["id"])
             return f"Marked as done: {pending[n - 1]['title']}"
         # Title-based lookup
@@ -1877,6 +1946,8 @@ class EmberAgent:
         if not pending:
             return f"No pending task found matching '{title}'."
         if len(pending) == 1:
+            if self._cancelled():
+                return "Stopped."
             self._task_mgr.complete(pending[0]["id"])
             return f"Marked as done: {pending[0]['title']}"
         all_pending = self._task_mgr.list_pending()
@@ -1894,6 +1965,8 @@ class EmberAgent:
             pending = self._task_mgr.list_pending()
             if n < 1 or n > len(pending):
                 return f"No task #{n}. You have {len(pending)} pending task(s)."
+            if self._cancelled():
+                return "Stopped."
             removed = self._task_mgr.remove(pending[n - 1]["id"])
             return f"Removed: {pending[n - 1]['title']}" if removed else "Could not remove task."
         # Title-based lookup
@@ -1908,6 +1981,8 @@ class EmberAgent:
         if not matches:
             return f"No task found matching '{title}'."
         if len(matches) == 1:
+            if self._cancelled():
+                return "Stopped."
             removed = self._task_mgr.remove(matches[0]["id"])
             return f"Removed: {matches[0]['title']}" if removed else "Could not remove task."
         all_pending = self._task_mgr.list_pending()
@@ -1921,8 +1996,12 @@ class EmberAgent:
     def _handle_task_clear(self, user_input: str = "") -> str:
         lower = user_input.lower()
         if any(w in lower for w in ("all", "everything", "every task", "entire")):
+            if self._cancelled():
+                return "Stopped."
             count = self._task_mgr.clear_all()
             return f"Cleared all {count} task(s)."
+        if self._cancelled():
+            return "Stopped."
         count = self._task_mgr.clear_completed()
         return f"Cleared {count} completed task(s)."
 
@@ -1951,6 +2030,8 @@ class EmberAgent:
                     break
         if not resolved:
             return f"'{filename}' was not found — please provide the full path."
+        if self._cancelled():
+            return "Stopped."
         return compress_to_zip([resolved])
 
     def _handle_extract(self, user_input: str) -> str:
@@ -1975,6 +2056,8 @@ class EmberAgent:
                     break
         if not resolved:
             return f"'{filename}' was not found — please provide the full path."
+        if self._cancelled():
+            return "Stopped."
         return extract_archive(resolved)
 
     def _handle_find_large_files(self, user_input: str) -> str:
@@ -2581,6 +2664,8 @@ class EmberAgent:
             if not content:
                 return "No content to write — please provide a topic or run a folder summary first."
 
+        if self._cancelled():
+            return "Stopped."
         result = write_document(out_path, content)
         self._ctx["last_output_path"] = out_path
         return result
@@ -2705,6 +2790,8 @@ class EmberAgent:
         # + 500 token output  ≈ 3650 total — safely within BitNet's 4096 ctx.
         per_doc_summaries = []
         for f in files:
+            if self._cancelled():
+                return "Stopped."
             doc_text = f["text"][:12000]
             doc_name = f["name"]
             try:
@@ -2734,6 +2821,8 @@ class EmberAgent:
                     f"=== {doc_name} ===\n[Could not summarise: {e}]"
                 )
 
+        if self._cancelled():
+            return "Stopped."
         all_summaries_text = "\n\n".join(per_doc_summaries)
         self._ctx["last_doc_text"] = all_summaries_text
 
@@ -2762,6 +2851,8 @@ class EmberAgent:
                 ],
                 max_tokens=1500,
             )
+            if self._cancelled():
+                return "Stopped."
             self._ctx["last_summary"] = synthesis.strip()
             return f"{header}\n\n{synthesis.strip()}"
         except Exception as e:
@@ -2819,6 +2910,8 @@ class EmberAgent:
                  "content": "You are a document analyst. Compare documents objectively and clearly."},
                 {"role": "user", "content": prompt},
             ])
+            if self._cancelled():
+                return "Stopped."
             self._ctx["last_summary"] = comparison.strip()
             return f"{header}\n\n{comparison.strip()}"
         except Exception as e:
@@ -3050,6 +3143,9 @@ class EmberAgent:
             self._store_turn(user_input, special)
             return special
 
+        if self._cancelled():
+            return "Stopped."
+
         # Capture context
         context_str = self.context_monitor.format_context()
         timestamp = datetime.now(timezone.utc).isoformat()
@@ -3064,13 +3160,15 @@ class EmberAgent:
         logger.info("LLM prompt estimate: ~%d tokens across %d messages", prompt_estimate, len(messages))
 
         # Call LLM
+        if self._cancelled():
+            return "Stopped."
         try:
             response = self.llm.chat(messages)
         except Exception as e:
             logger.error("LLM call failed: %s", e)
             return f"[Error communicating with LLM: {e}]"
 
-        if self.interrupt_flag:
+        if self._cancelled():
             return "Stopped."
 
         # Check for tool calls in response
@@ -3084,9 +3182,7 @@ class EmberAgent:
             if tool_name_match:
                 tool_name = tool_name_match.group(1)
                 if self.tools._tools.get(tool_name):
-                    result = self.tools.execute_tool(tool_name, {})
-                    response = str(result.result) if result.success else (
-                        "I encountered an issue with that request. Could you rephrase it?")
+                    tool_calls_raw = [{"tool": tool_name, "params": {}}]
                 else:
                     response = "I'm not sure how to help with that. Could you rephrase your question?"
             else:
@@ -3113,8 +3209,7 @@ class EmberAgent:
             tool_result_msg = "\n".join(result_lines)
 
             # Check if interrupted
-            if self.interrupt_flag:
-                self._store_turn(user_input, f"Task interrupted. Partial results:\n{tool_result_msg}")
+            if self._cancelled():
                 return f"Task interrupted. Partial results:\n{tool_result_msg}"
 
             # Store intermediate assistant + tool_result in conversation store
@@ -3122,16 +3217,20 @@ class EmberAgent:
             self.conv_store.add(self.session_id, "tool_result", tool_result_msg)
 
             # Rebuild messages with tool results included and call LLM again
-            if not self.interrupt_flag:
+            if not self._cancelled():
                 messages = self.ctx_manager.get_messages_for_llm(
                     self.session_id, system_msg, f"[Tool results]\n{tool_result_msg}", self.llm,
                 )
+                if self._cancelled():
+                    return "Stopped."
                 try:
                     response = self.llm.chat(messages)
                 except Exception as e:
                     logger.error("LLM follow-up call failed: %s", e)
                     response = f"[Tool results]\n{tool_result_msg}"
 
+        if self._cancelled():
+            return "Stopped."
         self._store_turn(user_input, response, context_str=context_str,
                          tool_calls_json=tool_calls_json, timestamp=timestamp)
         return response
@@ -3177,7 +3276,7 @@ class EmberAgent:
         """Execute tool calls, checking interrupt flag between calls."""
         results = []
         for call in calls:
-            if self.interrupt_flag:
+            if self._cancelled():
                 results.append(ToolResult(success=False, error="Interrupted"))
                 break
             result = self.tools.execute_tool(call["tool"], call.get("params", {}))
@@ -3188,6 +3287,8 @@ class EmberAgent:
                     context_str: str = "", tool_calls_json: str = None,
                     timestamp: str = None):
         """Persist a user+assistant turn to SQLite and vector store."""
+        if self._cancelled():
+            return
         if not timestamp:
             timestamp = datetime.now(timezone.utc).isoformat()
 

@@ -3,9 +3,10 @@
 import json
 import logging
 import logging.handlers
-import os
+import re
 import sys
 import threading
+from uuid import uuid4
 from http.server import BaseHTTPRequestHandler
 from emberos.request_control import AgentServer
 from pathlib import Path
@@ -44,15 +45,21 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
     def agent(self):
         return self.server.agent
 
-    def _exclusive(self, handler, ident=None):
-        token = self.server.start_job(ident)
-        if token is None:
-            self._send_json(409, {"error": "A task is active."})
+    def _exclusive(self, handler, ident=None, *, interruptible=True):
+        job = self.server.start_job(ident, interruptible=interruptible)
+        if job is None:
+            self._send_json(409, {"error": "A task is active or the task ID was already used."})
             return
         try:
-            handler()
-        finally:
-            self.server.finish_job(token)
+            code, data = handler()
+        except Exception:
+            logger.exception("Task failed")
+            self.agent.pending_confirmation = None
+            self.agent.pending_clarification = None
+            self.server.approval_id = None
+            code, data = 500, {"error": "Task failed."}
+        code, data = self.server.finish_job(job, code, data)
+        self._send_json(code, data)
 
     def log_message(self, format, *args):
         logger.debug("API: %s", format % args)
@@ -61,7 +68,9 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         if self.path == "/query":
             self._handle_query()
         elif self.path == "/restart":
-            self._exclusive(self._handle_restart)
+            data = self._read_request() if self.headers.get("Content-Length", "0") != "0" else {}
+            if data is not None:
+                self._exclusive(self._handle_restart, data.get("request_id"), interruptible=False)
         elif self.path == "/status":
             self._handle_status()
         elif self.path == "/control":
@@ -85,9 +94,10 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError()
-            ident = data.get("request_id")
-            if ident is not None and (not isinstance(ident, str) or not 1 <= len(ident) <= 80):
-                raise ValueError()
+            for key in ("request_id", "approval_id"):
+                ident = data.get(key)
+                if ident is not None and (not isinstance(ident, str) or not 1 <= len(ident) <= 80):
+                    raise ValueError()
             return data
         except (ValueError, RecursionError):
             self._send_json(400, {"error": "Invalid request."})
@@ -99,62 +109,90 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self._exclusive(lambda: self._query(data), data.get("request_id"))
 
     def _query(self, data):
-        try:
-            user_input = data.get("input", "")
-            attached_files = data.get("attached_files", [])
+        from emberos.agent import _CONFIRM_YES, _CONFIRM_NO
 
-            if not user_input and not attached_files:
-                self._send_json(400, {"error": "Missing 'input' field"})
-                return
+        user_input = data.get("input", "")
+        attached_files = data.get("attached_files", [])
+        if not isinstance(user_input, str) or not isinstance(attached_files, list):
+            return 400, {"error": "Invalid input."}
+        if not user_input and not attached_files:
+            return 400, {"error": "Missing input."}
+        if not self.agent:
+            return 503, {"error": "Agent not initialized"}
 
-            if self.agent:
-                if attached_files:
-                    from use_cases.file_analysis import analyze_attached_files
-                    file_content = analyze_attached_files(
-                        attached_files,
-                        user_input or "Analyze the attached files",
-                        llm_client=None,  # raw content; agent LLM handles the analysis
-                    )
-                    if len(file_content) > 4000:
-                        file_content = file_content[:4000] + "\n[... truncated]"
-                    combined = (
-                        f"{user_input}\n\n[Attached file(s)]\n{file_content}"
-                        if user_input else
-                        f"[Attached file(s)]\n{file_content}"
-                    )
-                    response = "Stopped." if self.agent.interrupt_flag else self.agent.run_once(combined)
-                else:
-                    response = self.agent.run_once(user_input)
-                self._send_json(200, {"response": response,
-                                      "pending_confirmation": bool(self.agent.pending_confirmation and not self.agent.interrupt_flag)})
-            else:
-                self._send_json(503, {"error": "Agent not initialized"})
-        except Exception as e:
-            logger.exception("Query handler error")
-            self._send_json(500, {"error": str(e)})
+        # Text tokens also support CLI clients that run one command at a time.
+        approval_id = data.get("approval_id")
+
+        def is_decision(text):
+            lower = text.lower().strip()
+            return (lower in _CONFIRM_YES or lower in _CONFIRM_NO
+                    or bool(re.fullmatch(r"undo file [0-9]+", lower)))
+
+        match = re.fullmatch(r"(.+?) ([0-9a-f]{32})", user_input.strip())
+        if match and is_decision(match[1]):
+            if approval_id is not None and approval_id != match[2]:
+                return 409, {"error": "Approval expired or missing. Request a new preview."}
+            user_input, approval_id = match.groups()
+        # A standalone file selection without a pending preview creates a new
+        # preview. A selection from a pending preview requires its token.
+        fresh_selection = (approval_id is None and self.server.approval_id is None
+                           and re.fullmatch(r"undo file [0-9]+", user_input.strip(), re.I))
+        if is_decision(user_input) and not fresh_selection:
+            if (attached_files or not approval_id or approval_id != self.server.approval_id
+                    or not self.agent.pending_confirmation):
+                return 409, {"error": "Approval expired or missing. Request a new preview."}
+        else:
+            self.agent.pending_confirmation = None
+        self.server.approval_id = None
+        if self.agent.pending_confirmation:
+            self.agent.pending_clarification = None
+
+        if self.agent.job_token.checkpoint():
+            return 200, {"response": "Stopped."}
+        if attached_files:
+            from use_cases.file_analysis import analyze_attached_files
+            file_content = analyze_attached_files(
+                attached_files, user_input or "Analyze the attached files", llm_client=None)
+            if len(file_content) > 4000:
+                file_content = file_content[:4000] + "\n[... truncated]"
+            user_input = f"{user_input}\n\n[Attached file(s)]\n{file_content}"
+
+        response = ("Stopped." if self.agent.job_token.checkpoint()
+                    else self.agent.run_once(user_input))
+        pending = bool(self.agent.pending_confirmation)
+        result = {"response": response, "pending_confirmation": pending}
+        if pending:
+            self.server.approval_id = uuid4().hex
+            result["approval_id"] = self.server.approval_id
+            if "approval_id" not in data:
+                result["response"] += (f"\nTo approve, enter yes {self.server.approval_id}"
+                                       f"\nTo cancel, enter no {self.server.approval_id}")
+                if self.agent.pending_confirmation.get("action") == "undo_last":
+                    result["response"] += f"\nTo select a file, enter undo file N {self.server.approval_id}"
+        return 200, result
 
     def _handle_restart(self):
-        try:
-            if self.agent:
-                self.agent.bitnet.restart_server()
-                self._send_json(200, {"status": "restarted"})
-            else:
-                self._send_json(503, {"error": "Agent not initialized"})
-        except Exception as e:
-            self._send_json(500, {"error": str(e)})
+        if not self.agent:
+            return 503, {"error": "Agent not initialized"}
+        self.agent.pending_confirmation = None
+        self.agent.pending_clarification = None
+        self.server.approval_id = None
+        if not self.agent.bitnet.restart_server():
+            return 503, {"error": "Runtime restart failed."}
+        return 200, {"status": "restarted"}
 
     def _handle_status(self):
         try:
-            active = self.server.active_job()
+            task = self.server.task_status()
             status = {
-                "busy": active is not None,
+                **task,
                 "service": "running",
                 "runtime_server": self.agent.bitnet.get_server_status() if self.agent else "unknown",
                 "gpu_mode": self.agent.config.gpu_mode if self.agent else "unknown",
                 "model": "local",
-                "memory_entries": self.agent.conv_store.get_session_count(self.agent.session_id) if self.agent else 0,
+                "memory_entries": self.agent.conv_store.get_session_count(self.agent.session_id) if self.agent and not task["busy"] else None,
                 "server_port": self.agent.bitnet.server_port if self.agent else 0,
-                "has_snapshots": self.agent.snapshot_mgr.available() if self.agent else False,
+                "has_snapshots": self.agent.snapshot_mgr.available() if self.agent and not task["busy"] else False,
             }
             self._send_json(200, status)
         except Exception as e:
@@ -164,19 +202,24 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         data = self._read_request()
         if data is None:
             return
-        if data.get("action") == "interrupt":
-            if self.server.interrupt(data.get("request_id")):
-                self._send_json(200, {"status": "Stop requested."})
+        action = data.get("action")
+        if action in ("interrupt", "pause", "resume"):
+            if self.server.control(action, data.get("request_id")):
+                status = {"interrupt": "Stop requested.", "pause": "Pause requested.",
+                          "resume": "Resume requested."}
+                self._send_json(200, {"status": status[action]})
             else:
-                self._send_json(409, {"error": "No matching task."})
-        elif data.get("action") == "rollback":
-            self._exclusive(self._preview_undo)
+                self._send_json(409, {"error": "No matching task or invalid task state."})
+        elif action == "rollback":
+            self._exclusive(self._preview_undo, data.get("request_id"))
         else:
             self._send_json(400, {"error": "Unknown control."})
 
     def _preview_undo(self):
-        result = self.agent.run_once("undo")
-        self._send_json(200, {"status": "confirmation required", "detail": result})
+        code, result = self._query({"input": "undo"})
+        result["detail"] = result.get("response", "")
+        result["status"] = "confirmation required" if result.get("pending_confirmation") else "completed"
+        return code, result
 
     def _send_json(self, code: int, data: dict):
         body = json.dumps(data).encode("utf-8")
@@ -206,7 +249,7 @@ def run_standalone(api_port: int = 0):
     except KeyboardInterrupt:
         pass
     finally:
-        httpd.interrupt()
+        httpd.stop_for_shutdown()
         httpd.server_close()
         agent.stop()
 
@@ -234,7 +277,7 @@ try:
             self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
             logger.info("Service stop requested")
             if self._httpd:
-                self._httpd.interrupt()
+                self._httpd.stop_for_shutdown()
             win32event.SetEvent(self.hWaitStop)
 
         def SvcDoRun(self):
@@ -270,7 +313,7 @@ try:
                 if self._httpd:
                     if server_thread and server_thread.is_alive():
                         self._httpd.shutdown()
-                    self._httpd.interrupt()
+                    self._httpd.stop_for_shutdown()
                     self._httpd.server_close()
                 if self._agent:
                     self._agent.stop()
