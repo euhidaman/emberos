@@ -23,6 +23,8 @@ internal sealed class EmberChat
     readonly JavaScriptSerializer json = new JavaScriptSerializer();
     StackPanel approval;
     bool busy;
+    string activeRequest;
+    readonly System.Diagnostics.Stopwatch escape = new System.Diagnostics.Stopwatch();
 
     static T Load<T>(string name) where T : class {
         using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
@@ -62,6 +64,15 @@ internal sealed class EmberChat
         };
         window.StateChanged += (s,e) => Find<Button>("Maximize").Content = window.WindowState == WindowState.Maximized ? "❐" : "□";
         Find<Button>("CloseWindow").Click += (s,e) => SystemCommands.CloseWindow(window);
+        Find<Button>("StopTask").Click += async (s,e) => await StopTask();
+        window.PreviewKeyDown += async (s,e) => {
+            if (!busy || e.Key != Key.Escape || e.IsRepeat) return;
+            e.Handled = true;
+            if (escape.IsRunning && escape.ElapsedMilliseconds <= 650) {
+                escape.Reset();
+                await StopTask();
+            } else escape.Restart();
+        };
         Find<Button>("Send").Click += async (s,e) => await SendInput();
         Find<TextBox>("Input").KeyDown += async (s,e) => {
             if (e.Key == Key.Enter) { e.Handled = true; await SendInput(); }
@@ -170,23 +181,53 @@ internal sealed class EmberChat
             BorderBrush=BrushFor("Outline"), BorderThickness=new Thickness(user ? 0 : 1),
             Background=BrushFor(user ? "Flame" : "Surface") };
         Find<StackPanel>("Messages").Children.Add(bubble);
-        bubble.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(180)));
+        if (SystemParameters.ClientAreaAnimation) bubble.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(180)));
         Find<ScrollViewer>("History").ScrollToEnd();
+    }
+    async Task StopTask() {
+        string target = activeRequest;
+        var stop = Find<Button>("StopTask");
+        if (target == null || !stop.IsEnabled) return;
+        stop.IsEnabled = false;
+        var hint = Find<TextBlock>("Hint");
+        hint.Text = "Stop requested. The current file may still change.";
+        try {
+            var command = new { action="interrupt", request_id=target };
+            using (var timeout = new System.Threading.CancellationTokenSource(3000))
+            using (var body = new StringContent(json.Serialize(command), Encoding.UTF8, "application/json"))
+            using (var response = await client.PostAsync("control", body, timeout.Token)) {
+                if (activeRequest != target) return;
+                response.EnsureSuccessStatusCode();
+                Find<TextBlock>("Status").Text = "Stop requested";
+                hint.Text = "EmberOS will report the result when the task stops.";
+            }
+        } catch (Exception) {
+            if (activeRequest != target) return;
+            hint.Text = "The service did not confirm the stop. Try again.";
+            stop.IsEnabled = true;
+        }
     }
     async Task Query(string message) {
         if (busy) return;
         busy=true;
+        activeRequest=Guid.NewGuid().ToString("N");
+        escape.Reset();
+        Find<StackPanel>("Welcome").Visibility=Visibility.Collapsed;
+        Find<Button>("StopTask").IsEnabled=true;
+        Find<Button>("StopTask").Visibility=Visibility.Visible;
+        Find<Button>("Send").Visibility=Visibility.Collapsed;
+        Find<TextBlock>("Hint").Text="Press Escape twice to request a stop.";
         if (approval != null) { approval.Visibility=Visibility.Collapsed; approval=null; }
         var buttons=new[]{"Send","Memory","Organize","Undo"};
         foreach (string name in buttons) Find<Button>(name).IsEnabled=false;
         var status=Find<TextBlock>("Status");
         var dot=Find<FrameworkElement>("Dot");
-        status.Text="Thinking";
-        dot.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(1,0.35,TimeSpan.FromMilliseconds(800)) {
+        status.Text="Task active";
+        if (SystemParameters.ClientAreaAnimation) dot.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(1,0.35,TimeSpan.FromMilliseconds(800)) {
             AutoReverse=true, RepeatBehavior=RepeatBehavior.Forever });
         Bubble(message,true,false);
         try {
-            using (var body=new StringContent(json.Serialize(new { input=message }),Encoding.UTF8,"application/json"))
+            using (var body=new StringContent(json.Serialize(new { input=message, request_id=activeRequest }),Encoding.UTF8,"application/json"))
             using (var response=await client.PostAsync("query",body)) {
                 response.EnsureSuccessStatusCode();
                 var data=json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
@@ -199,7 +240,11 @@ internal sealed class EmberChat
             status.Text="Request failed";
         } finally {
             dot.BeginAnimation(UIElement.OpacityProperty,null);
+            activeRequest=null;
             busy=false;
+            Find<Button>("StopTask").Visibility=Visibility.Collapsed;
+            Find<Button>("Send").Visibility=Visibility.Visible;
+            Find<TextBlock>("Hint").Text="Press Enter to send a request.";
             foreach (string name in buttons) Find<Button>(name).IsEnabled=true;
             Find<TextBox>("Input").Focus();
         }

@@ -1,15 +1,17 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-  <Color x:Key="BaseColor">#0B0B0D</Color>
-  <Color x:Key="AccentColor">#FF6A00</Color>
-  <Color x:Key="LightColor">#FF8A1F</Color>
-  <Color x:Key="WarmColor">#312017</Color>
+  <Color x:Key="BaseColor">#092329</Color>
+  <Color x:Key="AccentColor">#67E8C8</Color>
+  <Color x:Key="LightColor">#A9F4E2</Color>
+  <Color x:Key="WarmColor">#12343B</Color>
   <SolidColorBrush x:Key="Ink" Color="{StaticResource BaseColor}"/>
   <SolidColorBrush x:Key="Accent" Color="{StaticResource AccentColor}"/>
-  <SolidColorBrush x:Key="Text" Color="#F4F4F5"/>
-  <SolidColorBrush x:Key="Muted" Color="#9A9AA2"/>
-  <SolidColorBrush x:Key="Surface" Color="#D9141417"/>
-  <SolidColorBrush x:Key="Control" Color="#292629"/>
-  <SolidColorBrush x:Key="Outline" Color="#409C623A"/>
+  <SolidColorBrush x:Key="Text" Color="#F6F2E8"/>
+  <SolidColorBrush x:Key="Muted" Color="#B6CFCE"/>
+  <SolidColorBrush x:Key="Surface" Color="#F512343B"/>
+  <SolidColorBrush x:Key="Control" Color="#20464B"/>
+  <SolidColorBrush x:Key="Outline" Color="#4D78C7BC"/>
+  <SolidColorBrush x:Key="Apricot" Color="#FFAB79"/>
+  <SolidColorBrush x:Key="Danger" Color="#FF786E"/>
   <LinearGradientBrush x:Key="WarmBackground" StartPoint="0,0" EndPoint="1,1">
     <GradientStop Color="{StaticResource BaseColor}" Offset="0.28"/><GradientStop Color="{StaticResource WarmColor}" Offset="1"/>
   </LinearGradientBrush>
@@ -40,6 +42,7 @@
   </Style>
   <Style TargetType="Button">
     <Setter Property="Foreground" Value="{StaticResource Text}"/><Setter Property="Background" Value="{StaticResource Control}"/>
+    <Setter Property="MinHeight" Value="38"/>
     <Setter Property="Margin" Value="0,0,6,0"/><Setter Property="Padding" Value="13,8"/><Setter Property="Cursor" Value="Hand"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
       <Grid><VisualStateManager.VisualStateGroups><VisualStateGroup x:Name="CommonStates">
@@ -51,10 +54,15 @@
         </Storyboard></VisualState><VisualState x:Name="Disabled"><Storyboard>
           <DoubleAnimation Storyboard.TargetName="Face" Storyboard.TargetProperty="Opacity" To="0.45" Duration="0"/>
         </Storyboard></VisualState></VisualStateGroup></VisualStateManager.VisualStateGroups>
-        <Border x:Name="Face" CornerRadius="12" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+        <Border x:Name="Face" CornerRadius="12" BorderThickness="2" BorderBrush="Transparent" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
           <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
         <Border x:Name="Halo" Background="White" Opacity="0" IsHitTestVisible="False" CornerRadius="12"/>
       </Grid>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsKeyboardFocused" Value="True">
+          <Setter TargetName="Face" Property="BorderBrush" Value="{StaticResource Apricot}"/>
+        </Trigger>
+      </ControlTemplate.Triggers>
     </ControlTemplate></Setter.Value></Setter>
   </Style>
   <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
