@@ -6,7 +6,8 @@ import logging.handlers
 import os
 import sys
 import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler
+from emberos.request_control import AgentServer
 from pathlib import Path
 
 # Resolve root before anything else
@@ -33,14 +34,25 @@ def _setup_logging():
     console.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
     root_logger.addHandler(console)
 
-_setup_logging()
 logger = logging.getLogger("emberos.service")
 
 
 class AgentAPIHandler(BaseHTTPRequestHandler):
     """Minimal HTTP API handler for the agent service."""
 
-    agent = None  # Set by the service before starting
+    @property
+    def agent(self):
+        return self.server.agent
+
+    def _exclusive(self, handler, ident=None):
+        token = self.server.start_job(ident)
+        if token is None:
+            self._send_json(409, {"error": "A task is active."})
+            return
+        try:
+            handler()
+        finally:
+            self.server.finish_job(token)
 
     def log_message(self, format, *args):
         logger.debug("API: %s", format % args)
@@ -49,7 +61,7 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         if self.path == "/query":
             self._handle_query()
         elif self.path == "/restart":
-            self._handle_restart()
+            self._exclusive(self._handle_restart)
         elif self.path == "/status":
             self._handle_status()
         elif self.path == "/control":
@@ -65,11 +77,29 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "Not found"})
 
-    def _handle_query(self):
+    def _read_request(self):
         try:
             length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length).decode("utf-8")
-            data = json.loads(body)
+            if not 0 < length <= 1024 * 1024:
+                raise ValueError()
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError()
+            ident = data.get("request_id")
+            if ident is not None and (not isinstance(ident, str) or not 1 <= len(ident) <= 80):
+                raise ValueError()
+            return data
+        except (ValueError, RecursionError):
+            self._send_json(400, {"error": "Invalid request."})
+            return None
+
+    def _handle_query(self):
+        data = self._read_request()
+        if data is not None:
+            self._exclusive(lambda: self._query(data), data.get("request_id"))
+
+    def _query(self, data):
+        try:
             user_input = data.get("input", "")
             attached_files = data.get("attached_files", [])
 
@@ -92,11 +122,11 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                         if user_input else
                         f"[Attached file(s)]\n{file_content}"
                     )
-                    response = self.agent.run_once(combined)
+                    response = "Stopped." if self.agent.interrupt_flag else self.agent.run_once(combined)
                 else:
                     response = self.agent.run_once(user_input)
                 self._send_json(200, {"response": response,
-                                      "pending_confirmation": bool(self.agent.pending_confirmation)})
+                                      "pending_confirmation": bool(self.agent.pending_confirmation and not self.agent.interrupt_flag)})
             else:
                 self._send_json(503, {"error": "Agent not initialized"})
         except Exception as e:
@@ -115,42 +145,38 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
 
     def _handle_status(self):
         try:
+            active = self.server.active_job()
             status = {
+                "busy": active is not None,
                 "service": "running",
                 "runtime_server": self.agent.bitnet.get_server_status() if self.agent else "unknown",
                 "gpu_mode": self.agent.config.gpu_mode if self.agent else "unknown",
                 "model": "local",
                 "memory_entries": self.agent.conv_store.get_session_count(self.agent.session_id) if self.agent else 0,
                 "server_port": self.agent.bitnet.server_port if self.agent else 0,
-                "has_snapshots": self.agent.snapshot_mgr.has_snapshots() if self.agent else False,
+                "has_snapshots": self.agent.snapshot_mgr.available() if self.agent else False,
             }
             self._send_json(200, status)
         except Exception as e:
             self._send_json(500, {"error": str(e)})
 
     def _handle_control(self):
-        """Handle control actions: interrupt, rollback."""
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length).decode("utf-8")
-            data = json.loads(body)
-            action = data.get("action", "")
-
-            if not self.agent:
-                self._send_json(503, {"error": "Agent not initialized"})
-                return
-
-            if action == "interrupt":
-                self.agent.interrupt_flag = True
-                self._send_json(200, {"status": "interrupt signal sent"})
-            elif action == "rollback":
-                result = self.agent.run_once("undo")
-                self._send_json(200, {"status": "confirmation required", "detail": result})
+        data = self._read_request()
+        if data is None:
+            return
+        if data.get("action") == "interrupt":
+            if self.server.interrupt(data.get("request_id")):
+                self._send_json(200, {"status": "Stop requested."})
             else:
-                self._send_json(400, {"error": f"Unknown action: {action}"})
-        except Exception as e:
-            logger.exception("Control handler error")
-            self._send_json(500, {"error": str(e)})
+                self._send_json(409, {"error": "No matching task."})
+        elif data.get("action") == "rollback":
+            self._exclusive(self._preview_undo)
+        else:
+            self._send_json(400, {"error": "Unknown control."})
+
+    def _preview_undo(self):
+        result = self.agent.run_once("undo")
+        self._send_json(200, {"status": "confirmation required", "detail": result})
 
     def _send_json(self, code: int, data: dict):
         body = json.dumps(data).encode("utf-8")
@@ -159,77 +185,6 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
-
-
-def _find_free_port(host: str, start_port: int) -> int:
-    import socket
-    for i in range(5):
-        port = start_port + i
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            if sock.connect_ex((host, port)) != 0:
-                return port
-        finally:
-            sock.close()
-    return start_port
-
-
-def _evict_port(host: str, port: int) -> None:
-    """Kill any process already bound to host:port so we always own our port."""
-    import socket, time
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        occupied = sock.connect_ex((host, port)) == 0
-    finally:
-        sock.close()
-
-    if not occupied:
-        return
-
-    killed = False
-    try:
-        import psutil
-        for conn in psutil.net_connections(kind="inet"):
-            if conn.laddr and conn.laddr.port == port and conn.pid:
-                try:
-                    proc = psutil.Process(conn.pid)
-                    logger.info("Evicting stale service PID %d on port %d", conn.pid, port)
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                    killed = True
-                except (psutil.NoSuchProcess, psutil.TimeoutExpired):
-                    try:
-                        proc.kill()
-                        killed = True
-                    except Exception:
-                        pass
-                except psutil.AccessDenied:
-                    # Fall through to taskkill below
-                    pass
-    except ImportError:
-        pass
-
-    if not killed:
-        # Fallback: netstat + taskkill (always available on Windows)
-        import subprocess
-        try:
-            result = subprocess.run(
-                ["netstat", "-ano"], capture_output=True, text=True, timeout=5
-            )
-            for line in result.stdout.splitlines():
-                if f":{port} " in line and "LISTENING" in line:
-                    pid = line.split()[-1]
-                    if pid.isdigit():
-                        subprocess.run(
-                            ["taskkill", "/PID", pid, "/F"],
-                            capture_output=True, timeout=5,
-                        )
-                        logger.info("Killed stale service PID %s on port %d via taskkill", pid, port)
-                    break
-        except Exception as e:
-            logger.warning("Could not evict process on port %d: %s", port, e)
-
-    time.sleep(0.5)  # give the OS a moment to release the port
 
 
 def run_standalone(api_port: int = 0):
@@ -241,21 +196,17 @@ def run_standalone(api_port: int = 0):
     if api_port:
         config.agent_api_port = api_port
 
+    _setup_logging()
     agent = EmberAgent(config)
-    agent.start()
-
-    _evict_port(config.server_host, config.agent_api_port)
-    actual_port = _find_free_port(config.server_host, config.agent_api_port)
-    AgentAPIHandler.agent = agent
-
-    httpd = HTTPServer((config.server_host, actual_port), AgentAPIHandler)
-    logger.info("Agent API server listening on %s:%d", config.server_host, actual_port)
-
+    httpd = AgentServer((config.server_host, config.agent_api_port), AgentAPIHandler, agent)
     try:
+        agent.start()
+        logger.info("Agent API on %s:%d", config.server_host, config.agent_api_port)
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        httpd.interrupt()
         httpd.server_close()
         agent.stop()
 
@@ -283,10 +234,7 @@ try:
             self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
             logger.info("Service stop requested")
             if self._httpd:
-                self._httpd.shutdown()
-            if self._agent:
-                self._agent.conv_store.close()
-                self._agent.stop()
+                self._httpd.interrupt()
             win32event.SetEvent(self.hWaitStop)
 
         def SvcDoRun(self):
@@ -297,20 +245,18 @@ try:
             )
             logger.info("Service starting...")
 
+            server_thread = None
             try:
                 from emberos.agent import EmberAgent
                 from emberos.config import load_config
 
                 config = load_config()
+                _setup_logging()
                 self._agent = EmberAgent(config)
+                self._httpd = AgentServer((config.server_host, config.agent_api_port),
+                                          AgentAPIHandler, self._agent)
                 self._agent.start()
-
-                _evict_port(config.server_host, config.agent_api_port)
-                actual_port = _find_free_port(config.server_host, config.agent_api_port)
-                AgentAPIHandler.agent = self._agent
-                self._httpd = HTTPServer((config.server_host, actual_port), AgentAPIHandler)
-
-                logger.info("Agent API on %s:%d", config.server_host, actual_port)
+                logger.info("Agent API on %s:%d", config.server_host, config.agent_api_port)
 
                 # Run HTTP server in a thread
                 server_thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
@@ -322,7 +268,10 @@ try:
                 logger.exception("Service fatal error")
             finally:
                 if self._httpd:
-                    self._httpd.shutdown()
+                    if server_thread and server_thread.is_alive():
+                        self._httpd.shutdown()
+                    self._httpd.interrupt()
+                    self._httpd.server_close()
                 if self._agent:
                     self._agent.stop()
                 logger.info("Service stopped")

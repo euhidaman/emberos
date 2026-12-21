@@ -117,6 +117,11 @@ class SnapshotManager:
                 active.append(meta)
         return [m for m in active if m["job_id"] == active[0]["job_id"]]
 
+    def available(self):
+        """Check journal status without recovery while a move can be active."""
+        return any("job_id" in row and row.get("state") != "undone"
+                   for row in self.list_snapshots())
+
     def has_snapshots(self):
         return bool(self.peek_last_batch())
 

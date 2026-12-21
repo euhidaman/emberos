@@ -628,7 +628,6 @@ class EmberAgent:
                     cancelled=lambda: getattr(self, "interrupt_flag", False),
                 )
                 if result.get("interrupted"):
-                    self.interrupt_flag = False
                     return (f"Stopped after {result['total_moved']} moves. "
                             f"{result['remaining']} moves remain. Request a new preview to continue.")
                 if "error" in result:
@@ -647,7 +646,6 @@ class EmberAgent:
                 job = self.snapshot_mgr.new_job()
                 for src, dst in zip(params["sources"], params["destinations"]):
                     if self.interrupt_flag:
-                        self.interrupt_flag = False
                         results.append("Interrupted.")
                         break
                     results.append(move_file(src, dst, snapshot_mgr=self.snapshot_mgr, job_id=job))
@@ -664,7 +662,6 @@ class EmberAgent:
                 job = self.snapshot_mgr.new_job()
                 for path in paths:
                     if self.interrupt_flag:
-                        self.interrupt_flag = False
                         results.append("Interrupted.")
                         break
                     try:
@@ -757,6 +754,8 @@ class EmberAgent:
 
         from emberos.router import route
         result = route(user_input, self.llm)
+        if self.interrupt_flag:
+            return "Stopped."
         tool  = result.get("tool")
         chain = result.get("chain")
 
@@ -770,6 +769,8 @@ class EmberAgent:
             # Multi-step: run each handler in order and collect outputs
             outputs = []
             for step in chain:
+                if self.interrupt_flag:
+                    return "Stopped."
                 handler = self._tool_handler_map.get(step)
                 if not handler:
                     continue
@@ -3069,6 +3070,9 @@ class EmberAgent:
             logger.error("LLM call failed: %s", e)
             return f"[Error communicating with LLM: {e}]"
 
+        if self.interrupt_flag:
+            return "Stopped."
+
         # Check for tool calls in response
         tool_calls_raw = self._extract_tool_calls(response)
         tool_calls_json = None
@@ -3110,7 +3114,6 @@ class EmberAgent:
 
             # Check if interrupted
             if self.interrupt_flag:
-                self.interrupt_flag = False
                 self._store_turn(user_input, f"Task interrupted. Partial results:\n{tool_result_msg}")
                 return f"Task interrupted. Partial results:\n{tool_result_msg}"
 
