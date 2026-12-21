@@ -101,12 +101,18 @@ On Windows, `launch.ps1` starts the current user's backend and tray. See the [lo
 
 ## 🛡️ Protections: Snapshots & Rollbacks
 
-### Predictive Preservation 
-Operating against underlying drives natively introduces risk. EmberOS negates issues comprehensively by issuing background context-snapshots directly mapped to data\backups\ before **any** destructive file action occurs iteratively.
+The recovery journal records each approved file effect. It preserves the original file and records the exact paths and identities. Undo checks the current files before each recovery action.
 
-**Mistake a procedure? Simple reversal:**
-* **User**: "Actually undo that last move entirely."
-* **EmberOS**: "Rollback protocol initiated. Restoring 5 file mappings entirely."
+1. Enter `undo` or select Undo in the desktop client.
+2. Review the job ID and the listed paths.
+3. Enter `undo file N` to select one entry, if necessary.
+4. Approve the current preview.
+
+Use `:snapshots` in the CLI to find the recent job and action IDs. Enter `undo job JOB_ID` to recover an earlier job.
+
+If the service reports a conflict, keep the current file and the backup. Review the stage and backup paths in the preview. Use the operating system file manager to copy a retained original to a new, unused path if automatic recovery is unavailable.
+
+The default backup limit is 1 GiB. The service retains unresolved and legacy backups. See the [file recovery instructions](README.md#file-recovery) for the storage limit and retention settings.
 
 ---
 
@@ -116,7 +122,8 @@ If electing to use the REPL interface, several explicit directives stand ready:
 * :status — Renders immediate model states, GPU routing metrics, and local memory footprints instantly.
 * :clear — Flushes visible terminal history safely.
 * :theme — Flips current ANSI graphical variables predictably.
-* :rollback — Reverts the last recognized dangerous file execution command.
+* `:snapshots` — Show recent job IDs, action IDs, and recovery paths.
+* `:rollback` — Preview recovery for the last job.
 * :exit / :quit — Kills current foreground pipeline safely.
 
 ---

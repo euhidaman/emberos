@@ -256,7 +256,7 @@ The automated policy suite uses actual loopback services and copies of project f
 | Current-user API and listener proof | DPAPI and WPF native checks pending | Native check pending | Real loopback and POSIX permission checks passed |
 | Direct, manifest, and JSON policy | Native check pending | Native check pending | Real direct and registry dispatch passed. Manifest handler selection passed without a live model. |
 | Shared task control and preview cancellation | Native test pending | Native test pending | Real loopback checks passed |
-| File recovery | Native test pending | Native test pending | Restored project file bytes matched |
+| File recovery | Native test pending | Native test pending | Real file effects, process exits, and exact job recovery passed |
 | Voice process and absent packs | Native test pending | Native test pending | Actual Python process and CLI checks passed |
 | Desktop voice controls | XAML resource check passed. WPF runtime unverified. | Tk runtime unverified | Tk runtime unverified |
 | CPU capture, output, and rate conversion | Unverified | Unverified | Unverified |
@@ -341,3 +341,66 @@ A separate constrained process check used the normal service and CLI commands in
 | Text Stop acknowledgement across four suite runs | 0.55–1.13 ms |
 
 The process exited with code 0 and removed its API credential. The disk measurement excludes installed dependencies and model packs. The native Windows and macOS checks remain unverified. ARM64, GPU fallback, acoustic latency, live model execution, and native desktop permissions remain unverified. The 2-core and 4 GiB resource limits remain engineering targets.
+
+
+## File recovery and crash checks
+
+The CLI, WPF, and portable desktop use the same service recovery path. No model pack or accelerator is necessary. The journal records the original and output identities, paths, digests, job ID, and state.
+
+| State | Meaning |
+| --- | --- |
+| `staging` | The service prepares data for the action. |
+| `prepared` | The record exists before the public file effect. |
+| `committed` | The service verifies the result. |
+| `undoing` | The service starts an approved recovery action. |
+| `undone` | The service verifies the recovery result. |
+| `aborted` | The service finds no public file effect. |
+| `uncertain` | The service cannot prove a complete effect or recovery. |
+
+The service reconciles incomplete records from the actual file state. It blocks repeat effects on an uncertain path. An approved Undo can restore an exact displaced original when the public path is vacant. Other uncertain records require manual review.
+
+New output uses a private stage on the target volume. For replacement and deletion, the stage retains the original file identity. The journal also retains a verified copy of the original. Ordinary Undo removes an unchanged new output or restores the retained original. Directory recovery checks directory identity and removes only empty directories.
+
+The data limit is 1 GiB by default. The record limit is 4,096. The storage check includes retained file data and staged output. Output preparation can use more disk space before the final size check. If a process exits during preparation, a retained stage can require manual review. The service refuses publication when the size exceeds the limit.
+
+At startup, the service removes eligible terminal records after the configured retention period. It preserves uncertain, active, legacy, and altered backups. The CLI displays the backup and stage paths. Use the instructions in the [user guide](../USER_GUIDE.md) for manual recovery.
+
+### Native smoke tests for recovery
+
+Use Python 3.11 on each target system. Use a disposable copy of the project and keep the local model packs absent.
+
+1. Run `python -B -m unittest discover -s tests -p test_recovery.py -v`.
+2. Run `python -B -m unittest discover -s tests -v`.
+3. Start the service with `python -B -m emberos.service`.
+4. Use the CLI or native desktop to approve a copy or document write on a project copy.
+5. Restart the service.
+6. Enter `undo job JOB_ID` and approve the preview.
+7. Compare the recovered files with their original bytes.
+8. Record the OS, architecture, filesystem, test count, and any native failures.
+
+The native atomic rename refuses a destination that exists. Linux uses `renameat2`, macOS uses `renamex_np`, and Windows uses `os.rename`. Cross-volume moves and filesystems without the necessary exclusive rename can fail. The service retains the journal for review. The native Windows and macOS permission paths require checks. ACL preservation for replacement files and power-loss durability require native evidence.
+
+### Phase 05 native Linux observations
+
+The final suite passed 128 tests in each of four runs, with zero skips. It retains all 98 earlier tests and adds 30 recovery and policy tests. Three runs used disposable project copies, two CPU cores, and a 4 GiB address-space limit. They used hash seeds 17, 31, and 83. The time zones were UTC, America/Toronto, and Europe/Paris. The last run used reverse test order and a 1 ms Python thread switch interval.
+
+The new tests use actual project files, real loopback services, and real child process exits at journal boundaries. They cover partial effects, capacity limits, journal contention, stale approval, file conflicts, and exact job recovery. The older fixture-based tests remain in the suite.
+
+A separate constrained process check used Python 3.11.4 on Linux x86-64 with kernel `5.14.0-741.37.1.el9_9.0.1.x86_64`. The temporary copies used overlayfs. The configuration selected one inference thread and zero GPU layers. Two service starts used the normal CLI and service entry points. The check reused an API request ID after restart and verified distinct recovery job IDs.
+
+The check compared six copied project files with their original bytes after exact job recovery. Linux checks used the actual exclusive rename. A separate check preserved both names from an incomplete legacy link operation. The service check also verified a 256 by 256 pixel PNG from the existing project icon. Both services exited with code 0 and removed their local API credentials.
+
+| Measurement | Observation |
+| --- | --- |
+| Startup to authenticated status | 224.16 ms and 203.90 ms |
+| Initial resident memory | 43,084 KiB and 43,096 KiB |
+| Peak resident memory | 48,752 KiB and 43,744 KiB |
+| Idle CPU over 2 seconds | 0 ticks for each service at 100 ticks/s |
+| Model state and child processes | Stopped, 0 child processes |
+| Approved file effects and recovery | 2.96–74.83 ms per approval |
+| Text Stop acknowledgement across four suite runs | 0.54–1.10 ms |
+| Recorded actions before recovery | 7 |
+| Journal file data before recovery | 69,742 bytes |
+| Copied project and runtime files | 1,109,076 bytes |
+
+The disk value excludes installed dependencies and model packs. The two-core and 4 GiB limits remain engineering targets. Pillow was present. The PDF and DOCX libraries were absent. Native Windows and macOS behavior, ARM64, live models, GPU fallback, desktop permissions, acoustic latency, and native PDF, DOCX, and FFmpeg output remain unverified.

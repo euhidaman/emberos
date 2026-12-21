@@ -139,64 +139,113 @@ def create_directory(path: str) -> str:
     return f"Directory created: {p.resolve()}"
 
 
-def move_file(src: str, dst: str, snapshot_mgr=None, job_id=None) -> str:
+def move_file(src: str, dst: str, snapshot_mgr=None, job_id=None, *, cancelled=lambda: False, check=lambda: True) -> str:
     s = Path(src)
     if not s.exists():
+        if snapshot_mgr:
+            raise ValueError(f"Source not found: {src}")
         return f"Source not found: {src}"
     if snapshot_mgr:
         target = Path(dst) / s.name if Path(dst).is_dir() else Path(dst)
-        ident = snapshot_mgr.snapshot_file(src, "move", target, job_id)
-        from emberos.snapshot import move_exclusive
-        move_exclusive(s, target)
-        snapshot_mgr.commit(ident)
+        snapshot_mgr.move(src, target, "move", job_id, cancelled=cancelled, check=check)
     else:
         shutil.move(str(s), dst)
     return f"Moved: {src} → {dst}"
 
 
-def copy_file(src: str, dst: str) -> str:
-    s = Path(src)
+def copy_file(src: str, dst: str, snapshot_mgr=None, job_id=None, *,
+              cancelled=lambda: False, check=lambda: True) -> str:
+    s, target = Path(src).absolute(), Path(dst).absolute()
     if not s.exists():
-        return f"Source not found: {src}"
+        raise ValueError(f"Source not found: {src}")
+    if snapshot_mgr is None:
+        from emberos.snapshot import SnapshotManager
+        snapshot_mgr = SnapshotManager()
+    from emberos.snapshot import _fingerprint, _matches, _directory_id, private_recovery_path, MAX_RECORDS, copy_verified
+    from emberos.policy import scoped_tree
+
+    job = job_id or snapshot_mgr.new_job()
+
+    def copy_one(source, output, version, *, expect_new=False, target_check=lambda: True):
+        def writer(staged):
+            copy_verified(source, staged, version)
+        snapshot_mgr.write_output(output, "copy_file", writer, job, cancelled=cancelled,
+                                  expected_size=version["size"], expect_new=expect_new,
+                                  check=target_check, source_check=lambda: _matches(source, version))
+
+    if not check() or cancelled():
+        raise InterruptedError("The action stopped or the targets changed.")
+    if private_recovery_path(s):
+        raise ValueError("Select a source outside the recovery storage.")
     if s.is_dir():
-        # Complete the scope check before the first destination write.
-        for _ in scoped_files(s, strict=True):
-            pass
-        shutil.copytree(str(s), dst)
+        # Preflight the complete source tree. Copy only this list of files.
+        if os.path.lexists(target):
+            raise ValueError(f"Destination unavailable: {target}")
+        if target.is_relative_to(s):
+            raise ValueError("The destination must be outside the source directory.")
+        directories, files = [], []
+        for entry in scoped_tree(s, MAX_RECORDS):
+            if cancelled():
+                raise InterruptedError("Stopped.")
+            if entry.is_dir():
+                directories.append(entry)
+            else:
+                files.append((entry, _fingerprint(entry)))
+        if not check() or cancelled():
+            raise InterruptedError("The action stopped or the targets changed.")
+        owned = {}
+        for directory in directories:
+            output = target / directory.relative_to(s)
+            if output.parent in owned and _directory_id(output.parent) != owned[output.parent]:
+                raise ValueError(f"Parent changed: {output.parent}")
+            owned[output] = snapshot_mgr.create_directory(output, job, cancelled=cancelled, exclusive=True)
+        for source, version in files:
+            output = target / source.relative_to(s)
+            if os.path.lexists(output):
+                raise ValueError(f"Destination occupied: {output}")
+            copy_one(source, output, version, expect_new=True,
+                     target_check=lambda: _directory_id(output.parent) == owned[output.parent])
+        for directory in reversed(directories):
+            snapshot_mgr.copy_directory_metadata(directory, target / directory.relative_to(s),
+                                                 job, cancelled=cancelled)
     else:
-        Path(dst).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(s), dst)
+        if s == target:
+            raise ValueError("Select a different destination.")
+        version = _fingerprint(s)
+        if not check():
+            raise ValueError("The targets changed. Request a new preview.")
+        copy_one(s, target, version, target_check=check)
     return f"Copied: {src} → {dst}"
 
 
-def rename_file(path: str, new_name: str, snapshot_mgr=None) -> str:
+def rename_file(path: str, new_name: str, snapshot_mgr=None, job_id=None, *, cancelled=lambda: False, check=lambda: True) -> str:
     p = Path(path)
     if not p.exists():
+        if snapshot_mgr:
+            raise ValueError(f"File not found: {path}")
         return f"Not found: {path}"
     new_path = p.parent / new_name
     if snapshot_mgr:
-        from emberos.snapshot import move_exclusive
-        ident = snapshot_mgr.snapshot_file(path, "rename", new_path)
-        move_exclusive(p, new_path)
-        snapshot_mgr.commit(ident)
+        snapshot_mgr.move(path, new_path, "rename", job_id, cancelled=cancelled, check=check)
     else:
         p.rename(new_path)
     return f"Renamed: {p.name} → {new_name}"
 
 
-def delete_file(path: str, snapshot_mgr=None, job_id=None) -> str:
+def delete_file(path: str, snapshot_mgr=None, job_id=None, *, cancelled=lambda: False, check=lambda: True) -> str:
     p = Path(path)
     if not p.exists():
+        if snapshot_mgr:
+            raise ValueError(f"File not found: {path}")
         return f"Not found: {path}"
     if snapshot_mgr:
-        ident = snapshot_mgr.snapshot_file(path, "delete", job_id=job_id)
+        snapshot_mgr.write_output(p, "delete", None, job_id, cancelled=cancelled, check=check)
+        return f"Deleted: {path}"
     if p.is_dir():
         shutil.rmtree(str(p))
         return f"Deleted directory: {path}"
     else:
         os.remove(str(p))
-        if snapshot_mgr:
-            snapshot_mgr.commit(ident)
         return f"Deleted: {path}"
 
 
@@ -488,10 +537,10 @@ def _validate_move(root: Path, move: dict) -> None:
 
 
 def execute_move_plan(folder: str, moves: list[dict], snapshot_mgr=None, operation="smart_organize",
-                      *, cancelled=None) -> dict:
+                      *, cancelled=None, job_id=None) -> dict:
     """Preflight the whole approved list, then move only its entries."""
     root = Path(folder)
-    job = snapshot_mgr.new_job() if snapshot_mgr else None
+    job = (job_id or snapshot_mgr.new_job()) if snapshot_mgr else None
     moved = {}
     created_dirs = {}
     def stopped():
@@ -513,31 +562,26 @@ def execute_move_plan(folder: str, moves: list[dict], snapshot_mgr=None, operati
             destination = Path(move["destination"])
             _validate_move(root, move)
             parent = destination.parent
-            try:
-                parent.mkdir()
-            except FileExistsError:
-                pass
-            else:
-                info = parent.stat()
-                if info.st_ino:
-                    created_dirs[parent] = [info.st_dev, info.st_ino]
             if snapshot_mgr:
-                ident = snapshot_mgr.snapshot_file(str(source), operation, destination, job,
-                                                   created_dir_id=created_dirs.get(parent))
-            _validate_move(root, move)
-            if os.name == "nt":
-                source.rename(destination)  # Windows rename refuses existing destinations.
+                owned = snapshot_mgr.move(
+                    source, destination, operation, job, created_dirs.get(parent),
+                    cancelled=cancelled or (lambda: False),
+                    check=lambda: _validate_move(root, move) is None, create_parent=True)
+                if owned:
+                    created_dirs[parent] = owned
             else:
-                os.link(source, destination)
-                source.unlink()
-            if snapshot_mgr:
-                snapshot_mgr.commit(ident)
+                parent.mkdir(exist_ok=True)
+                _validate_move(root, move)
+                from emberos.snapshot import move_exclusive
+                move_exclusive(source, destination)
             group = destination.parent.name
             moved[group] = moved.get(group, 0) + 1
+    except InterruptedError:
+        return stopped()
     except (OSError, ValueError, RuntimeError) as exc:
         count = sum(moved.values())
-        return {"error": f"Stopped after {count} moves: {exc}. Request a new preview.",
-                "moved": moved, "total_moved": count}
+        return {"error": f"Stopped after {count} moves with verified results. Review the journal for incomplete actions. {exc}",
+                "moved": moved, "total_moved": count, "job_id": job}
     return {"moved": moved, "total_moved": sum(moved.values())}
 
 

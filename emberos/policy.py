@@ -148,15 +148,45 @@ def scoped_entry(path, *, strict=False):
 def scoped_files(root, *, strict=False):
     """Walk a selected folder without traversing redirected entries."""
     root = Path(local_path(str(Path(root).absolute())))
+    from emberos.snapshot import private_recovery_path
+    if private_recovery_path(root):
+        raise PolicyError("Select a folder outside the recovery storage.")
     def fail(error):
         raise error
     for base, folders, names in os.walk(root, followlinks=False, onerror=fail if strict else None):
         parent = Path(base)
-        folders[:] = [name for name in folders if scoped_entry(parent / name, strict=strict)]
+        folders[:] = [name for name in folders if not private_recovery_path(parent / name)
+                      and scoped_entry(parent / name, strict=strict)]
         for name in names:
             path = parent / name
             if scoped_entry(path, strict=strict) and path.is_file():
                 yield path
+
+
+def scoped_tree(root, limit):
+    """Return the exact entries for a bounded directory copy, including empty folders."""
+    from emberos.snapshot import private_recovery_path
+    root = Path(local_path(str(Path(root).absolute())))
+    if private_recovery_path(root):
+        raise PolicyError("Select a folder outside the recovery storage.")
+    entries = []
+    def fail(error):
+        raise error
+    for base, folders, names in os.walk(root, followlinks=False, onerror=fail):
+        parent = Path(base)
+        entries.append(parent)
+        folders[:] = sorted(name for name in folders if not private_recovery_path(parent / name))
+        for name in folders:
+            scoped_entry(parent / name, strict=True)
+        for name in sorted(names):
+            path = parent / name
+            scoped_entry(path, strict=True)
+            entries.append(path)
+            if len(entries) > limit:
+                raise PolicyError("The copy exceeds the recovery record limit.")
+        if len(entries) + len(folders) > limit:
+            raise PolicyError("The copy exceeds the recovery record limit.")
+    return entries
 
 
 def path_observation(paths):
@@ -360,6 +390,9 @@ def normalize_arguments(tool, arguments):
         elif key in PATH_LIST_KEYS:
             args[key] = [local_path(item) for item in value]
             paths.extend(args[key])
+    from emberos.snapshot import private_recovery_path
+    if any(private_recovery_path(path) for path in paths):
+        raise PolicyError("Select a path outside the recovery storage.")
     if tool in {"delete_file", "move_file", "rename_file"}:
         path = Path(args.get("path") or args["src"])
         if not path.is_file():

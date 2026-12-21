@@ -19,9 +19,9 @@ from emberos.context import SystemContextMonitor
 from emberos.llm_client import LLMClient
 from emberos.memory import ConversationStore, VectorStore, ContextWindowManager
 from emberos.snapshot import SnapshotManager
-from emberos.tools import ToolRegistry
+from emberos.tools import ToolRegistry, RECOVERABLE_OUTPUTS
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, MAX_CALLS,
-                            PolicyError, authorize, digest, local_path,
+                            PolicyError, authorize, digest, local_path, READ_ONLY,
                             path_observation, parse_json, relevant_names)
 
 logger = logging.getLogger("emberos.agent")
@@ -450,7 +450,7 @@ class EmberAgent:
         self.ctx_manager = ContextWindowManager(self.config)
         self.ctx_manager.bind_stores(self.conv_store, self.vector_store)
         self.context_monitor = SystemContextMonitor()
-        self.snapshot_mgr = SnapshotManager()
+        self.snapshot_mgr = SnapshotManager(self.config.snapshot_max_bytes)
 
         # Notes manager (lazy-loaded to avoid circular import at module level)
         self._notes_mgr = None
@@ -652,6 +652,13 @@ class EmberAgent:
             self._local_identity = (LOCAL_PRINCIPAL, uuid.uuid4().hex, 0)
         return self._local_identity
 
+    def _journal_job(self):
+        identity = self._identity()
+        if getattr(self, "_journal_identity", None) != identity:
+            self._journal_identity = identity
+            self._journal_id = uuid.uuid4().hex
+        return self._journal_id
+
     def _registry(self):
         if not hasattr(self, "tools"):
             self.tools = ToolRegistry(task_manager=lambda: self._task_mgr)
@@ -699,7 +706,9 @@ class EmberAgent:
             if records != params["records"]:
                 raise PolicyError("The tasks changed. Request a new preview.")
             return digest(records)
-        # Move plan and Undo validate each file at the transaction boundary.
+        if action == "undo_last":
+            return self.snapshot_mgr.observation(params["ids"])
+        # Move plans also validate each file at the transaction boundary.
         return digest(params)
 
     def _queue_preview(self, action, params, description, message=None):
@@ -729,7 +738,8 @@ class EmberAgent:
             return "Stopped."
         result = registry.execute_tool(name, args, identity=self._identity(),
                                        source="direct", cancelled=self._cancelled,
-                                       snapshot_mgr=getattr(self, "snapshot_mgr", None))
+                                       snapshot_mgr=getattr(self, "snapshot_mgr", None),
+                                       journal_job_id=self._journal_job())
         return str(result.result) if result.success else f"Error: {result.error}"
 
     def _read_scope(self, name, params):
@@ -749,7 +759,12 @@ class EmberAgent:
             if decision == "deny":
                 return "The policy denied this action."
             reviewed.append({"tool": call["tool"], "params": args, "observation": observation})
-            lines.append(f"  {call['tool']}: {json.dumps(args, ensure_ascii=True)}")
+            name = call["tool"]
+            lines.append(f"  {name}: {json.dumps(args, ensure_ascii=True)}")
+            if (name not in READ_ONLY and name not in RECOVERABLE_OUTPUTS and
+                    name not in ("move_file", "rename_file", "delete_file", "copy_file",
+                                 "create_directory", "organize_folder")):
+                lines.append(f"  File Undo is unavailable for {name}.")
         lines.append("Type yes to approve, or no to cancel.")
         return self._queue_preview("registry", {"calls": reviewed, "source": source},
                                    "Execute the listed actions.", "\n".join(lines))
@@ -790,7 +805,7 @@ class EmberAgent:
             return "Invalid file number. Request an undo preview again."
         selected = ids[int(match.group(1)) - 1]
         return self._queue_preview("undo_last", {"ids": [selected]},
-                                   f"Restore selected action {selected}?")
+                                   f"Recover {self.snapshot_mgr.describe(self.snapshot_mgr._load(selected))}?")
 
     def _execute_confirmed(self, action: dict, approval: Approval, preview_identity) -> str:
         """Execute a previously confirmed action."""
@@ -812,7 +827,7 @@ class EmberAgent:
                     params["folder"], params["move_plan"],
                     snapshot_mgr=self.snapshot_mgr,
                     operation="organize" if act == "organize_folder" else act,
-                    cancelled=self._cancelled,
+                    cancelled=self._cancelled, job_id=self._journal_job(),
                 )
                 if result.get("interrupted"):
                     return (f"Stopped after {result['total_moved']} moves. "
@@ -830,7 +845,8 @@ class EmberAgent:
                                   approval.expires)
                 result = self._registry().execute_tool(
                     "delete_file", params, identity=self._identity(), source="direct",
-                    approval=permit, cancelled=self._cancelled, snapshot_mgr=self.snapshot_mgr)
+                    approval=permit, cancelled=self._cancelled, snapshot_mgr=self.snapshot_mgr,
+                    journal_job_id=self._journal_job())
                 return str(result.result) if result.success else f"Error: {result.error}"
             elif act == "registry":
                 results = []
@@ -849,7 +865,8 @@ class EmberAgent:
                         plan["tool"], plan["params"], identity=self._identity(),
                         source=params["source"], approval=permit,
                         cancelled=self._cancelled,
-                        snapshot_mgr=getattr(self, "snapshot_mgr", None))
+                        snapshot_mgr=getattr(self, "snapshot_mgr", None),
+                        journal_job_id=self._journal_job())
                     results.append(str(result.result) if result.success else f"Error: {result.error}")
                     if not result.success:
                         break
@@ -865,7 +882,7 @@ class EmberAgent:
                 if not paths:
                     return "No files to delete."
                 results = []
-                job = self.snapshot_mgr.new_job()
+                job = self._journal_job()
                 for path, observation in zip(paths, params["observations"]):
                     if self._cancelled():
                         results.append("Interrupted.")
@@ -874,10 +891,13 @@ class EmberAgent:
                         if path_observation((path,)) != observation:
                             results.append(f"Target changed: {path}")
                             break
-                        msg = delete_file(path, snapshot_mgr=self.snapshot_mgr, job_id=job)
+                        msg = delete_file(path, snapshot_mgr=self.snapshot_mgr, job_id=job,
+                                          cancelled=self._cancelled,
+                                          check=lambda: path_observation((path,)) == observation)
                         results.append(msg)
                     except Exception as e:
                         results.append(f"Failed to delete {path}: {e}")
+                        break
                 self._ctx["last_files"] = []
                 return "\n".join(results) if results else "No files were deleted."
             elif act == "undo_last":
@@ -886,7 +906,7 @@ class EmberAgent:
                     if self._cancelled():
                         results.append("Stopped.")
                         break
-                    results.append(self.snapshot_mgr.rollback_by_id(ident))
+                    results.append(self.snapshot_mgr.rollback_by_id(ident, cancelled=self._cancelled))
                 return "\n".join(results)
             else:
                 return f"Unknown confirmed action: {act}"
@@ -2185,7 +2205,7 @@ class EmberAgent:
     def _preview_task_removal(self, tasks):
         if not tasks:
             return "No tasks to remove."
-        lines = ["Remove these tasks?"]
+        lines = ["Remove these tasks? File Undo is unavailable for this action."]
         for task in tasks:
             lines.append(f"  #{task['id']} {task['title']}")
         lines.append("Type yes to approve, or no to cancel.")
@@ -2339,7 +2359,10 @@ class EmberAgent:
 
     def _handle_undo(self, user_input: str) -> str:
         """Show a preview of the last operation and ask for confirmation to undo it."""
-        batch = self.snapshot_mgr.peek_last_batch()
+        job = re.fullmatch(r"undo job ([A-Za-z0-9_-]{1,128})", user_input.strip(), re.I)
+        if user_input.lower().strip().startswith("undo job") and not job:
+            return "Specify the job ID."
+        batch = self.snapshot_mgr.batch(job.group(1) if job else None)
         if not batch:
             return "Nothing to undo — no recent operations found."
 
@@ -2352,12 +2375,12 @@ class EmberAgent:
                 return "Invalid file number."
             batch = [batch[index]]
 
-        lines = [f"Undo job {batch[0]['job_id']}:"]
+        lines = [f"Undo job {batch[0]['job_id']}"]
         for index, entry in enumerate(batch, 1):
-            lines.append(f"{index}. {entry['original_path']} ({entry['state']})")
+            lines.append(f"{index}. {self.snapshot_mgr.describe(entry)}")
         lines.append("Type yes to confirm, no to cancel, or undo file N to select a file.")
         return self._queue_preview("undo_last", {"ids": [entry["id"] for entry in batch]},
-                                   "Restore selected files.", "\n".join(lines))
+                                   "Recover selected actions.", "\n".join(lines))
 
     def _handle_grep(self, user_input: str) -> str:
         from use_cases.file_analysis import grep_file
@@ -3448,7 +3471,9 @@ class EmberAgent:
             if self._cancelled():
                 return "Stopped."
             result = registry.execute_tool(call["tool"], call["params"],
-                                           identity=self._identity(), cancelled=self._cancelled)
+                                           identity=self._identity(), cancelled=self._cancelled,
+                                           snapshot_mgr=self.snapshot_mgr,
+                                           journal_job_id=self._journal_job())
             results.append(str(result.result) if result.success else f"Error: {result.error}")
             if not result.success:
                 break

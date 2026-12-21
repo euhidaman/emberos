@@ -23,14 +23,31 @@ The service binds to IPv4 loopback. The API credential changes each time the ser
 
 The service uses one action policy for direct requests, manifest intents, and JSON tool proposals. The policy checks tool names, arguments, and resolved targets. Destructive, privileged, or external actions require an exact preview and approval. A preview expires after 300 seconds. The old confirmation cannot authorize a different plan. A model can propose actions only. Arbitrary shell commands are prohibited.
 
-The CLI and desktop clients retain Stop independently of the model. File moves and deletes use the recovery journal. See the [policy smoke checks and evidence](desktop/README.md#local-policy-and-api-access).
+The CLI and desktop clients retain Stop independently of the model. File effects use the shared recovery journal. See the [policy smoke checks and evidence](desktop/README.md#local-policy-and-api-access).
+
+## File recovery
+
+The file journal protects moves, renames, deletes, copies, file writes, and document output. It also covers new directories and supported archive and media output. The service uses the same journal on Windows, macOS, and Linux.
+
+1. Enter `undo` to preview the last job.
+2. Enter `undo job JOB_ID` to preview a specific job. Use `:snapshots` in the CLI to find recent job IDs.
+3. Select `undo file N` in the preview to recover one entry.
+4. Approve the exact preview. Use the current approval token when the CLI requests it.
+
+Undo compares file identities and contents. It preserves files with edits, replacement files, and pre-existing directories. The service restores a displaced original only to a vacant path. A conflict can require manual recovery.
+
+The journal resides in `data/backups`. Private stage directories with names of the form `.emberos-ACTION_ID` retain originals on their source volumes. Keep the journal and these directories until recovery is complete.
+
+The default backup limit is 1 GiB of file data and 4,096 records. Set `snapshot_max_bytes` in the `[agent]` section of `config/emberos.toml` to change the byte limit. The default retention period for completed recovery records is seven days. The service retains active, uncertain, and legacy backups for review.
+
+See the [recovery tests and limits](desktop/README.md#file-recovery-and-crash-checks) for native observations and gaps.
 
 ## ✨ Key Features
 
 - **Local inference:** The assistant uses a local runtime. A browser request requires approval.
 - **⚡ Super-efficient Runtime:** Built alongside `llama.cpp` and `bitnet.cpp` loading tools to execute small footprint models like the 1.58-bit model configurations.
 - **Desktop integration:** The policy checks native capabilities before dispatch. Platform verification continues.
-- **File recovery:** Use Undo to restore journaled file moves or deletes.
+- **File recovery:** Use Undo to recover journaled moves, deletes, copies, file writes, and document output.
 - **🧠 Continuous Memory:** Keep track of personal facts and persistent preferences spanning throughout conversational sessions via native snapshot storage.
 - **🎨 Rich Multi-Modal Interface:** Utilize either the robust native terminal REPL or the convenient desktop GUI.
 

@@ -12,10 +12,23 @@ from typing import Any, Callable, Optional
 from emberos.config import ROOT_DIR
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, PolicyError,
                             authorize, normalize_arguments, path_observation,
-                            validate_value, DENIED, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY)
+                            validate_value, OUTPUT_KEYS, DENIED, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY)
 
 
 logger = logging.getLogger("emberos.tools")
+
+# Writer success prefixes are part of the existing tool result contract.
+RECOVERABLE_OUTPUTS = {
+    "write_file": ("Written ",),
+    "write_document": ("Document saved: ", "PDF saved: ", "DOCX saved: "),
+    "compress_to_zip": ("Archive created: ",),
+    "resize_image": ("Resized to ",),
+    "convert_image": ("Converted to ",),
+    "rotate_image": ("Rotated ",),
+    "extract_audio": ("Audio extracted: ",),
+    "extract_video_clip": ("Clip saved: ",),
+    "take_screenshot": ("Screenshot saved: ",),
+}
 
 @dataclass
 class ToolResult:
@@ -114,7 +127,13 @@ class ToolRegistry:
     def decision(self, name, params, identity, source):
         args, paths, overwrites = self.prepare(name, params, source)
         target = ActionTarget(source, paths, overwrites)
-        observation = path_observation(paths)
+        if name == "copy_file" and Path(args["src"]).is_dir():
+            from emberos.policy import scoped_tree
+            from emberos.snapshot import MAX_RECORDS
+            paths_to_check = (*paths, *(str(path) for path in scoped_tree(args["src"], MAX_RECORDS)))
+        else:
+            paths_to_check = paths
+        observation = path_observation(paths_to_check)
         if name in ("complete_task", "remove_task"):
             manager = self.task_manager() if self.task_manager else _get_task_manager()
             observation = digest(manager.select_ids([args["task_id"]]))
@@ -122,9 +141,10 @@ class ToolRegistry:
         return args, observation, decision
 
     def execute_tool(self, name, params, *, identity=None, source="proposal",
-                     approval=None, snapshot_mgr=None, cancelled=lambda: False):
+                     approval=None, snapshot_mgr=None, cancelled=lambda: False, journal_job_id=None):
         """Dispatch only a validated action within the local policy."""
         identity = identity or (LOCAL_PRINCIPAL, uuid4().hex, 0)
+        journal_job_id = journal_job_id or uuid4().hex
         try:
             args, observation, decision = self.decision(name, params, identity, source)
             plan = {"tool": name, "params": args}
@@ -142,11 +162,39 @@ class ToolRegistry:
             if name in ("add_task", "list_tasks", "complete_task"):
                 manager = self.task_manager() if self.task_manager else _get_task_manager()
                 output = _run_task_tool(manager, name, args)
-            elif name in ("move_file", "rename_file", "delete_file"):
+            elif name in ("move_file", "rename_file", "delete_file", "copy_file"):
                 from use_cases import file_ops
                 from emberos.snapshot import SnapshotManager
                 func = getattr(file_ops, name)
-                output = func(**args, snapshot_mgr=snapshot_mgr or SnapshotManager())
+                kwargs = {"snapshot_mgr": snapshot_mgr or SnapshotManager(),
+                          "job_id": journal_job_id, "cancelled": cancelled,
+                          "check": lambda: self.decision(name, args, identity, source)[1] == observation}
+                output = func(**args, **kwargs)
+            elif name == "create_directory":
+                from emberos.snapshot import SnapshotManager
+                manager = snapshot_mgr or SnapshotManager()
+                manager.create_directory(args["path"], journal_job_id, cancelled=cancelled,
+                                         check=lambda: self.decision(name, args, identity, source)[1] == observation)
+                output = f"Directory created: {args['path']}"
+            elif name in RECOVERABLE_OUTPUTS:
+                from emberos.snapshot import SnapshotManager
+                manager = snapshot_mgr or SnapshotManager()
+                key = OUTPUT_KEYS[name]
+                target = args[key]
+                def writer(staged):
+                    result = self._tools[name].func(**{**args, key: str(staged)})
+                    # The output producers report failures as text. Accept
+                    # only their explicit success result before publication.
+                    if not result.startswith(RECOVERABLE_OUTPUTS[name]):
+                        raise ValueError(result)
+                    return result.replace(str(staged), target)
+                _, paths, _ = self.prepare(name, args, source)
+                inputs = tuple(path for path in paths if path != target)
+                input_observation = path_observation(inputs)
+                output = manager.write_output(
+                    target, name, writer, journal_job_id, cancelled=cancelled,
+                    check=lambda: self.decision(name, args, identity, source)[1] == observation,
+                    source_check=lambda: path_observation(inputs) == input_observation)
             else:
                 output = self._tools[name].func(**args)
             return ToolResult(True, output)
@@ -171,8 +219,15 @@ class ToolRegistry:
                     raise PolicyError("A proposal requires approval or is prohibited.")
         except (PolicyError, ValueError, OSError, RuntimeError) as exc:
             return [ToolResult(False, error=str(exc))]
-        return [self.execute_tool(call["tool"], call["params"], identity=identity)
-                for call in calls]
+        results = []
+        job = uuid4().hex
+        for call in calls:
+            result = self.execute_tool(call["tool"], call["params"], identity=identity,
+                                       journal_job_id=job)
+            results.append(result)
+            if not result.success:
+                break
+        return results
 
     def _register_builtins(self) -> None:
         """Register all built-in tools."""
@@ -758,7 +813,7 @@ class ToolRegistry:
             description=(
                 "Write text content to a file. "
                 "Supports TXT, Markdown (.md), PDF (requires fpdf2), and DOCX (requires python-docx). "
-                "Falls back to plain text when format libraries are absent."
+                "Requires the local format library for PDF or DOCX."
             ),
             parameters={
                 "path": {
@@ -791,7 +846,7 @@ def _tool_write_file(path: str, content: str) -> str:
         p = ROOT_DIR / p
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
-    return f"Written {len(content)} bytes to {p}"
+    return f"Written {p.stat().st_size} bytes to {p}"
 
 
 def _tool_list_dir(path: str) -> list:

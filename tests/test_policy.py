@@ -272,6 +272,73 @@ class PolicyIntegration(unittest.TestCase):
         self.assertEqual(self.approve(preview)[0], 409)
         self.assert_originals()
 
+    def test_registry_write_document_overwrite_and_exact_job_recovery(self):
+        target = self.files[0]
+        content = self.sources[1].read_text(encoding="utf-8")
+        preview = self.propose("write_document", path=str(target), content=content, fmt="md")
+        code, result = self.approve(preview)
+        self.assertEqual(code, 200)
+        self.assertIn("Document saved", result["response"])
+        self.assertEqual(target.read_text(encoding="utf-8"), content)
+        entry, = self.agent.snapshot_mgr.peek_last_batch()
+        other = self.root / "copy.py"
+        self.approve(self.propose("copy_file", src=str(self.files[1]), dst=str(other)))
+        undo = self.query(f"undo job {entry['job_id']}")
+        self.assertTrue(undo["pending_confirmation"])
+        self.assertIn(str(target), undo["response"])
+        self.assertEqual(self.approve(undo)[0], 200)
+        self.assert_originals()
+        self.assertEqual(other.read_bytes(), self.originals[self.files[1]])
+
+    def test_stale_undo_approval_does_not_remove_edited_copy(self):
+        target = self.root / self.files[0].name
+        self.approve(self.propose("copy_file", src=str(self.files[0]), dst=str(target)))
+        undo = self.query("undo")
+        shutil.copy2(self.files[1], target)
+        edited = target.read_bytes()
+        _, result = self.approve(undo)
+        self.assertIn("changed", result["response"])
+        self.assertEqual(target.read_bytes(), edited)
+        self.assert_originals()
+
+    def test_new_write_nested_parent_and_exact_undo(self):
+        target = self.root / "output" / self.files[0].name
+        text = self.files[0].read_text(encoding="utf-8")
+        code, result = self.approve(self.propose("write_file", path=str(target), content=text))
+        self.assertEqual(code, 200)
+        self.assertIn("Written", result["response"])
+        self.assertEqual(target.read_text(encoding="utf-8"), text)
+        self.assertEqual(self.approve(self.query("undo"))[0], 200)
+        self.assertFalse(target.parent.exists())
+        self.assert_originals()
+
+    def test_directory_copy_approval_checks_nested_file_versions(self):
+        nested = self.project / "nested"
+        nested.mkdir()
+        file = nested / self.files[0].name
+        shutil.copy2(self.files[0], file)
+        target = self.root / "copied"
+        preview = self.propose("copy_file", src=str(self.project), dst=str(target))
+        shutil.copy2(self.files[1], file)
+        _, result = self.approve(preview)
+        self.assertIn("changed", result["response"])
+        self.assertFalse(target.exists())
+        self.assert_originals()
+
+    def test_archive_output_is_recoverable(self):
+        import zipfile
+        archive = self.root / "sources.zip"
+        preview = self.propose("compress_to_zip", sources=[str(path) for path in self.files],
+                               dst=str(archive))
+        _, result = self.approve(preview)
+        self.assertIn("Archive created", result["response"])
+        with zipfile.ZipFile(archive) as reader:
+            for path in self.files:
+                self.assertEqual(reader.read(path.name), self.originals[path])
+        self.assertEqual(self.approve(self.query("undo"))[0], 200)
+        self.assertFalse(archive.exists())
+        self.assert_originals()
+
     def test_invalid_proposals_have_no_partial_effects(self):
         target = self.root / self.files[0].name
         valid = {"tool": "write_file", "params": {

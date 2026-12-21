@@ -581,13 +581,6 @@ def _show_snapshots(console, base: str):
     from datetime import datetime
 
     try:
-        # Check if any snapshots exist
-        resp = api_get(f"{base}/status", timeout=5)
-        has_snaps = resp.json().get("has_snapshots", False) if resp.status_code == 200 else True
-    except Exception:
-        has_snaps = True  # Try anyway if offline
-
-    try:
         sys.path.insert(0, str(ROOT_DIR))
         from emberos.snapshot import SnapshotManager
         mgr   = SnapshotManager()
@@ -606,27 +599,29 @@ def _show_snapshots(console, base: str):
         header_style=f"bold {EMBER_SKY}",
         show_lines=True,
     )
-    t.add_column("Snapshot ID",   style=EMBER_DIM,  min_width=22)
-    t.add_column("Original File", min_width=30)
-    t.add_column("Operation",     style=EMBER_INFO,  min_width=10)
-    t.add_column("Timestamp",     style=EMBER_DIM,   min_width=19)
+    from rich.text import Text
+    t.add_column("Job / action ID", style=EMBER_DIM)
+    t.add_column("File or directory")
+    t.add_column("Operation / state", style=EMBER_INFO)
+    t.add_column("Time", style=EMBER_DIM)
 
     for snap in snaps[:15]:
         ts_raw = snap.get("timestamp", "")
         try:
             dt = datetime.fromisoformat(ts_raw)
             ts = dt.strftime("%Y-%m-%d  %H:%M:%S")
-        except Exception:
-            ts = ts_raw[:19]
-
-        orig = snap.get("original_path", "?")
-        orig = ("…" + orig[-38:]) if len(orig) > 40 else orig
-        sid  = snap.get("id", "")
-        sid  = (sid[:20] + "…") if len(sid) > 22 else sid
-        t.add_row(sid, orig, snap.get("operation", "?"), ts)
+        except (TypeError, ValueError):
+            ts = str(ts_raw)
+        ident = snap.get("id", "")
+        job = snap.get("job_id", "Legacy")
+        path = snap.get("original_path", "?")
+        state = snap.get("state", "manual recovery")
+        path += "\n" + mgr.recovery_location(snap)
+        t.add_row(Text(f"{job}\n{ident}"), Text(path),
+                  Text(f"{snap.get('operation', '?')}\n{state}"), ts)
 
     console.print(t)
-    console.print(f"  [{EMBER_DIM}]Use [bold]:rollback[/bold] to restore the most recent snapshot.[/{EMBER_DIM}]")
+    console.print(f"  [{EMBER_DIM}]Use :rollback or enter undo job JOB_ID for an exact preview.[/{EMBER_DIM}]")
 
 
 def _do_rollback(console, base: str):

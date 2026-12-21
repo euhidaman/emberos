@@ -65,6 +65,7 @@ class Config:
     # Agent behaviour
     confirm_destructive: bool = True
     snapshot_retention_days: int = 7
+    snapshot_max_bytes: int = 1024 * 1024 * 1024
 
     # Hardware fields (populated from hardware.json)
     cpu_arch: str = ""
