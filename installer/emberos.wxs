@@ -2,18 +2,18 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*" Name="EmberOS-Windows" Language="1033" Version="1.0.0.0"
            Manufacturer="EmberOS" UpgradeCode="A1B2C3D4-E5F6-7890-ABCD-EF1234567890">
-    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine"
-             Description="EmberOS-Windows AI Agent" />
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perUser" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of EmberOS is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">
-      <Directory Id="ProgramFilesFolder">
+      <Directory Id="LocalAppDataFolder">
         <Directory Id="INSTALLFOLDER" Name="EmberOS">
           <Directory Id="DIR_emberos" Name="emberos" />
-          <Directory Id="DIR_config" Name="config" />
-          <Directory Id="DIR_assets" Name="assets" />
+          <Directory Id="DIR_use_cases" Name="use_cases" />
+          <Directory Id="DIR_desktop" Name="desktop" />
           <Directory Id="DIR_scripts" Name="scripts" />
+          <Directory Id="DIR_config" Name="config" />
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
@@ -21,23 +21,120 @@
       </Directory>
     </Directory>
 
-    <ComponentGroup Id="CoreFiles" Directory="INSTALLFOLDER">
-      <Component Id="SetupScript" Guid="B2C3D4E5-F6A7-8901-BCDE-F23456789012">
-        <File Id="setup_ps1" Source="..\..\setup.ps1" Name="setup.ps1" KeyPath="yes" />
+    <ComponentGroup Id="Files_Core" Directory="INSTALLFOLDER">
+      <Component Id="Component_Core" Guid="*">
+        <File Id="File_Core_1" Source="$(var.ProjectRoot)\setup.ps1" />
+        <File Id="File_Core_2" Source="$(var.ProjectRoot)\launch.ps1" />
+        <File Id="File_Core_3" Source="$(var.ProjectRoot)\emberos.bat" />
+        <File Id="File_Core_4" Source="$(var.ProjectRoot)\README.md" />
+        <File Id="File_Core_5" Source="$(var.ProjectRoot)\USER_GUIDE.md" />
+        <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="Core" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="Remove_Core" On="uninstall" />
       </Component>
-      <Component Id="LaunchScript" Guid="C3D4E5F6-A7B8-9012-CDEF-345678901234">
-        <File Id="launch_ps1" Source="..\..\launch.ps1" Name="launch.ps1" KeyPath="yes" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="Files_emberos" Directory="DIR_emberos">
+      <Component Id="Component_emberos" Guid="*">
+        <File Id="File_emberos_1" Source="$(var.ProjectRoot)\emberos\__init__.py" />
+        <File Id="File_emberos_2" Source="$(var.ProjectRoot)\emberos\__main__.py" />
+        <File Id="File_emberos_3" Source="$(var.ProjectRoot)\emberos\agent.py" />
+        <File Id="File_emberos_4" Source="$(var.ProjectRoot)\emberos\bitnet_manager.py" />
+        <File Id="File_emberos_5" Source="$(var.ProjectRoot)\emberos\cli.py" />
+        <File Id="File_emberos_6" Source="$(var.ProjectRoot)\emberos\config.py" />
+        <File Id="File_emberos_7" Source="$(var.ProjectRoot)\emberos\context.py" />
+        <File Id="File_emberos_8" Source="$(var.ProjectRoot)\emberos\file_intent.py" />
+        <File Id="File_emberos_9" Source="$(var.ProjectRoot)\emberos\gpu_detect.py" />
+        <File Id="File_emberos_10" Source="$(var.ProjectRoot)\emberos\gui.py" />
+        <File Id="File_emberos_11" Source="$(var.ProjectRoot)\emberos\known_folders.py" />
+        <File Id="File_emberos_12" Source="$(var.ProjectRoot)\emberos\llm_client.py" />
+        <File Id="File_emberos_13" Source="$(var.ProjectRoot)\emberos\local_access.py" />
+        <File Id="File_emberos_14" Source="$(var.ProjectRoot)\emberos\memory.py" />
+        <File Id="File_emberos_15" Source="$(var.ProjectRoot)\emberos\model_catalog.json" />
+        <File Id="File_emberos_16" Source="$(var.ProjectRoot)\emberos\model_catalog.py" />
+        <File Id="File_emberos_17" Source="$(var.ProjectRoot)\emberos\model_http.py" />
+        <File Id="File_emberos_18" Source="$(var.ProjectRoot)\emberos\model_packs.py" />
+        <File Id="File_emberos_19" Source="$(var.ProjectRoot)\emberos\model_process.py" />
+        <File Id="File_emberos_20" Source="$(var.ProjectRoot)\emberos\model_runtime.py" />
+        <File Id="File_emberos_21" Source="$(var.ProjectRoot)\emberos\platform_runtime.py" />
+        <File Id="File_emberos_22" Source="$(var.ProjectRoot)\emberos\policy.py" />
+        <File Id="File_emberos_23" Source="$(var.ProjectRoot)\emberos\request_control.py" />
+        <File Id="File_emberos_24" Source="$(var.ProjectRoot)\emberos\router.py" />
+        <File Id="File_emberos_25" Source="$(var.ProjectRoot)\emberos\service.py" />
+        <File Id="File_emberos_26" Source="$(var.ProjectRoot)\emberos\snapshot.py" />
+        <File Id="File_emberos_27" Source="$(var.ProjectRoot)\emberos\tools.py" />
+        <File Id="File_emberos_28" Source="$(var.ProjectRoot)\emberos\tray.py" />
+        <File Id="File_emberos_29" Source="$(var.ProjectRoot)\emberos\voice.py" />
+        <File Id="File_emberos_30" Source="$(var.ProjectRoot)\emberos\voice_audio.py" />
+        <File Id="File_emberos_31" Source="$(var.ProjectRoot)\emberos\voice_client.py" />
+        <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="emberos" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="Remove_emberos" On="uninstall" />
       </Component>
-      <Component Id="EmberBat" Guid="D4E5F6A7-B8C9-0123-DEFA-456789012345">
-        <File Id="emberos_bat" Source="..\..\emberos.bat" Name="emberos.bat" KeyPath="yes" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="Files_use_cases" Directory="DIR_use_cases">
+      <Component Id="Component_use_cases" Guid="*">
+        <File Id="File_use_cases_1" Source="$(var.ProjectRoot)\use_cases\__init__.py" />
+        <File Id="File_use_cases_2" Source="$(var.ProjectRoot)\use_cases\app_launcher.py" />
+        <File Id="File_use_cases_3" Source="$(var.ProjectRoot)\use_cases\archive_extract.py" />
+        <File Id="File_use_cases_4" Source="$(var.ProjectRoot)\use_cases\doc_gen.py" />
+        <File Id="File_use_cases_5" Source="$(var.ProjectRoot)\use_cases\file_analysis.py" />
+        <File Id="File_use_cases_6" Source="$(var.ProjectRoot)\use_cases\file_ops.py" />
+        <File Id="File_use_cases_7" Source="$(var.ProjectRoot)\use_cases\media_ops.py" />
+        <File Id="File_use_cases_8" Source="$(var.ProjectRoot)\use_cases\notes.py" />
+        <File Id="File_use_cases_9" Source="$(var.ProjectRoot)\use_cases\system_queries.py" />
+        <File Id="File_use_cases_10" Source="$(var.ProjectRoot)\use_cases\tasks.py" />
+        <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="use_cases" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="Remove_use_cases" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="Files_desktop" Directory="DIR_desktop">
+      <Component Id="Component_desktop" Guid="*">
+        <File Id="File_desktop_1" Source="$(var.ProjectRoot)\desktop\Chat.cs" />
+        <File Id="File_desktop_2" Source="$(var.ProjectRoot)\desktop\Chat.xaml" />
+        <File Id="File_desktop_3" Source="$(var.ProjectRoot)\desktop\EmberOS.Desktop.csproj" />
+        <File Id="File_desktop_4" Source="$(var.ProjectRoot)\desktop\EmberOS.ico" />
+        <File Id="File_desktop_5" Source="$(var.ProjectRoot)\desktop\Picker.xaml" />
+        <File Id="File_desktop_6" Source="$(var.ProjectRoot)\desktop\README.md" />
+        <File Id="File_desktop_7" Source="$(var.ProjectRoot)\desktop\Theme.xaml" />
+        <File Id="File_desktop_8" Source="$(var.ProjectRoot)\desktop\install-shortcuts.cmd" />
+        <File Id="File_desktop_9" Source="$(var.ProjectRoot)\desktop\launch.cmd" />
+        <File Id="File_desktop_10" Source="$(var.ProjectRoot)\desktop\launcher.py" />
+        <File Id="File_desktop_11" Source="$(var.ProjectRoot)\desktop\remove-shortcuts.cmd" />
+        <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="desktop" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="Remove_desktop" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="Files_scripts" Directory="DIR_scripts">
+      <Component Id="Component_scripts" Guid="*">
+        <File Id="File_scripts_1" Source="$(var.ProjectRoot)\scripts\ShortcutHost.cs" />
+        <File Id="File_scripts_2" Source="$(var.ProjectRoot)\scripts\download_model.py" />
+        <File Id="File_scripts_3" Source="$(var.ProjectRoot)\scripts\generate_icon.py" />
+        <File Id="File_scripts_4" Source="$(var.ProjectRoot)\scripts\patch_bitnet.py" />
+        <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="scripts" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="Remove_scripts" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="Files_config" Directory="DIR_config">
+      <Component Id="Component_config" Guid="*" NeverOverwrite="yes" Permanent="yes">
+        <File Id="File_config_1" Source="$(var.ProjectRoot)\config\default.json" />
+        <File Id="File_config_2" Source="$(var.ProjectRoot)\config\emberos.toml" />
+        <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="config" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="Remove_config" On="uninstall" />
       </Component>
     </ComponentGroup>
 
     <ComponentGroup Id="StartMenuShortcuts" Directory="AppMenuFolder">
-      <Component Id="StartMenuShortcut" Guid="E5F6A7B8-C9D0-1234-EFAB-567890123456">
+      <Component Id="StartMenuShortcut" Guid="*">
         <Shortcut Id="LaunchShortcut" Name="EmberOS Launch"
                   Target="[SystemFolder]WindowsPowerShell\v1.0\powershell.exe"
                   Arguments="-ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]launch.ps1&quot;"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <Shortcut Id="SetupShortcut" Name="EmberOS Setup"
+                  Target="[SystemFolder]WindowsPowerShell\v1.0\powershell.exe"
+                  Arguments="-ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]setup.ps1&quot;"
                   WorkingDirectory="INSTALLFOLDER" />
         <RemoveFolder Id="RemoveMenuFolder" On="uninstall" />
         <RegistryValue Root="HKCU" Key="Software\EmberOS" Name="Installed"
@@ -46,7 +143,12 @@
     </ComponentGroup>
 
     <Feature Id="MainFeature" Title="EmberOS-Windows" Level="1">
-      <ComponentGroupRef Id="CoreFiles" />
+      <ComponentGroupRef Id="Files_Core" />
+      <ComponentGroupRef Id="Files_emberos" />
+      <ComponentGroupRef Id="Files_use_cases" />
+      <ComponentGroupRef Id="Files_desktop" />
+      <ComponentGroupRef Id="Files_scripts" />
+      <ComponentGroupRef Id="Files_config" />
       <ComponentGroupRef Id="StartMenuShortcuts" />
     </Feature>
   </Product>

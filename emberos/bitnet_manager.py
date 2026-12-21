@@ -67,13 +67,8 @@ class BitNetManager:
     @property
     def server_binary(self) -> Path:
         name = native_executable("llama-server")
-        local = ROOT_DIR / "bitnet"
-        build = local / "src" / "build" / "bin"
-        for directory in (local / "cpu", local, build / "Release", build):
-            binary = directory / name
-            if binary.is_file() and os.access(binary, os.X_OK):
-                return binary
-        return local / name
+        # Retain the legacy diagnostic path. Discovery never executes it.
+        return ROOT_DIR / "bitnet" / "cpu" / name
 
     @property
     def server_port(self):
@@ -141,12 +136,16 @@ class BitNetManager:
         return command
 
     def _runtime_env(self):
-        env = os.environ.copy()
-        # A local path is mandatory. Prevent inherited remote model settings
-        # from changing the request. Do not inherit common proxy settings.
-        for name in tuple(env):
-            if name.startswith(("LLAMA_ARG_", "LLAMA_API_")) or name.lower().endswith("_proxy"):
-                env.pop(name)
+        # Do not inherit library injection, proxy, remote model or
+        # interpreter startup settings. The executable and its private
+        # release directory supply the approved runtime files.
+        env = {"PATH": os.defpath}
+        if os.name == "nt":
+            system_root = os.environ.get("SystemRoot")
+            if not system_root:
+                raise ModelError("The Windows system directory is unavailable.")
+            env.update(SystemRoot=system_root, WINDIR=system_root,
+                       PATH=str(Path(system_root) / "System32"))
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
         env["HF_HUB_DISABLE_TELEMETRY"] = "1"
@@ -156,19 +155,20 @@ class BitNetManager:
             env[name] = str(min(threads, available_cpus()))
         return env
 
-    def _accelerator(self, pack, deadline):
+    def _accelerator(self, pack, directory, identity, deadline, capacity):
         """Use an explicitly configured CUDA build only after its native probe."""
         config = self.config
         if (os.environ.get("EMBEROS_ENABLE_CUDA") != "1" or config.gpu_mode != "cuda"
                 or type(config.gpu_layers) is not int or config.gpu_layers < 1):
             return None
         try:
-            build = pack.cuda_build(lambda: self._wait_paused(deadline))
+            release = pack.accelerator
+            if release is None or release.models[pack.family]["memory_mib"] > capacity:
+                return None
+            build = pack.cuda_build(directory, identity, lambda: self._wait_paused(deadline))
             if build is None:
                 return None
             binary, required = build
-            if binary.resolve() == pack.cpu_binary.resolve() or not binary.is_file():
-                return None
             probe_deadline = min(deadline, time.monotonic() + 5)
 
             def probe_checkpoint():
@@ -176,11 +176,14 @@ class BitNetManager:
                 if time.monotonic() >= probe_deadline:
                     raise RuntimeFailure("The accelerator probe exceeded its time limit.")
 
+            self._wait_paused(probe_deadline)
+            release.require_approval()
             command = bounded_command([str(binary), "--list-devices"], None)
             with subprocess.Popen(command,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, env=self._runtime_env(),
-                                  cwd=binary.parent, creationflags=background_process_flags()) as process:
+                                  cwd=binary.parent, creationflags=background_process_flags(),
+                                  start_new_session=os.name != "nt") as process:
                 def read_probe(_monitor):
                     data = process.stdout.read(65537)
                     if len(data) > 65536 or process.wait(timeout=1) != 0:
@@ -228,8 +231,9 @@ class BitNetManager:
             raise RuntimeFailure("The local runtime rejected inference.")
         return completion_text(body)
 
-    def _run(self, pack, binary, layers, device, payload, deadline, capacity):
+    def _run(self, pack, model, binary, layers, device, payload, deadline, capacity):
         self._checkpoint(deadline)
+        release = pack.accelerator if layers else pack.runtime
         self._server_port = _find_free_port("127.0.0.1", self.config.server_port,
                                             exclude_ports=(self.config.agent_api_port,))
         port = self._server_port
@@ -242,13 +246,19 @@ class BitNetManager:
             with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
                            "w", encoding="ascii") as stream:
                 stream.write(token + "\n")
-            command = self._command(pack.model, binary, key_file, layers, device)
+            command = self._command(model, binary, key_file, layers, device)
             command = bounded_command(command, capacity if layers == 0 else None)
             try:
+                self._wait_paused(deadline)
+                try:
+                    release.require_approval()
+                except (OSError, ModelError) as exc:
+                    raise RuntimeFailure("The native runtime approval is unavailable or changed.") from exc
                 self._proc = subprocess.Popen(
                     command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, cwd=binary.parent,
                     env=self._runtime_env(), creationflags=background_process_flags(),
+                    start_new_session=os.name != "nt",
                 )
                 self.active_family = pack.family
                 self.active_backend = "cuda" if layers else "cpu"
@@ -277,7 +287,7 @@ class BitNetManager:
         try:
             self._limits()
             deadline = time.monotonic() + min(5, self.config.model_timeout_seconds)
-            discover_packs(self.config, self.server_binary,
+            discover_packs(self.config,
                            lambda: self._wait_paused(deadline), purpose)
             return True
         except InterruptedError:
@@ -296,39 +306,57 @@ class BitNetManager:
                                      min(limit, config.max_tokens), config.context_size)
         deadline = time.monotonic() + config.model_timeout_seconds
         with self._request_lock(deadline):
-            packs = discover_packs(config, self.server_binary,
+            packs = discover_packs(config,
                                    lambda: self._wait_paused(deadline), purpose)
             last_failure = None
             for pack in packs:
+                # A pack never supplies executable paths. Verify and copy
+                # the exact data and approved runtime into a private launch
+                # directory so replacement on the source media cannot change
+                # the bytes the native server opens.
+                # Use installation storage for large verified copies. The OS
+                # runtime directory can have a small RAM-backed filesystem.
                 try:
-                    pack.verify(lambda: self._wait_paused(deadline))
-                except InterruptedError:
-                    raise
-                except (OSError, ModelError):
-                    self._checkpoint(deadline)
-                    last_failure = ModelError("A local model pack failed its file checks.")
-                    continue
-
-                capacity = min(config.model_memory_mib, memory_capacity_mib())
-                if pack.memory_mib > capacity:
-                    last_failure = ModelError("Available memory changed before model startup.")
-                    continue
-
-                # Reserve time for CPU retry even if the accelerator stalls.
-                accelerator_deadline = time.monotonic() + max(
-                    0, (deadline - time.monotonic()) / 2)
-                try:
-                    accelerated = self._accelerator(pack, accelerator_deadline)
-                    if accelerated is not None:
-                        return self._run(pack, *accelerated, payload, accelerator_deadline, capacity)
-                except (RuntimeFailure, ModelTimeout):
-                    self._checkpoint(deadline)
-                    logger.warning("The optional accelerator failed. Retry inference on the CPU.")
-                try:
-                    return self._run(pack, pack.cpu_binary, 0, None, payload, deadline, capacity)
-                except RuntimeFailure as exc:
-                    self._checkpoint(deadline)
+                    pack.runtime.require_approval()
+                except (OSError, ModelError) as exc:
                     last_failure = exc
+                    continue
+                with tempfile.TemporaryDirectory(prefix=".launch-",
+                                                 dir=pack.runtime.root.parent) as directory:
+                    protect_runtime_directory(directory)
+                    directory = Path(directory).resolve()
+                    try:
+                        model, cpu_binary, identity = pack.stage(
+                            directory, lambda: self._wait_paused(deadline))
+                    except InterruptedError:
+                        raise
+                    except (OSError, ModelError) as exc:
+                        self._checkpoint(deadline)
+                        last_failure = exc
+                        continue
+
+                    capacity = min(config.model_memory_mib, memory_capacity_mib())
+                    if pack.memory_mib > capacity:
+                        last_failure = ModelError("Available memory changed before model startup.")
+                        continue
+
+                    # Reserve time for CPU retry even if the accelerator stalls.
+                    accelerator_deadline = time.monotonic() + max(
+                        0, (deadline - time.monotonic()) / 2)
+                    try:
+                        accelerated = self._accelerator(pack, directory, identity,
+                                                        accelerator_deadline, capacity)
+                        if accelerated is not None:
+                            return self._run(pack, model, *accelerated, payload,
+                                             accelerator_deadline, capacity)
+                    except (RuntimeFailure, ModelTimeout):
+                        self._checkpoint(deadline)
+                        logger.warning("The optional accelerator failed. Retry inference on the CPU.")
+                    try:
+                        return self._run(pack, model, cpu_binary, 0, None, payload, deadline, capacity)
+                    except RuntimeFailure as exc:
+                        self._checkpoint(deadline)
+                        last_failure = exc
             raise ModelError(f"The local model is unavailable. {last_failure}")
 
     def chat(self, messages, **kwargs):

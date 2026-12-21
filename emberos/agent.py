@@ -17,7 +17,7 @@ from emberos.bitnet_manager import BitNetManager
 from emberos.config import Config, load_config
 from emberos.context import SystemContextMonitor
 from emberos.model_packs import ModelError
-from emberos.memory import ConversationStore, VectorStore, ContextWindowManager
+from emberos.memory import ConversationStore, ContextWindowManager
 from emberos.snapshot import SnapshotManager
 from emberos.tools import ToolRegistry, RECOVERABLE_OUTPUTS
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, MAX_CALLS,
@@ -504,22 +504,11 @@ class EmberAgent:
         return system_msg
 
     def _load_embeddings(self):
-        """Open an optional pack only for a recall request."""
+        """Report the unavailable embedding capability once per agent."""
         if self.vector_store is not None or not self._embedding_path:
             return
-        if not os.path.isdir(self._embedding_path):
-            logger.warning("The local embedding pack is unavailable.")
-            return
-        try:
-            self.vector_store = VectorStore(
-                str(self.config.abs_vector_store_path),
-                cache_dir=str(self.config.abs_sentence_transformer_cache),
-                model_path=os.path.abspath(self._embedding_path),
-            )
-            self.ctx_manager.bind_stores(self.conv_store, self.vector_store)
-        except Exception as error:
-            logger.warning("Local embeddings unavailable (%s). SQLite remains active.",
-                           type(error).__name__)
+        logger.warning("No verified local embedding catalog is available. SQLite remains active.")
+        self._embedding_path = None
 
     @property
     def notes_mgr(self):

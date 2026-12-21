@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "models": [
+    {
+      "family": "needle-3",
+      "repository": "Cactus-Compute/needle3",
+      "revision": "c95d25b4efa1e9601e785d92438e4ade0dbddbf8",
+      "filename": "needle3.cact",
+      "bytes": 35335380,
+      "sha256": "c9d915eca282ed42d1a09b143b592adb4cc6744ffe2d294adf5cfc5548170c38",
+      "license": "apache-2.0",
+      "runtime": "cactus",
+      "role": "proposals"
+    },
+    {
+      "family": "bonsai-1.7b",
+      "repository": "prism-ml/Bonsai-1.7B-gguf",
+      "revision": "210a9e99f79cb184909d49595906526eb2b3dd9a",
+      "filename": "Bonsai-1.7B-Q1_0.gguf",
+      "bytes": 248302272,
+      "sha256": "3d7c6c90dd98717a203adb22d5eacd2581850e40aa5327e144b97766cae5f7e3",
+      "license": "apache-2.0",
+      "runtime": "llama.cpp-q1_0",
+      "role": "text"
+    },
+    {
+      "family": "smollm2-360m",
+      "repository": "HuggingFaceTB/SmolLM2-360M-Instruct-GGUF",
+      "revision": "593b5a2e04c8f3e4ee880263f93e0bd2901ad47f",
+      "filename": "smollm2-360m-instruct-q8_0.gguf",
+      "bytes": 386404992,
+      "sha256": "48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201",
+      "license": "apache-2.0",
+      "runtime": "llama.cpp",
+      "role": "text"
+    },
+    {
+      "family": "qwen3-0.6b",
+      "repository": "Qwen/Qwen3-0.6B-GGUF",
+      "revision": "23749fefcc72300e3a2ad315e1317431b06b590a",
+      "filename": "Qwen3-0.6B-Q8_0.gguf",
+      "bytes": 639446688,
+      "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
+      "license": "apache-2.0",
+      "runtime": "llama.cpp",
+      "role": "text"
+    },
+    {
+      "family": "bonsai-2-2b",
+      "repository": "prism-ml/Ternary-Bonsai-2-2B-gguf",
+      "revision": "a6032a5089ac27e96be3a80c7b42d1ad0bd89887",
+      "filename": "Ternary-Bonsai-2-2B-Q2_0.gguf",
+      "bytes": 546689504,
+      "sha256": "c2893fa6f951daee8b7263d5f49b455e57989ef56417a22125b03566dc560650",
+      "license": "apache-2.0",
+      "runtime": "llama.cpp-q2_0",
+      "role": "text"
+    },
+    {
+      "family": "bitnet",
+      "repository": "microsoft/bitnet-b1.58-2B-4T-gguf",
+      "revision": "a1f2f1c765812aa8af3f6eda4a313707064bba15",
+      "filename": "ggml-model-i2_s.gguf",
+      "bytes": 1187801280,
+      "sha256": "4221b252fdd5fd25e15847adfeb5ee88886506ba50b8a34548374492884c2162",
+      "license": "mit",
+      "runtime": "bitnet",
+      "role": "text"
+    }
+  ]
+}

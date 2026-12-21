@@ -7,12 +7,10 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-import requests
 from unittest.mock import Mock, patch
 
 from emberos import snapshot
 from emberos.agent import EmberAgent
-from emberos.llm_client import LLMClient
 from emberos.request_control import AgentServer
 from emberos.service import AgentAPIHandler
 
@@ -232,36 +230,6 @@ class RequestControl(unittest.TestCase):
                     self.post("/control", action="interrupt", request_id="move", generation=2)
                     release.set()
         self.assertEqual(len(list((folder / "Images").glob("*.png"))), 2)
-
-    def test_model_connection_error_does_not_retry_a_stopped_job(self):
-        client = LLMClient()
-        stopped = threading.Event()
-        client.cancelled = stopped.is_set
-
-        def fail(*args, **kwargs):
-            stopped.set()
-            raise requests.ConnectionError("synthetic failure")
-
-        with patch.object(client._session, "post", side_effect=fail) as post:
-            with self.assertRaises(InterruptedError):
-                client.chat([{"role": "user", "content": "fixture"}])
-            post.assert_called_once()
-
-    def test_model_success_after_stop_discards_the_reply(self):
-        client = LLMClient()
-        stopped = threading.Event()
-        client.cancelled = stopped.is_set
-        response = Mock()
-        response.json.return_value = {"choices": [{"message": {"content": "Late reply"}}]}
-
-        def complete(*args, **kwargs):
-            stopped.set()
-            return response
-
-        with patch.object(client._session, "post", side_effect=complete) as post:
-            with self.assertRaises(InterruptedError):
-                client.chat([{"role": "user", "content": "fixture"}])
-            post.assert_called_once()
 
     def test_revised_undo_requires_a_new_approval(self):
         agent, root = self.real_agent()

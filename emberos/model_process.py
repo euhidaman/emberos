@@ -46,6 +46,21 @@ class ProcessMonitor:
         except Exception as exc:
             raise ModelError("Cannot inspect the local model memory.") from exc
 
+    def has_children(self):
+        if sys.platform.startswith("linux"):
+            tasks = Path(f"/proc/{self.pid}/task")
+            for thread in tasks.iterdir():
+                try:
+                    if (thread / "children").read_text(encoding="ascii").strip():
+                        return True
+                except FileNotFoundError:
+                    continue
+            return False
+        try:
+            return bool(self._native.children())
+        except Exception as exc:
+            raise ModelError("Cannot inspect the native model child processes.") from exc
+
     def owns_connection(self, local, remote):
         """Match both connected endpoints to an accepted socket of this child."""
         if not self.is_running():
@@ -143,7 +158,16 @@ def bounded_command(command, capacity_mib):
 
 def release_process(process):
     if process.poll() is None:
-        process.terminate()
+        # Model launches own a native session on POSIX. Signal only that
+        # session when its leader is still the owned child.
+        try:
+            if os.name != "nt" and os.getpgid(process.pid) == process.pid:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.terminate()
+        except ProcessLookupError:
+            pass
         try:
             process.wait(timeout=1)
         except subprocess.TimeoutExpired:
@@ -157,12 +181,15 @@ def check_resident(monitor, capacity_bytes):
         return
     try:
         resident = monitor.resident_bytes()
+        children = monitor.has_children()
     except (OSError, ModelError):
         if monitor.is_running():
             raise
         return
     if resident > capacity_bytes:
         raise RuntimeFailure("The local model exceeded its resident memory limit.")
+    if children:
+        raise RuntimeFailure("The local model started an unsupported child process.")
 
 
 def windows_job(process, capacity_bytes):
@@ -183,7 +210,9 @@ def windows_job(process, capacity_bytes):
         limits = win32job.QueryInformationJobObject(
             handle, win32job.JobObjectExtendedLimitInformation)
         limits["BasicLimitInformation"]["LimitFlags"] |= (
-            win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | win32job.JOB_OBJECT_LIMIT_PROCESS_MEMORY)
+            win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | win32job.JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | win32job.JOB_OBJECT_LIMIT_ACTIVE_PROCESS)
+        limits["BasicLimitInformation"]["ActiveProcessLimit"] = 1
         limits["ProcessMemoryLimit"] = capacity_bytes
         win32job.SetInformationJobObject(handle, win32job.JobObjectExtendedLimitInformation, limits)
         child = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE,

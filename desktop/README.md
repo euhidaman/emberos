@@ -407,71 +407,151 @@ The disk value excludes installed dependencies and model packs. The two-core and
 
 ## Offline model packs
 
-Use the same model runtime contract on Windows, macOS, and Linux. The service uses no model during startup. The CPU path requires no accelerator library or detector. No model adapter downloads weights.
+Windows, macOS, and Linux use the same catalog, model import, and runtime trust checks. Startup and direct commands use no model weights. CPU execution is the default. The service uses no GPU detector during startup.
 
-### Install from local files
+### Install from local media
 
-Use a user-owned, disposable project copy for the initial checks. Use Python 3.11 and local CPU wheels for the correct OS and architecture. Install Tk from a local OS package or a Python distribution with Tk for the portable desktop.
+Use a user-owned copy of EmberOS. Stop the local service before setup. Use Python 3.11 and a local wheel directory for the correct OS and CPU architecture.
 
-On Windows, use an installed Python 3.11 interpreter or the existing EmberOS Python interpreter.
+**Windows**
+
+Install Python 3.11 from local media or use the existing EmberOS interpreter. Use the native Python build for your computer. Supply an authorized wheel directory.
 
 ```powershell
-py -3.11 -m venv env/venv
-env\venv\Scripts\python.exe -m pip install --no-index --find-links "$env:EMBER_WHEELS" requests click rich prompt-toolkit psutil pywin32
+.\setup.ps1 -OfflineWheels $env:EMBER_WHEELS -CpuOnly
 ```
 
-On macOS and Linux, use a native Python 3.11 interpreter.
+The setup script uses the existing embedded Python or creates `env/venv`. Use `-PythonExecutable` to select an installed interpreter if Python is absent from PATH. It installs dependencies from local wheels. It does not elevate its permissions. Use the interpreter that setup selected for the commands below.
+
+**macOS and Linux**
+
+Install Python 3.11 with Tk from a local OS package or distribution. Run these commands from the project directory.
 
 ```sh
 python3.11 -m venv env/venv
-env/venv/bin/python -m pip install --no-index --find-links "$EMBER_WHEELS" requests click rich prompt-toolkit psutil
+env/venv/bin/python -m pip install --no-index --only-binary=:all: --find-links "$EMBER_WHEELS" requests click rich prompt-toolkit psutil
 ```
 
-Use the local wheel directory supplied for the test system. The native Windows and macOS process checks require `psutil`. The Windows runtime key directory also requires `pywin32`. Linux uses its own process interfaces for the model checks.
+The native Windows and macOS process checks require `psutil`. Windows also requires `pywin32` for its runtime file permissions and process limits. Linux uses its native process interfaces.
 
-1. Obtain the local model, its compatible native CPU runtime, and the required native libraries from an authorized source.
-2. Obtain trusted SHA-256 digests for the files.
-3. Put the files and `pack.json` in a directory below `models/packs`.
-4. Use the pack verifier with the actual pack directory.
-5. Start the service after the verifier succeeds.
+The source archive and Windows package definitions include the installed catalog and Python source. They exclude acquired model weights, runtime executables, and local trust approvals. Run setup with local wheels after package installation. Native installer tests remain pending.
 
-Use `EMBER_MODEL_PACK` for the path to the actual local pack directory.
+### Publisher catalog
+
+The version 1 catalog resides in `emberos/model_catalog.json`. It contains the publisher repository, immutable revision, filename, byte count, SHA-256, license, runtime, and role. The service reads this installed catalog. A model pack cannot supply its own trust metadata.
+
+| Family | Publisher repository | Bytes | License | Required runtime |
+|---|---|---:|---|---|
+| `needle-3` | `Cactus-Compute/needle3` | 35,335,380 | Apache-2.0 | Cactus |
+| `bonsai-1.7b` | `prism-ml/Bonsai-1.7B-gguf` | 248,302,272 | Apache-2.0 | llama.cpp with Q1_0 support |
+| `smollm2-360m` | `HuggingFaceTB/SmolLM2-360M-Instruct-GGUF` | 386,404,992 | Apache-2.0 | llama.cpp |
+| `qwen3-0.6b` | `Qwen/Qwen3-0.6B-GGUF` | 639,446,688 | Apache-2.0 | llama.cpp |
+| `bonsai-2-2b` | `prism-ml/Ternary-Bonsai-2-2B-gguf` | 546,689,504 | Apache-2.0 | llama.cpp with Q2_0 support |
+| `bitnet` | `microsoft/bitnet-b1.58-2B-4T-gguf` | 1,187,801,280 | MIT | BitNet |
+
+The publisher repository and revision identify the source for each model. Retain the publisher license text, copyright notices, and attribution notices with the original release materials.
+
+For Apache-2.0 redistribution, supply the license text and applicable NOTICE file. Retain applicable copyright, patent, trademark, and attribution notices. Identify modified files if you distribute modifications. Follow the license terms for trademarks and patents. For MIT redistribution, include the original copyright and permission notice with copies or substantial portions of the model.
+
+The supplied catalog metadata contains license identifiers. Obtain the complete publisher notices with the corresponding immutable revisions. Keep runtime and native library licenses with their separate release materials. EmberOS distributes the catalog metadata without model weights or native runtime binaries.
+
+### Import and verify model data
+
+Use the selected Python interpreter from the project directory. On Windows, use `env\venv\Scripts\python.exe` or the existing embedded interpreter. On macOS and Linux, use `env/venv/bin/python`.
+
+1. List the publisher catalog.
+2. Obtain the exact catalog file on local media with its publisher license materials.
+3. Verify the file against the catalog.
+4. Import the file into the configured model pack directory.
+5. Approve a compatible native release separately.
+
+Set `EMBER_MODEL_FILE` to the exact file on the local media. Use its canonical path. Set `EMBER_MODEL_FAMILY` to its catalog family.
 
 ```powershell
-env\venv\Scripts\python.exe -B -m emberos.model_packs "$env:EMBER_MODEL_PACK"
+$EmberPython = ".\env\python-embed\python.exe"
+if (-not (Test-Path $EmberPython)) { $EmberPython = ".\env\venv\Scripts\python.exe" }
+& $EmberPython -B -m emberos.model_packs catalog
+& $EmberPython -B -m emberos.model_packs verify $env:EMBER_MODEL_FAMILY $env:EMBER_MODEL_FILE
+& $EmberPython -B -m emberos.model_packs install $env:EMBER_MODEL_FAMILY $env:EMBER_MODEL_FILE
 ```
 
 ```sh
-env/venv/bin/python -B -m emberos.model_packs "$EMBER_MODEL_PACK"
+env/venv/bin/python -B -m emberos.model_packs catalog
+env/venv/bin/python -B -m emberos.model_packs verify "$EMBER_MODEL_FAMILY" "$EMBER_MODEL_FILE"
+env/venv/bin/python -B -m emberos.model_packs install "$EMBER_MODEL_FAMILY" "$EMBER_MODEL_FILE"
 ```
 
-The verifier checks the manifest, local paths, OS, architecture, GGUF header, and file digests. The manifest must come from a trusted source. The native runtime checks the tensor format and chat template when it opens the model. A successful file check alone cannot certify live model compatibility.
+The import copies only the catalog file. It checks the filename, byte count, SHA-256, and file identity. It rejects symbolic links, hard links, and path traversal. GGUF files also require a valid header and bounded metadata. The verifier reports the actual GGUF architecture and file type.
 
-### Pack contract
+The import publishes the verified copy as a read-only file. It uses the directory `models/packs/FAMILY` by default. The catalog supplies the filename. An existing valid import stays available. An invalid or writable import requires a fresh import to a vacant model pack directory.
 
-Each manifest uses the following fields. The pack provider supplies the actual file names, digests, capabilities, and memory requirements.
+Needle 3 uses the native `.cact` data format. The import can verify its exact publisher bytes. EmberOS has no verified Cactus runtime or proposal API for this platform. The service therefore cannot activate Needle 3. It never sends this file to a GGUF server.
+
+SmolLM2 and Qwen3 use standard llama.cpp text releases. Bonsai needs a release with explicit Q1_0 or Q2_0 support. BitNet needs a compatible BitNet release. The service also checks the configured legacy BitNet file against the same catalog. Its former executable search paths and unsigned packs confer no runtime trust.
+
+### Approve a native CPU release
+
+The release maintainer must verify the native runtime on the target OS, CPU instruction set, and exact catalog model. Use a CPU-only build without mandatory accelerator libraries. Use a baseline build for the supported CPU. Check the actual instruction requirements before approval.
+
+The release must support the model architecture, tensor format, chat template, context, and server API. For Bonsai, confirm the corresponding quantization support explicitly. Check the actual model response and memory use. The source revision alone cannot establish native compatibility.
+
+Obtain the native release, its license materials, and its verified `runtime.json` manifest through a trusted release process. Obtain the SHA-256 of that manifest through an independent trusted source. A digest from the same untrusted media cannot establish executable trust. No approved native release digest is supplied with EmberOS in this milestone.
+
+The trusted release manifest uses the following fields.
 
 | Field | Required value |
 |---|---|
 | `version` | Integer `1` |
-| `family` | `needle-3`, `bonsai-1.7b`, `bonsai-2-2b`, or `bitnet` |
-| `runtime` | `bitnet` for BitNet or `llama.cpp` for a compatible native build for the other families |
+| `runtime` | `llama.cpp`, `llama.cpp-q1_0`, `llama.cpp-q2_0`, or `bitnet` |
+| `backend` | `cpu` or `cuda` |
+| `revision` | Immutable runtime source commit (40 lowercase hexadecimal characters) |
 | `os` | `windows`, `macos`, or `linux` |
 | `arch` | `x86_64` or `arm64` |
-| `model` | Relative path to a GGUF version 2 or 3 file |
-| `cpu_binary` | Relative path to the native CPU server executable |
-| `memory_mib` | Measured or documented upper estimate for CPU runtime memory in MiB |
-| `capabilities` | Array with `proposals`, `text`, or both |
-| `files` | Object that maps each model and CPU runtime file path to its trusted lowercase SHA-256 digest |
-| `accelerator` | Optional object with `backend` set to `cuda`, a separate `binary`, `memory_mib`, and `files` with digests |
+| `files` | Object with flat native filenames and their exact `bytes` and `sha256` values |
+| `models` | Object keyed by catalog family with exact model support records |
 
-The CPU executable must support the model architecture and quantization. Use a CPU-only build for the target OS and CPU instruction set. Do not assume AVX2. The native runtime must accept the service's model, loopback, context, thread, batch, slot, GPU layer, and API key file arguments.
+The server filename is `llama-server.exe` on Windows or `llama-server` on macOS and Linux. Include every required non-system native library in `files`. Use the correct native library suffix. The runtime must resolve its dependencies from its release directory or the trusted OS libraries.
 
-The runtime must provide `/health` and `/v1/chat/completions`. It must reject unauthenticated completion requests. EmberOS verifies the connected socket against its own child process before it sends a key or task data.
+Each model support record contains the following fields.
 
-The service accepts complete assistant text replies with a `stop` finish reason. The policy validates tool proposals before it permits effects. Invalid or incomplete replies cannot dispatch a tool.
+| Field | Required value |
+|---|---|
+| `sha256` | Exact model digest from the installed publisher catalog |
+| `architecture` | Actual GGUF `general.architecture` value |
+| `file_type` | Actual GGUF `general.file_type` integer or JSON `null` if absent |
+| `memory_mib` | Verified upper estimate for the configured context and thread limits |
+| `device_memory_mib` | Required device memory in MiB for CUDA releases only |
 
-The service also accepts the existing configured BitNet model path. It searches for a native executable in `bitnet/cpu` before the legacy BitNet directories. For new installations, use the verified manifest procedure. Use trusted files for an existing legacy installation.
+Use the output from the model verifier to identify the GGUF metadata. Obtain memory and compatibility evidence from a permitted native model run. File size alone cannot establish the required memory or model quality.
+
+The native server must accept the model, loopback, context, thread, batch, slot, GPU layer, and API key file arguments. It must provide `/health` and `/v1/chat/completions`. It must reject unauthenticated completion requests. The release must use the server process for inference without child processes.
+
+**Caution.** The runtime approval permits native code execution on your computer. Use only a release that you trust. Keep the independent manifest digest separate from the model pack.
+
+1. Set `EMBER_RUNTIME_RELEASE` to the native release directory on local media.
+2. Set `EMBER_RUNTIME_SHA256` to the independently trusted manifest digest.
+3. Run the explicit approval command.
+4. Check that the command succeeds before you start the service.
+
+```powershell
+& $EmberPython -B -m emberos.model_packs install-runtime $env:EMBER_RUNTIME_RELEASE --sha256 $env:EMBER_RUNTIME_SHA256
+```
+
+```sh
+env/venv/bin/python -B -m emberos.model_packs install-runtime "$EMBER_RUNTIME_RELEASE" --sha256 "$EMBER_RUNTIME_SHA256"
+```
+
+The command verifies the manifest digest, OS, CPU architecture, executable format, file sizes, and file digests. It copies only the listed native files. It does not execute them. It records the approved digest in the private installation directory `data/model-runtimes`.
+
+The service accepts only releases with an approval record in this directory. Language-driven file operations cannot change the approval files or installed catalog. The same OS user controls the local installation and its trust records.
+
+The Windows setup also accepts local BitNet data and release files.
+
+```powershell
+.\setup.ps1 -OfflineWheels $env:EMBER_WHEELS -CpuOnly -InstallBitNet -BitNetModel $env:EMBER_MODEL_FILE -RuntimeDirectory $env:EMBER_RUNTIME_RELEASE -RuntimeSha256 $env:EMBER_RUNTIME_SHA256
+```
+
+The legacy `-RebuildBitNet` option reports the requirement for a separately verified native release. No setup command downloads weights or builds from an unpinned remote source.
 
 ### Configuration and resource limits
 
@@ -479,7 +559,7 @@ Set these fields in `config/default.json` or the `[llm]` section of `config/embe
 
 | Field | Default and purpose |
 |---|---|
-| `model_family` | `auto` selects the smallest compatible pack by actual weight file size |
+| `model_family` | `auto` selects the smallest compatible verified pack by byte count |
 | `model_pack_dir` | `models/packs` |
 | `model_timeout_seconds` | 120 seconds for file checks, startup, and inference |
 | `model_memory_mib` | 3,072 MiB for the model process |
@@ -488,17 +568,21 @@ Set these fields in `config/default.json` or the `[llm]` section of `config/embe
 | `threads` | Automatic. Use at most two available cores by default |
 | `gpu_mode` and `gpu_layers` | `cpu` and `0` |
 
-The service selects packs with the capability for the request. It also checks the available memory. An explicit family restricts the selection. An existing custom BitNet path has priority in automatic mode if the pack fits.
+An explicit family restricts model selection. A custom BitNet path retains priority in automatic mode if its verified data and runtime fit. The service checks the actual available memory before startup.
 
-Each inference request has a single native process with one inference slot. Linux also applies an address-space limit to CPU execution. Windows uses a job object with a process memory limit. The service checks resident memory during inference on all three systems. A resident memory check cannot prevent every transient allocation.
+For each completion, the service copies the verified files into a private directory on installation storage. It checks model identity, runtime approval, and file digests before launch. It also checks that the GGUF metadata matches the approved release. Allow free disk space for one additional copy of the selected model and native release.
 
-The service releases the model on completion, Stop, or failure. Pause suspends the owned native process. The request deadline continues during Pause. If the deadline expires, the service releases the model and reports the failure after Resume.
+The service uses one native process and one inference slot. Linux applies an address-space limit to CPU execution. Windows uses a job object with one active process and a process memory limit. The service checks resident memory and child processes during inference. These checks have finite intervals.
 
-The CPU build remains separate from any optional CUDA build. To opt in, set `EMBEROS_ENABLE_CUDA=1`, `gpu_mode="cuda"`, and a positive `gpu_layers`. Verify the optional accelerator files with the pack verifier and `--cuda`. The service checks the native device report and available device memory before it uses CUDA.
+Pause suspends the owned process. The deadline continues during Pause. Stop, completion, or failure releases the native process and its temporary files. An abrupt system or service termination can leave private launch copies. Remove abandoned `.launch-*` directories from `data/model-runtimes` only when all EmberOS processes have stopped.
 
-The optional accelerator gets at most half the time that remains for the request. If the accelerator probe or runtime fails, the service can retry inference on the CPU within the same deadline. The service retains the same task and approval state. No action occurs from a partial model reply.
+The optional CUDA release has its own independent approval and memory evidence. To opt in, set `EMBEROS_ENABLE_CUDA=1`, `gpu_mode="cuda"`, and a positive `gpu_layers`. Keep the verified CPU release installed. The service checks the native device report and available device memory before it uses CUDA.
 
-The existing optional embedding configuration uses `EMBEROS_EMBEDDING_PATH`. It opens a local embedding pack only for a recall request. The embedding store uses CPU and offline options. SQLite remains the default memory store. Embedding memory after recall and live embedding behavior require native checks.
+A failed accelerator attempt can retry on the verified CPU runtime within the same deadline. The task and approval state stay valid. Only a complete assistant reply reaches the action policy.
+
+The inference request uses an authenticated loopback connection to the owned child. The connected socket check precedes the transmission of the key or request. Runtime environment variables cannot select a remote model or inject an unapproved library.
+
+The embedding capability requires its own verified catalog and runtime. `EMBEROS_EMBEDDING_PATH` cannot activate an uncataloged model. SQLite memory remains available.
 
 ### Native smoke procedure for models
 
@@ -535,7 +619,7 @@ env/venv/bin/python -B -m emberos.service
 
 Record startup, idle CPU, peak resident memory, disk use, inference latency, and the model process state. Record actual CPU and GPU backends. Check that the same approval cannot cause a repeated effect after a runtime failure.
 
-### Phase 06 Linux observations
+### Prior phase 06 Linux observations
 
 The test system ran Python 3.11.4 on Linux x86-64 with kernel `5.14.0-741.37.1.el9_9.0.1.x86_64`. The temporary project used overlayfs. The process had two allowed CPU cores and a 4 GiB address-space limit. This limit does not establish a verified system RAM minimum.
 
@@ -562,10 +646,46 @@ The model-free native tests use real loopback file servers. They check connected
 | CPU configuration and model-free startup | Native check pending | Native check pending | Real service and CLI passed on x86-64 |
 | Local file checks and native process controls | Native check pending | Native check pending | Real file and loopback process checks passed |
 | BitNet inference | Unverified | Unverified | No pack or runtime in the test copy |
-| Needle 3 inference | Unverified | Unverified | No pack or runtime in the test copy |
-| Bonsai 1.7B and Bonsai 2 2B inference | Unverified | Unverified | No pack or runtime in the test copy |
+| Needle 3 inference | Disabled | Disabled | No verified Cactus runtime or proposal API |
+| Bonsai 1.7B and Bonsai 2 2B inference | Unverified | Unverified | No compatible native release in the test copy |
+| SmolLM2 360M and Qwen3 0.6B inference | Unverified | Unverified | No pack or runtime in the test copy |
 | CUDA probe, offload, and CPU retry | Unverified | Unverified | No accelerator use authorized |
 | ARM64 CPU execution | Unverified | Unverified | No native ARM64 check |
 | Model inference latency and peak memory | Unverified | Unverified | No live model execution authorized |
 
 Native Windows key ACLs, native macOS listener permissions, model format compatibility, live generation cancellation, and abrupt service exit with a loaded model remain unverified. Acoustic latency and native desktop behavior remain unverified.
+
+
+### Publisher catalog milestone evidence
+
+The current tests use Python 3.11.4 on Linux x86-64 with kernel `5.14.0-741.37.1.el9_9.0.1.x86_64`. The test filesystem uses overlayfs. The allowed CPU IDs are 0 and 1. The address-space limit is 4,294,967,296 bytes. This is an engineering target for resource use.
+
+A separate disposable project copy used the normal service and CLI. The two copied project files retained their original SHA-256 digests. No model weights or approved native releases were available. The configuration used two inference threads and zero GPU layers.
+
+| Measurement | Result |
+|---|---:|
+| Startup to authenticated status | 184.12 ms |
+| Idle CPU over 2 seconds | 0 ticks at 100 ticks/s |
+| Peak resident memory | 44,820 KiB |
+| Direct directory CLI request | 224.10 ms |
+| Unavailable model API request | 3.68 ms |
+| Model child processes at idle and after both requests | 0 |
+| Project copy with service data and logs | 1,066,058 bytes |
+
+The unavailable request returned the local model error. The service exited with code 0 and removed its credential. Its memory maps had zero matches for the checked CUDA, Vulkan, Torch, ONNX Runtime, and DirectML library names. The disk value excludes installed dependencies and acquired models.
+
+The constrained full suite passed 160 tests in each of three runs. Each run had zero skips. The runs used hash seeds 17, 91, and 57. The time zones were UTC, America/Toronto, and Pacific/Auckland. The third run reversed the test order and used a 1 ms thread switch interval. Seventeen catalog tests checked real project resources. Two previous transport fixtures now use real loopback process checks. The syntax checks passed for 57 Python sources and five XML files. The 63 WiX source paths passed the static check. PowerShell and native installer execution remain unverified.
+
+The catalog and import tests reject project documents as weights or native executables. They check independent manifest digests, unsafe paths, byte counts, and changed files. The positive weight import and live model paths require the exact publisher files and separately approved native releases.
+
+| Current capability | Windows | macOS | Linux |
+|---|---|---|---|
+| Offline setup and package inclusion | Static source check | Native check pending | Source catalog checks passed |
+| Catalog discovery and invalid file rejection | Native check pending | Native check pending | Real local file checks passed |
+| Independent runtime trust | Native check pending | Native check pending | Unapproved and incompatible release rejection passed |
+| CPU default and model-free resource use | Native check pending | Native check pending | Real service and CLI passed on x86-64 |
+| SmolLM2 and Qwen3 CPU inference | Unverified | Unverified | No weights or approved runtime |
+| Bonsai and BitNet CPU inference | Unverified | Unverified | No weights or approved runtime |
+| Needle 3 proposals | Disabled | Disabled | No verified Cactus runtime or proposal API |
+
+Native installer execution, positive model import, GGUF metadata from actual publisher weights, and live model generation remain unverified. ARM64, accelerator retry, acoustic latency, and native desktop permissions also remain unverified. The next dependency is a separate approved CPU runtime release with native model and memory evidence.

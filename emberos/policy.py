@@ -11,6 +11,8 @@ import re
 import stat
 from urllib.parse import urlsplit
 
+from emberos.config import protected_model_path
+
 LOCAL_PRINCIPAL = "local-user"
 APPROVAL_SECONDS = 300
 MAX_CALLS = 8
@@ -114,6 +116,8 @@ def local_path(value):
         raise PolicyError("The path cannot be resolved.") from exc
     if resolved != path:
         raise PolicyError("The path is redirected. Specify its resolved location.")
+    if protected_model_path(path):
+        raise PolicyError("Use the local model management commands for model trust files.")
     if path.exists() and not (path.is_file() or path.is_dir()):
         raise PolicyError("The path must refer to a regular file or directory.")
     if os.name == "nt":
@@ -156,10 +160,11 @@ def scoped_files(root, *, strict=False):
     for base, folders, names in os.walk(root, followlinks=False, onerror=fail if strict else None):
         parent = Path(base)
         folders[:] = [name for name in folders if not private_recovery_path(parent / name)
-                      and scoped_entry(parent / name, strict=strict)]
+                      and not protected_model_path(parent / name) and scoped_entry(parent / name, strict=strict)]
         for name in names:
             path = parent / name
-            if scoped_entry(path, strict=strict) and path.is_file():
+            if (not protected_model_path(path) and scoped_entry(path, strict=strict)
+                    and path.is_file()):
                 yield path
 
 
@@ -175,13 +180,15 @@ def scoped_tree(root, limit):
     for base, folders, names in os.walk(root, followlinks=False, onerror=fail):
         parent = Path(base)
         entries.append(parent)
-        folders[:] = sorted(name for name in folders if not private_recovery_path(parent / name))
+        folders[:] = sorted(name for name in folders if not private_recovery_path(parent / name)
+                            and not protected_model_path(parent / name))
         for name in folders:
             scoped_entry(parent / name, strict=True)
         for name in sorted(names):
             path = parent / name
-            scoped_entry(path, strict=True)
-            entries.append(path)
+            if not protected_model_path(path):
+                scoped_entry(path, strict=True)
+                entries.append(path)
             if len(entries) > limit:
                 raise PolicyError("The copy exceeds the recovery record limit.")
         if len(entries) + len(folders) > limit:
@@ -259,6 +266,8 @@ def authorize(principal, job_id, generation, tool, arguments, target, observatio
         except (KeyError, TypeError, ValueError):
             return "deny"
     if expected != set(target.paths):
+        return "deny"
+    if any(protected_model_path(path) for path in target.paths):
         return "deny"
     if tool not in READ_ONLY and any(Path(path) == Path(Path(path).anchor) for path in target.paths):
         return "deny"

@@ -1,170 +1,94 @@
-"""Discover and verify local model packs without imports from inference runtimes."""
-import hashlib
-import os
+"""Discover and install publisher-verified offline model data."""
+import argparse
 from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
-import platform
 import re
 import sys
+import tempfile
 
-from emberos.config import Config
-from emberos.policy import parse_json
-
-FAMILIES = frozenset(("needle-3", "bonsai-1.7b", "bonsai-2-2b", "bitnet"))
-CAPABILITIES = frozenset(("proposals", "text"))
-MIB = 1024 * 1024
-
-
-class ModelError(RuntimeError):
-    """The local inference capability cannot complete the request."""
-
-
-class ModelTimeout(ModelError):
-    """The local model request or attempt exceeded its deadline."""
-
-
-def native_arch():
-    return {"amd64": "x86_64", "aarch64": "arm64"}.get(
-        platform.machine().lower(), platform.machine().lower())
-
-
-def system_name():
-    return "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else sys.platform
-
-
-def _member(root, name):
-    if not isinstance(name, str) or not name or Path(name).is_absolute():
-        raise ModelError("Invalid model pack path.")
-    candidate = root / name
-    path = candidate.resolve()
-    if path != candidate.absolute() or not path.is_relative_to(root) or not path.is_file():
-        raise ModelError("Missing file or invalid path in the model pack.")
-    return path
-
-
-def _hashes(root, entries):
-    if not isinstance(entries, dict) or not entries or len(entries) > 1024:
-        raise ModelError("Invalid model pack checksum list.")
-    result = {}
-    for name, value in entries.items():
-        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
-            raise ModelError("Invalid SHA-256 checksum in the model pack.")
-        path = _member(root, name)
-        if path in result:
-            raise ModelError("Duplicate file in the model pack.")
-        result[path] = value
-    return result
-
-
-def file_digest(path, checkpoint):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while block := stream.read(MIB):
-            checkpoint()
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def check_gguf(path):
-    with path.open("rb") as stream:
-        header = stream.read(24)
-    if (len(header) != 24 or header[:4] != b"GGUF"
-            or int.from_bytes(header[4:8], "little") not in (2, 3)
-            or not int.from_bytes(header[8:16], "little")):
-        raise ModelError("The local model must use GGUF version 2 or 3 with tensors.")
-    if path.stat().st_size <= len(header):
-        raise ModelError("The GGUF file is incomplete.")
+from emberos.config import Config, load_config
+from emberos.model_catalog import (
+    CAPABILITIES, MIB, NEEDLE_DISABLED, CatalogModel, ModelError, ModelTimeout, check_gguf,
+    ensure_directory, file_digest, load_catalog, native_arch, plain_path, require_disk_space, system_name, verify_files,
+)
+from emberos.model_runtime import RuntimeRelease, find_runtime, install_runtime
+from emberos.platform_runtime import rename_no_replace
 
 
 @dataclass(frozen=True)
 class ModelPack:
-    family: str
+    entry: CatalogModel
     model: Path
-    cpu_binary: Path
-    memory_mib: int
-    hashes: dict
-    capabilities: frozenset = CAPABILITIES
-    root: Path | None = None
-    accelerator: dict | None = None
+    runtime: RuntimeRelease
+    accelerator: RuntimeRelease | None = None
+
+    @property
+    def family(self):
+        return self.entry.family
 
     @property
     def weight_bytes(self):
-        return self.model.stat().st_size
+        return self.entry.bytes
 
-    def verify(self, checkpoint):
-        binary = self.cpu_binary
-        if binary is None or not binary.is_file() or not os.access(binary, os.X_OK):
-            raise ModelError("The native model executable is unavailable.")
-        check_gguf(self.model)
-        verify_files(self.hashes, checkpoint)
-        checkpoint()
+    @property
+    def memory_mib(self):
+        return self.runtime.models[self.family]["memory_mib"]
 
-    def cuda_build(self, checkpoint):
-        if self.root is None or self.accelerator is None:
+    def stage(self, directory, checkpoint):
+        """Launch only from private copies of the verified data and runtime."""
+        require_disk_space(directory, self.entry.bytes + self.runtime.byte_count)
+        model = directory / self.entry.filename
+        identity = self.entry.verify(self.model, checkpoint, destination=model, readonly=True)
+        self.runtime.check_model(self.entry, identity)
+        binary = self.runtime.stage(directory / "cpu", checkpoint)
+        return model, binary, identity
+
+    def cuda_build(self, directory, identity, checkpoint):
+        if self.accelerator is None:
             return None
-        data = self.accelerator
-        if not isinstance(data, dict) or data.get("backend") != "cuda":
-            raise ModelError("Invalid accelerator description.")
-        binary = _member(self.root, data.get("binary"))
-        files = _hashes(self.root, data.get("files"))
-        memory = data.get("memory_mib")
-        if (binary == self.cpu_binary or binary not in files or not os.access(binary, os.X_OK)
-                or type(memory) is not int or memory < 1):
-            raise ModelError("Invalid CUDA executable or memory requirement.")
-        verify_files(files, checkpoint)
-        return binary, memory
-
-
-def verify_files(files, checkpoint):
-    for path, expected in files.items():
-        checkpoint()
-        before = path.stat()
-        if file_digest(path, checkpoint) != expected:
-            raise ModelError("A model pack file failed its SHA-256 check.")
-        after = path.stat()
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
-            raise ModelError("A model pack file changed during verification.")
+        self.accelerator.check_model(self.entry, identity)
+        binary = self.accelerator.stage(directory / "cuda", checkpoint)
+        return binary, self.accelerator.models[self.family]["device_memory_mib"]
 
 
 def read_pack(directory):
-    root = directory.resolve()
-    manifest = root / "pack.json"
-    if manifest.is_symlink() or not manifest.is_file():
-        raise ModelError("The model pack manifest must be a local file.")
-    with manifest.open("rb") as stream:
-        raw = stream.read(65537)
-    if len(raw) > 65536:
-        raise ModelError("The model pack manifest is too large.")
-    try:
-        data = parse_json(raw)
-    except (ValueError, RecursionError) as exc:
-        raise ModelError("Invalid model pack manifest.") from exc
-    if not isinstance(data, dict):
-        raise ModelError("Invalid model pack manifest.")
-    family = data.get("family")
-    runtime = data.get("runtime")
-    if (not isinstance(family, str) or family not in FAMILIES
-            or runtime != ("bitnet" if family == "bitnet" else "llama.cpp")
-            or data.get("os") != system_name() or data.get("arch") != native_arch()
-            or type(data.get("version")) is not int or data["version"] != 1):
-        raise ModelError("The model pack family, runtime, OS or architecture is incompatible.")
+    """Read data only. No pack manifest can select a runtime or a digest."""
+    root = plain_path(directory)
+    entry = load_catalog().get(root.name)
+    if entry is None:
+        raise ModelError("The model pack family is incompatible with the publisher catalog.")
+    model = entry.check_path(root / entry.filename)
+    return entry, model
 
-    model = _member(root, data.get("model"))
-    binary = _member(root, data.get("cpu_binary"))
-    hashes = _hashes(root, data.get("files"))
-    if model not in hashes or binary not in hashes:
-        raise ModelError("The model and CPU executable require checksums.")
-    memory = data.get("memory_mib")
-    if type(memory) is not int or memory < 1 or memory * MIB < model.stat().st_size:
-        raise ModelError("Invalid model memory requirement.")
-    capabilities = data.get("capabilities")
-    if (not isinstance(capabilities, list) or not capabilities
-            or any(not isinstance(value, str) or value not in CAPABILITIES
-                   for value in capabilities)):
-        raise ModelError("Invalid model pack capabilities.")
-    return ModelPack(family, model, binary, memory, hashes,
-                     frozenset(capabilities), root, data.get("accelerator"))
+
+def install_model(family, source, config):
+    entry = load_catalog().get(family)
+    if entry is None:
+        raise ModelError("Unknown model family in the publisher catalog.")
+    # Reject bad media before creating any installation directory.
+    source = entry.check_path(source)
+    if not isinstance(config.model_pack_dir, str) or not config.model_pack_dir:
+        raise ModelError("Invalid local model pack directory configuration.")
+    root = ensure_directory(config.resolve_path(config.model_pack_dir))
+    destination = root / family
+    try:
+        destination.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        installed, path = read_pack(destination)
+        installed.verify(path, lambda: None, readonly=True)
+        entry.verify(source, lambda: None)
+        return path
+    require_disk_space(root, entry.bytes)
+    with tempfile.TemporaryDirectory(prefix=".import-", dir=root) as temporary:
+        staged = Path(temporary) / family
+        staged.mkdir(mode=0o700)
+        entry.verify(source, lambda: None, destination=staged / entry.filename)
+        rename_no_replace(staged, destination)
+    return destination / entry.filename
 
 
 def _linux_cgroup_capacity(capacity):
@@ -241,62 +165,113 @@ def memory_capacity_mib():
     return capacity // MIB
 
 
-def discover_packs(config, legacy_binary, checkpoint, purpose="text"):
-    """Return compatible packs in order of actual weight size."""
+def discover_packs(config, checkpoint, purpose="text"):
+    """Use only the installed catalog and independently approved native releases."""
+    catalog = load_catalog()
     family = config.model_family
-    if purpose not in CAPABILITIES:
+    if not isinstance(purpose, str) or purpose not in CAPABILITIES:
         raise ModelError("Unknown local model capability.")
-    if not isinstance(family, str) or family not in FAMILIES | {"auto"}:
+    if not isinstance(family, str) or family not in set(catalog) | {"auto"}:
         raise ModelError("Unknown local model family.")
+    if family != "auto" and catalog[family].runtime == "cactus":
+        raise ModelError(NEEDLE_DISABLED)
     packs = []
+    failures = []
     directory = config.resolve_path(config.model_pack_dir)
-    if directory.is_dir():
-        for candidate in directory.iterdir():
-            checkpoint()
-            if candidate.is_symlink() or not (candidate / "pack.json").is_file():
+    try:
+        directory = plain_path(directory)
+    except FileNotFoundError:
+        pass
+    for entry in catalog.values():
+        checkpoint()
+        if family not in ("auto", entry.family) or purpose not in entry.capabilities:
+            continue
+        paths = [directory / entry.family / entry.filename]
+        if entry.runtime == "bitnet":
+            paths.append(config.abs_model_path)
+        for path in dict.fromkeys(paths):
+            try:
+                if entry.runtime == "cactus":
+                    plain_path(path)
+                    failures.append(NEEDLE_DISABLED)
+                    continue
+                path = entry.check_path(path, readonly=True)
+            except FileNotFoundError:
+                continue
+            except (OSError, ModelError) as exc:
+                failures.append(str(exc))
                 continue
             try:
-                pack = read_pack(candidate)
-            except (OSError, ModelError):
-                continue
-            if family in ("auto", pack.family) and purpose in pack.capabilities:
-                packs.append(pack)
-    # Preserve the configured BitNet path for existing installations.
-    legacy = config.abs_model_path
-    if family in ("auto", "bitnet") and legacy.is_file() and legacy_binary.is_file():
-        # A legacy pack has no measured requirement. Reserve space for its
-        # weights, context and runtime before the actual process memory check.
-        memory = (legacy.stat().st_size + MIB - 1) // MIB + config.context_size // 4 + 256
-        packs.append(ModelPack("bitnet", legacy, legacy_binary, memory, {}))
+                runtime = find_runtime(entry, "cpu")
+                accelerator = None
+                if (config.gpu_mode == "cuda" and type(config.gpu_layers) is int
+                        and config.gpu_layers > 0
+                        and os.environ.get("EMBEROS_ENABLE_CUDA") == "1"):
+                    try:
+                        accelerator = find_runtime(entry, "cuda")
+                    except (OSError, ModelError):
+                        pass
+                packs.append(ModelPack(entry, path, runtime, accelerator))
+            except (OSError, ModelError) as exc:
+                failures.append(str(exc))
     if not packs:
-        raise ModelError("No compatible local model pack is available. Direct commands remain available.")
+        detail = " " + failures[0] if failures else ""
+        raise ModelError("No compatible local model pack is available." + detail
+                         + " Direct commands remain available.")
     capacity = min(config.model_memory_mib, memory_capacity_mib())
     fits = [pack for pack in packs if pack.memory_mib <= capacity]
     if not fits:
         raise ModelError("The local model packs exceed the current memory limit.")
+    legacy = config.abs_model_path
     if config.model_path != Config().model_path and family == "auto":
-        fits.sort(key=lambda pack: (pack.model != legacy, pack.weight_bytes,
-                                   not pack.hashes, str(pack.model)))
+        fits.sort(key=lambda pack: (pack.model != legacy, pack.weight_bytes, str(pack.model)))
     else:
-        fits.sort(key=lambda pack: (pack.weight_bytes, not pack.hashes, str(pack.model)))
+        fits.sort(key=lambda pack: (pack.weight_bytes, str(pack.model)))
     return fits
 
 
 def main():
-    import argparse
-    parser = argparse.ArgumentParser(description="Verify an offline model pack.")
-    parser.add_argument("directory", type=Path)
-    parser.add_argument("--cuda", action="store_true")
+    parser = argparse.ArgumentParser(description="Manage verified offline model files.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("catalog", help="List the installed publisher catalog.")
+    verify = commands.add_parser("verify", help="Verify a publisher model file.")
+    install = commands.add_parser("install", help="Import a publisher model file from local media.")
+    for command in (verify, install):
+        command.add_argument("family")
+        command.add_argument("source", type=Path)
+    runtime = commands.add_parser("install-runtime", help="Approve a native release separately.")
+    runtime.add_argument("directory", type=Path)
+    runtime.add_argument("--family", help="Require support for this publisher model family.")
+    runtime.add_argument("--sha256", required=True,
+                         help="Independent trusted SHA-256 of runtime.json.")
     args = parser.parse_args()
     try:
-        pack = read_pack(args.directory)
-        pack.verify(lambda: None)
-        if args.cuda:
-            if pack.cuda_build(lambda: None) is None:
-                raise ModelError("The model pack has no CUDA build.")
-    except (OSError, ModelError) as exc:
+        catalog = load_catalog()
+        if args.command == "catalog":
+            print(json.dumps([vars(entry) for entry in catalog.values()], indent=2))
+        elif args.command == "install-runtime":
+            release = install_runtime(args.directory, args.sha256, family=args.family)
+            print(f"Verified and installed the {release.runtime} {release.backend} release.")
+        else:
+            entry = catalog.get(args.family)
+            if entry is None:
+                raise ModelError("Unknown model family in the publisher catalog.")
+            if args.command == "install":
+                path = install_model(args.family, args.source, load_config())
+                print(f"Imported verified local data for {args.family} at {path}.")
+            else:
+                identity = entry.verify(args.source, lambda: None)
+                print(f"Verified publisher data for {args.family}.")
+                if identity is not None:
+                    architecture, file_type = identity
+                    print(f"GGUF architecture = {architecture}.")
+                    print("File type is absent." if file_type is None else f"File type = {file_type}.")
+            if entry.runtime == "cactus":
+                print(NEEDLE_DISABLED)
+            else:
+                print("A separately verified native release is required for inference.")
+    except (OSError, ModelError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
-    print(f"Verified local files for {pack.family}. Live runtime compatibility requires a native check.")
 
 
 if __name__ == "__main__":

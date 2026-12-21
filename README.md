@@ -21,9 +21,9 @@ The service starts with no model process. Direct file and task commands use no w
 
 CPU execution is the default. The default limit is two inference threads, a context of 4,096 tokens, and 512 output tokens. The model process has a 3,072 MiB memory limit and a 120-second request limit. The service checks available memory before it starts a model.
 
-Use a verified local CPU pack for BitNet, Needle 3, Bonsai 1.7B, or Bonsai 2 2B. Each pack requires a compatible GGUF file and native runtime. Live compatibility for these families remains unverified in phase 06. See the pack instructions and the native smoke procedure. [Offline model packs](desktop/README.md#offline-model-packs)
+The publisher catalog supports SmolLM2 360M, Qwen3 0.6B, Bonsai 1.7B, Bonsai 2 2B, BitNet, and Needle 3 data. Each model needs a separately approved native runtime. Needle 3 stays disabled until EmberOS has a verified native Cactus runtime and proposal API. Live inference remains unverified.
 
-The Windows setup installs the basic dependencies by default. The optional legacy online BitNet build requires the explicit `-InstallBitNet` switch. The offline procedure uses local files and wheels on all three platforms.
+Use local Python wheels and model files for offline setup on each OS. Windows setup also accepts local BitNet data and a separately approved runtime release. See the [offline model pack instructions](desktop/README.md#offline-model-packs).
 
 ## Local access and approvals
 
@@ -73,10 +73,16 @@ On macOS or Linux, create a local Python environment.
 
 ```sh
 python3.11 -m venv env/venv
-env/venv/bin/python -m pip install --no-index --find-links "$EMBEROS_WHEELS" requests click rich prompt-toolkit psutil
+env/venv/bin/python -m pip install --no-index --only-binary=:all: --find-links "$EMBEROS_WHEELS" requests click rich prompt-toolkit psutil
 ```
 
-On Windows, use the existing EmberOS installation or a Python 3.11 environment. Install the same dependencies from local wheels. See the [desktop guide](desktop/README.md#local-packs) for speech dependencies.
+On Windows, install Python 3.11 from local media or use the existing EmberOS interpreter. Run the setup command with the local wheel directory.
+
+```powershell
+.\setup.ps1 -OfflineWheels $env:EMBER_WHEELS -CpuOnly
+```
+
+See the [desktop guide](desktop/README.md#local-packs) for speech dependencies.
 
 ### Start the local service
 

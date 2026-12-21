@@ -129,63 +129,11 @@ class ConversationStore:
 
 
 class VectorStore:
-    """ChromaDB-backed semantic search over past conversations."""
+    """The embedding capability requires its own verified offline catalog."""
 
     def __init__(self, vector_path: str, cache_dir: str = "data/models/sentence_transformer", *, model_path: str):
-        path = Path(vector_path)
-        path.mkdir(parents=True, exist_ok=True)
-        cache = Path(cache_dir)
-        cache.mkdir(parents=True, exist_ok=True)
-
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        os.environ["TRANSFORMERS_OFFLINE"] = "1"
-        os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-        os.environ["ANONYMIZED_TELEMETRY"] = "False"
-        os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", str(cache))
-
-        import chromadb
-        from chromadb.config import Settings
-        from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
-
-        self._ef = SentenceTransformerEmbeddingFunction(
-            model_name=model_path, device="cpu", local_files_only=True, trust_remote_code=False)
-        self._client = chromadb.PersistentClient(
-            path=str(path), settings=Settings(anonymized_telemetry=False))
-        self._collection = self._client.get_or_create_collection(
-            name="ember_conversations",
-            embedding_function=self._ef,
-            metadata={"hnsw:space": "cosine"},
-        )
-
-    def add(self, doc_id: str, text: str, metadata: dict):
-        self._collection.upsert(
-            ids=[doc_id],
-            documents=[text],
-            metadatas=[metadata],
-        )
-
-    def search(self, query: str, top_k: int = 5) -> list[dict]:
-        results = self._collection.query(
-            query_texts=[query],
-            n_results=min(top_k, max(self.get_count(), 1)),
-        )
-        out = []
-        if results and results["ids"] and results["ids"][0]:
-            for i, doc_id in enumerate(results["ids"][0]):
-                out.append({
-                    "id": doc_id,
-                    "text": results["documents"][0][i] if results["documents"] else "",
-                    "metadata": results["metadatas"][0][i] if results["metadatas"] else {},
-                    "distance": results["distances"][0][i] if results["distances"] else 0.0,
-                })
-        return out
-
-    def delete(self, doc_ids: list[str]):
-        if doc_ids:
-            self._collection.delete(ids=doc_ids)
-
-    def get_count(self) -> int:
-        return self._collection.count()
+        from emberos.model_catalog import ModelError
+        raise ModelError("No verified local embedding catalog is available. SQLite remains active.")
 
 
 class ContextWindowManager:

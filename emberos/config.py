@@ -19,6 +19,14 @@ def _get_root() -> Path:
 
 
 ROOT_DIR = _get_root()
+MODEL_CATALOG_PATH = ROOT_DIR / "emberos" / "model_catalog.json"
+MODEL_RUNTIME_TRUST_DIR = ROOT_DIR / "data" / "model-runtimes"
+
+
+def protected_model_path(path):
+    """Model actions cannot change the installed catalog or native approvals."""
+    path = Path(path).absolute()
+    return path == MODEL_CATALOG_PATH or path.is_relative_to(MODEL_RUNTIME_TRUST_DIR)
 
 
 @dataclass

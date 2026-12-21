@@ -142,6 +142,7 @@ class LocalModels(unittest.TestCase):
     def test_owned_transport_reads_actual_file_and_bounds_reply(self):
         child, port, monitor, _ = self.local_server()
         self.assertGreater(monitor.resident_bytes(), 0)
+        self.assertFalse(monitor.has_children())
         self.assertGreater((self.project / "agent.py").stat().st_size, MAX_RESPONSE_BYTES)
         with self.assertRaisesRegex(ModelError, "size limit"):
             owned_request(monitor, port, "GET", "/agent.py",
@@ -159,6 +160,20 @@ class LocalModels(unittest.TestCase):
         log.seek(0, os.SEEK_END)
         self.assertEqual(log.tell(), size)
         self.assertIsNone(other.poll())
+
+    def test_legacy_client_never_sends_data_to_an_unapproved_listener(self):
+        from emberos.llm_client import LLMClient
+        child, port, _, log = self.local_server()
+        client = LLMClient(port=port)
+        client.runtime.config = self.config
+        client.runtime.config.server_port = port
+        log.seek(0, os.SEEK_END)
+        size = log.tell()
+        with self.assertRaisesRegex(ModelError, "No compatible"):
+            client.chat(self.messages)
+        log.seek(0, os.SEEK_END)
+        self.assertEqual(log.tell(), size)
+        self.assertIsNone(child.poll())
 
     def test_supervision_releases_live_child_on_stop(self):
         child, port, _, _ = self.local_server()
@@ -183,6 +198,51 @@ class LocalModels(unittest.TestCase):
                 stopped.set()
             with self.assertRaises(InterruptedError):
                 result.result(timeout=5)
+        self.assertIsNotNone(child.poll())
+
+    def test_model_connection_error_does_not_retry_a_stopped_job(self):
+        child, port, _, _ = self.local_server()
+        stopped = threading.Event()
+        attempts = []
+
+        def operation(monitor):
+            attempts.append(port)
+            release_process(child)
+            try:
+                owned_request(monitor, port, "GET", "/README.md",
+                              deadline=time.monotonic() + 1)
+            except RuntimeFailure:
+                stopped.set()
+                raise
+
+        def checkpoint():
+            if stopped.is_set():
+                raise InterruptedError("Task stopped.")
+
+        with self.assertRaises(InterruptedError):
+            supervise(child, operation, checkpoint, self.config.model_memory_mib * 1024 * 1024)
+        self.assertEqual(attempts, [port])
+        self.assertIsNotNone(child.poll())
+
+    def test_model_success_after_stop_discards_the_reply(self):
+        child, port, _, _ = self.local_server()
+        stopped = threading.Event()
+        received = []
+
+        def operation(monitor):
+            _, body = owned_request(monitor, port, "GET", "/README.md",
+                                    deadline=time.monotonic() + 2)
+            received.append(body)
+            stopped.set()
+            return body
+
+        def checkpoint():
+            if stopped.is_set():
+                raise InterruptedError("Task stopped.")
+
+        with self.assertRaises(InterruptedError):
+            supervise(child, operation, checkpoint, self.config.model_memory_mib * 1024 * 1024)
+        self.assertEqual(received, [(self.project / "README.md").read_bytes()])
         self.assertIsNotNone(child.poll())
 
     def test_pause_and_resume_owned_process(self):
