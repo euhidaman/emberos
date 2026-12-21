@@ -12,6 +12,9 @@ class Job:
         self.cancelled = threading.Event()
         self.condition = threading.Condition()
         self.state = "running"
+        self.voice_pause = None
+        self.voice_id = None
+        self.voice_ids = set()
 
     def checkpoint(self):
         """Wait at a pause boundary. Return True if Stop was requested."""
@@ -22,18 +25,47 @@ class Job:
                 self.condition.wait()
             return self.cancelled.is_set()
 
-    def control(self, action):
+    def control(self, action, voice_id=None):
         with self.condition:
             if not self.interruptible:
+                return False
+            if action != "voice_pause" and voice_id is not None and voice_id != self.voice_id:
+                return False
+            if action in ("voice_pause", "voice_keep", "voice_release") and not voice_id:
                 return False
             if action == "interrupt":
                 self.cancelled.set()
                 self.state = "stopping"
+                self.voice_pause = None
+                self.voice_id = None
             elif action == "pause" and self.state in ("running", "pausing", "paused"):
                 if self.state == "running":
                     self.state = "pausing"
+                self.voice_pause = None
+                self.voice_id = None
+            elif action == "voice_pause" and self.state in ("running", "pausing", "paused"):
+                # Reject a delayed or repeated request from a previous turn.
+                if voice_id in self.voice_ids:
+                    return False
+                self.voice_ids.add(voice_id)
+                # A manual pause must survive a voice silence command.
+                self.voice_id = voice_id
+                if self.state == "running":
+                    self.state = "pausing"
+                    self.voice_pause = voice_id
+                elif self.voice_pause != voice_id:
+                    # A new turn cannot release a pause from an abandoned turn.
+                    self.voice_pause = None
+            elif action in ("voice_release", "voice_keep") and self.state in ("pausing", "paused"):
+                if self.voice_pause == voice_id:
+                    if action == "voice_release":
+                        self.state = "running"
+                    self.voice_pause = None
+                self.voice_id = None
             elif action == "resume" and self.state in ("running", "pausing", "paused"):
                 self.state = "running"
+                self.voice_pause = None
+                self.voice_id = None
             else:
                 return False
             self.condition.notify_all()
@@ -105,10 +137,22 @@ class AgentServer(ThreadingHTTPServer):
                 self._active = None
                 return code, data
 
-    def control(self, action, ident):
+    def control(self, action, ident, generation, voice_id=None):
         with self._state:
+            if not ident or type(generation) is not int:
+                return False
             job = self._active
-            if job is None or ident != job.ident or not job.control(action):
+            if action == "discard_preview":
+                if (job is not None or self._last_task is None
+                        or self._last_task["request_id"] != ident
+                        or self._last_task["generation"] != generation):
+                    return False
+                self.agent.pending_confirmation = None
+                self.agent.pending_clarification = None
+                self.approval_id = None
+                return True
+            if (job is None or ident != job.ident or generation != job.generation
+                    or not job.control(action, voice_id)):
                 return False
             self.agent.interrupt_flag = job.cancelled.is_set()
             return True
@@ -131,4 +175,9 @@ class AgentServer(ThreadingHTTPServer):
                     "request_id": job.ident if job else None,
                     "generation": self._generation,
                     "task_state": job.state if job else "idle",
+                    "has_preview": job is None and (
+                        self.approval_id is not None or
+                        (self.agent is not None and
+                         (self.agent.pending_confirmation is not None or
+                          self.agent.pending_clarification is not None))),
                     "last_task": self._last_task}

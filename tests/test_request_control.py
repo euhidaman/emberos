@@ -64,10 +64,14 @@ class RequestControl(unittest.TestCase):
                 self.assertEqual(self.post("/query", input="later")[0], 409)
                 self.assertEqual(self.post("/restart")[0], 409)
                 self.assertEqual(self.post("/control", action="rollback")[0], 409)
-                self.assertEqual(self.post("/control", action="interrupt", request_id="old")[0], 409)
+                self.assertEqual(self.post("/control", action="interrupt", request_id="old", generation=1)[0], 409)
                 self.assertEqual(self.post("/control", action="interrupt")[0], 409)
+                for generation in (None, False, "1", 0, 2):
+                    self.assertEqual(self.post("/control", action="interrupt", request_id="task-one",
+                                               generation=generation)[0], 409)
+                self.assertEqual(self.post("/control", action="interrupt", request_id="task-one")[0], 409)
                 self.assertFalse(self.agent.interrupt_flag)
-                self.assertEqual(self.post("/control", action="interrupt", request_id="task-one")[0], 200)
+                self.assertEqual(self.post("/control", action="interrupt", request_id="task-one", generation=1)[0], 200)
             finally:
                 release.set()
             result = answer.result()[1]
@@ -105,27 +109,27 @@ class RequestControl(unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(2))
                 job = self.agent.job_token
-                self.assertEqual(self.post("/control", action="pause", request_id="job")[0], 200)
+                self.assertEqual(self.post("/control", action="pause", request_id="job", generation=1)[0], 200)
                 self.assertEqual(self.post("/status")[1]["task_state"], "pausing")
                 release.set()
                 with job.condition:
                     self.assertTrue(job.condition.wait_for(lambda: job.state == "paused", timeout=2))
                 self.assertEqual(effects, [])
                 self.assertEqual(self.post("/query", input="another")[0], 409)
-                self.assertEqual(self.post("/control", action="resume", request_id="old")[0], 409)
-                self.assertEqual(self.post("/control", action="resume", request_id="job")[0], 200)
+                self.assertEqual(self.post("/control", action="resume", request_id="old", generation=1)[0], 409)
+                self.assertEqual(self.post("/control", action="resume", request_id="job", generation=1)[0], 200)
                 self.assertTrue(resumed.wait(2))
                 self.assertEqual(effects, ["first"])
-                self.assertEqual(self.post("/control", action="pause", request_id="job")[0], 200)
+                self.assertEqual(self.post("/control", action="pause", request_id="job", generation=1)[0], 200)
                 finish.set()
                 with job.condition:
                     self.assertTrue(job.condition.wait_for(lambda: job.state == "paused", timeout=2))
-                self.assertEqual(self.post("/control", action="interrupt", request_id="job")[0], 200)
-                self.assertEqual(self.post("/control", action="resume", request_id="job")[0], 409)
+                self.assertEqual(self.post("/control", action="interrupt", request_id="job", generation=1)[0], 200)
+                self.assertEqual(self.post("/control", action="resume", request_id="job", generation=1)[0], 409)
                 self.assertEqual(answer.result()[1]["task_state"], "stopped")
                 self.assertEqual(effects, ["first"])
             finally:
-                self.post("/control", action="interrupt", request_id="job")
+                self.post("/control", action="interrupt", request_id="job", generation=1)
                 release.set()
                 finish.set()
 
@@ -144,7 +148,7 @@ class RequestControl(unittest.TestCase):
                 self.assertTrue(entered.wait(2))
                 self.assertEqual(self.post("/status")[1]["request_id"], "restart")
                 for action in ("pause", "interrupt"):
-                    self.assertEqual(self.post("/control", action=action, request_id="restart")[0], 409)
+                    self.assertEqual(self.post("/control", action=action, request_id="restart", generation=1)[0], 409)
                 self.assertEqual(self.post("/query", input="busy")[0], 409)
             finally:
                 release.set()
@@ -212,16 +216,16 @@ class RequestControl(unittest.TestCase):
                 try:
                     self.assertTrue(committed.wait(2))
                     job = agent.job_token
-                    self.assertEqual(self.post("/control", action="pause", request_id="move")[0], 200)
+                    self.assertEqual(self.post("/control", action="pause", request_id="move", generation=2)[0], 200)
                     release.set()
                     with job.condition:
                         self.assertTrue(job.condition.wait_for(lambda: job.state == "paused", timeout=2))
                     self.assertEqual(len(list(folder.glob("*.png"))), 1)
                     self.assertEqual(len(list((folder / "Images").glob("*.png"))), 1)
-                    self.assertEqual(self.post("/control", action="resume", request_id="move")[0], 200)
+                    self.assertEqual(self.post("/control", action="resume", request_id="move", generation=2)[0], 200)
                     self.assertIn("Moved 2", answer.result()[1]["response"])
                 finally:
-                    self.post("/control", action="interrupt", request_id="move")
+                    self.post("/control", action="interrupt", request_id="move", generation=2)
                     release.set()
         self.assertEqual(len(list((folder / "Images").glob("*.png"))), 2)
 
@@ -289,7 +293,7 @@ class RequestControl(unittest.TestCase):
             answer = pool.submit(self.post, "/query", input="draft", request_id="doc")
             try:
                 self.assertTrue(entered.wait(2))
-                self.assertEqual(self.post("/control", action="interrupt", request_id="doc")[0], 200)
+                self.assertEqual(self.post("/control", action="interrupt", request_id="doc", generation=1)[0], 200)
             finally:
                 release.set()
             self.assertEqual(answer.result()[1]["task_state"], "stopped")

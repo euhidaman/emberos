@@ -205,8 +205,10 @@ _KEYEVENTF_KEYUP = 0x0002
 
 
 def _send_key(vk: int):
-    ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
-    ctypes.windll.user32.keybd_event(vk, 0, _KEYEVENTF_KEYUP, 0)
+    try:
+        ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+    finally:
+        ctypes.windll.user32.keybd_event(vk, 0, _KEYEVENTF_KEYUP, 0)
 
 
 def volume_up(steps: int = 2) -> str:
@@ -363,10 +365,11 @@ def get_open_windows() -> str:
 def minimize_all_windows() -> str:
     try:
         # Win+D shows desktop / minimizes all
-        ctypes.windll.user32.keybd_event(0x5B, 0, 0, 0)        # Win down
-        ctypes.windll.user32.keybd_event(0x44, 0, 0, 0)        # D down
-        ctypes.windll.user32.keybd_event(0x44, 0, _KEYEVENTF_KEYUP, 0)
-        ctypes.windll.user32.keybd_event(0x5B, 0, _KEYEVENTF_KEYUP, 0)
+        try:
+            ctypes.windll.user32.keybd_event(0x5B, 0, 0, 0)
+            _send_key(0x44)
+        finally:
+            ctypes.windll.user32.keybd_event(0x5B, 0, _KEYEVENTF_KEYUP, 0)
         return "All windows minimized (Show Desktop)."
     except Exception as e:
         return f"Could not minimize windows: {e}"

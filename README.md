@@ -10,6 +10,12 @@
 
 EmberOS is an open-source, local-first AI desktop assistant specifically built for Windows. It acts as an integration layer between advanced local LLMs (Large Language Models) and your desktop environment. By allowing you to manage files, launch applications, query system data, and automate repetitive workflows via natural language—without any cloud API dependency—EmberOS ensures your workflow stays fast, robust, and completely private.
 
+## Platform targets
+
+Windows, macOS, and Linux are product targets. The assistant must work on a CPU-only computer without model packs for its deterministic tasks. The Python service, CLI, and task controls have a shared runtime. WPF remains a Windows option.
+
+See the [desktop guide](desktop/README.md#optional-local-voice) for local voice packs, portable entry points, native smoke tests, and current evidence. The native desktop and audio checks remain incomplete.
+
 ## ✨ Key Features
 
 - **🔒 100% Local Privacy:** Everything runs on your hardware. Data is never sent to the cloud.

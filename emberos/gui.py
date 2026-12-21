@@ -10,12 +10,19 @@ import time
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
+from urllib.parse import urlsplit
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 
-import psutil
+try:
+    import psutil
+except ImportError:
+    psutil = None
 import requests
+
+from emberos.voice import LocalTaskClient
+from emberos.voice_client import VoiceProcess
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 logger = logging.getLogger("emberos.gui")
@@ -24,40 +31,40 @@ logger = logging.getLogger("emberos.gui")
 
 THEMES = {
     "dark": {
-        "bg": "#1a1a2e",
-        "bg2": "#16213e",
-        "accent": "#e94560",
-        "text": "#eaeaea",
-        "user_bubble": "#0f3460",
+        "bg": "#0b1933",
+        "bg2": "#172c50",
+        "accent": "#82c9ff",
+        "text": "#f3f8ff",
+        "user_bubble": "#203d66",
         "user_text": "#ffffff",
-        "agent_bubble": "#1a1a2e",
-        "agent_text": "#eaeaea",
-        "btn_bg": "#e94560",
-        "btn_text": "#ffffff",
-        "ribbon_bg": "#16213e",
-        "status_bg": "#111122",
-        "input_bg": "#16213e",
-        "input_text": "#eaeaea",
-        "placeholder": "#666688",
-        "border": "#2a2a4e",
+        "agent_bubble": "#0b1933",
+        "agent_text": "#f3f8ff",
+        "btn_bg": "#82c9ff",
+        "btn_text": "#0b1933",
+        "ribbon_bg": "#172c50",
+        "status_bg": "#0b1933",
+        "input_bg": "#172c50",
+        "input_text": "#f3f8ff",
+        "placeholder": "#b9cde9",
+        "border": "#41618d",
     },
     "light": {
-        "bg": "#f5f5f5",
+        "bg": "#e9f4ff",
         "bg2": "#ffffff",
-        "accent": "#e94560",
-        "text": "#1a1a2e",
-        "user_bubble": "#0f3460",
+        "accent": "#82c9ff",
+        "text": "#0b1933",
+        "user_bubble": "#203d66",
         "user_text": "#ffffff",
-        "agent_bubble": "#e8e8e8",
-        "agent_text": "#1a1a2e",
-        "btn_bg": "#e94560",
-        "btn_text": "#ffffff",
-        "ribbon_bg": "#e0e0e0",
-        "status_bg": "#d5d5d5",
+        "agent_bubble": "#e1efff",
+        "agent_text": "#0b1933",
+        "btn_bg": "#82c9ff",
+        "btn_text": "#0b1933",
+        "ribbon_bg": "#d7eaff",
+        "status_bg": "#c5e1fa",
         "input_bg": "#ffffff",
-        "input_text": "#1a1a2e",
-        "placeholder": "#999999",
-        "border": "#cccccc",
+        "input_text": "#0b1933",
+        "placeholder": "#486383",
+        "border": "#a1bfff",
     },
 }
 
@@ -109,6 +116,19 @@ class EmberGUI:
         self.attached_files: list[str] = []
         self.response_queue: queue.Queue = queue.Queue()
         self.active_request = None
+        self.last_escape = None
+        self.voice_process = None
+        self.voice_events = queue.SimpleQueue()
+        self.voice_generation = 0
+        self.voice_mode = "idle"
+        self.last_reply = None
+        self.has_snapshots = False
+        self.memory_count = "?"
+        self.query_revision = 0
+        self.approval_id = None
+        self.approval_request = None
+        self.canceled_preview = None
+        self.status_results = queue.SimpleQueue()
         self.maximized = False
         self._drag_x = 0
         self._drag_y = 0
@@ -116,7 +136,7 @@ class EmberGUI:
         self.agent_status = "Ready"
 
         self.root = tk.Tk()
-        self.root.overrideredirect(True)
+        self.root.overrideredirect(os.name == "nt")
         self.root.title("EmberOS")
 
         # Restore geometry
@@ -129,12 +149,13 @@ class EmberGUI:
 
         # Keyboard shortcuts
         self.root.bind("<Control-q>", lambda e: self._on_close())
+        self.root.bind("<Escape>", self._on_escape)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         # Start update loops
         self.root.after(100, self._poll_responses)
         self.root.after(2000, self._update_ribbon)
         self.root.after(3000, self._update_status_bar)
-        self.root.after(5000, self._poll_snapshot_state)
 
     # ── UI Construction ──────────────────────────────────────────
 
@@ -154,7 +175,7 @@ class EmberGUI:
         self.title_bar.columnconfigure(1, weight=1)
 
         # Logo + title
-        self.logo_label = tk.Label(self.title_bar, text="\U0001F525 EmberOS",
+        self.logo_label = tk.Label(self.title_bar, text="EmberOS",
                                    font=("Segoe UI", 11, "bold"), padx=10)
         self.logo_label.grid(row=0, column=0, sticky="w")
 
@@ -172,17 +193,20 @@ class EmberGUI:
 
         self.max_btn = tk.Button(btn_frame, text="\u25A1", width=3, bd=0,
                                  command=self._toggle_maximize)
-        self.max_btn.pack(side=tk.LEFT, padx=1)
+        if os.name == "nt":
+            self.max_btn.pack(side=tk.LEFT, padx=1)
 
         self.close_btn = tk.Button(btn_frame, text="\u2715", width=3, bd=0,
                                    command=self._on_close)
-        self.close_btn.pack(side=tk.LEFT, padx=1)
+        if os.name == "nt":
+            self.close_btn.pack(side=tk.LEFT, padx=1)
 
         # Dragging
-        for w in (self.title_bar, self.logo_label, spacer):
-            w.bind("<Button-1>", self._start_drag)
-            w.bind("<B1-Motion>", self._on_drag)
-            w.bind("<Double-Button-1>", lambda e: self._toggle_maximize())
+        if os.name == "nt":
+            for w in (self.title_bar, self.logo_label, spacer):
+                w.bind("<Button-1>", self._start_drag)
+                w.bind("<B1-Motion>", self._on_drag)
+                w.bind("<Double-Button-1>", lambda e: self._toggle_maximize())
 
     def _build_ribbon(self):
         self.ribbon = tk.Frame(self.root, height=24)
@@ -215,10 +239,10 @@ class EmberGUI:
 
         # Tags for message styling
         self.chat.tag_configure("user", justify="right", foreground="#ffffff",
-                                background="#0f3460", lmargin1=100, rmargin=8,
+                                background="#203d66", lmargin1=100, rmargin=8,
                                 spacing1=4, spacing3=4)
-        self.chat.tag_configure("agent", justify="left", foreground="#eaeaea",
-                                background="#1a1a2e", lmargin1=8, rmargin=100,
+        self.chat.tag_configure("agent", justify="left", foreground="#f3f8ff",
+                                background="#0b1933", lmargin1=8, rmargin=100,
                                 spacing1=4, spacing3=4)
         self.chat.tag_configure("system", justify="center",
                                 foreground="#888888", font=("Consolas", 9),
@@ -252,7 +276,6 @@ class EmberGUI:
         self.input_box.bind("<FocusOut>", self._on_input_focus_out)
         self.input_box.bind("<Return>", self._on_enter)
         self.input_box.bind("<Shift-Return>", self._on_shift_enter)
-        self.input_box.bind("<Escape>", self._on_escape)
 
         # Button row
         btn_row = tk.Frame(input_container)
@@ -262,15 +285,18 @@ class EmberGUI:
         left_btns = tk.Frame(btn_row)
         left_btns.pack(side=tk.LEFT)
 
-        self.interrupt_btn = tk.Button(left_btns, text="\u23F8 Interrupt", bd=0,
-                                       state=tk.DISABLED, command=self._on_interrupt)
+        self.interrupt_btn = tk.Button(left_btns, text="Stop", bd=0,
+                                       command=self._on_interrupt)
         self.interrupt_btn.pack(side=tk.LEFT, padx=2)
+        self.pause_btn = tk.Button(left_btns, text="Pause", bd=0, state=tk.DISABLED,
+                                   command=self._on_pause)
+        self.pause_btn.pack(side=tk.LEFT, padx=2)
 
         self.rollback_btn = tk.Button(left_btns, text="\u21A9 Rollback", bd=0,
                                       state=tk.DISABLED, command=self._on_rollback)
         self.rollback_btn.pack(side=tk.LEFT, padx=2)
 
-        self.cancel_btn = tk.Button(left_btns, text="Cancel", bd=0,
+        self.cancel_btn = tk.Button(left_btns, text="Clear", bd=0,
                                     command=self._on_cancel)
         self.cancel_btn.pack(side=tk.LEFT, padx=2)
 
@@ -285,6 +311,27 @@ class EmberGUI:
         self.send_btn = tk.Button(right_btns, text="Send \u26A1", bd=0,
                                   command=self._send_message)
         self.send_btn.pack(side=tk.LEFT, padx=2)
+
+        self.approval_row = tk.Frame(input_container)
+        self.approval_row.grid(row=3, column=0, sticky="ew", pady=(4, 0))
+        self.confirm_btn = tk.Button(self.approval_row, text="Confirm", bd=0,
+                                     command=lambda: self._decide_preview("yes"))
+        self.confirm_btn.pack(side=tk.LEFT, padx=2)
+        self.reject_btn = tk.Button(self.approval_row, text="Cancel preview", bd=0,
+                                    command=lambda: self._decide_preview("no"))
+        self.reject_btn.pack(side=tk.LEFT, padx=2)
+        self.approval_row.grid_remove()
+
+        voice_row = tk.Frame(input_container)
+        voice_row.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        self.voice_talk = tk.Button(voice_row, text="Talk", bd=0, command=self._talk)
+        self.voice_talk.pack(side=tk.LEFT, padx=2)
+        self.voice_read = tk.Button(voice_row, text="Read reply", bd=0,
+                                    state=tk.DISABLED, command=self._read_reply)
+        self.voice_read.pack(side=tk.LEFT, padx=2)
+        self.voice_status = tk.Label(voice_row, anchor="w", justify="left",
+                                     text="Microphone muted. Push-to-talk only.", wraplength=320)
+        self.voice_status.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
 
     def _build_status_bar(self):
         self.status_bar = tk.Frame(self.root, height=22)
@@ -310,7 +357,7 @@ class EmberGUI:
         self.logo_label.configure(fg=t["text"])
         for btn in (self.theme_btn, self.max_btn):
             btn.configure(bg=t["btn_bg"], fg=t["btn_text"], activebackground=t["accent"])
-        self.close_btn.configure(bg="#c0392b", fg="#ffffff", activebackground="#e74c3c")
+        self.close_btn.configure(bg="#ff8ca3", fg="#0b1933", activebackground="#ffbed0")
 
         # Recolor title bar spacer and button frame
         for child in self.title_bar.winfo_children():
@@ -342,6 +389,9 @@ class EmberGUI:
         for child in input_container.winfo_children():
             if isinstance(child, tk.Frame):
                 child.configure(bg=t["bg"])
+                for nested in child.winfo_children():
+                    if isinstance(nested, tk.Frame):
+                        nested.configure(bg=t["bg"])
 
         self.input_box.configure(bg=t["input_bg"], fg=t["input_text"],
                                  insertbackground=t["text"],
@@ -355,11 +405,15 @@ class EmberGUI:
         self.attach_label.configure(bg=t["bg"], fg=t["text"])
 
         # Buttons
-        for btn in (self.interrupt_btn, self.rollback_btn, self.cancel_btn,
-                     self.execute_btn, self.send_btn):
+        for btn in (self.pause_btn, self.rollback_btn, self.cancel_btn,
+                     self.execute_btn, self.send_btn, self.voice_talk, self.voice_read,
+                     self.confirm_btn, self.reject_btn):
             btn.configure(bg=t["btn_bg"], fg=t["btn_text"],
                          activebackground=t["accent"],
                          disabledforeground="#666666")
+
+        self.interrupt_btn.configure(bg="#ff8ca3", fg="#0b1933", activebackground="#ffbed0")
+        self.voice_status.configure(bg=t["bg"], fg=t["text"])
 
         # Status bar
         self.status_bar.configure(bg=t["status_bg"])
@@ -416,13 +470,13 @@ class EmberGUI:
         return  # Allow default newline insertion
 
     def _on_escape(self, _event):
-        self.input_box.delete("1.0", tk.END)
-        self.attached_files.clear()
-        self.attach_label.configure(text="")
-        self.attach_btn.configure(text="\U0001F4CE Attach Files")
-        self._placeholder_active = True
-        self.input_box.insert("1.0", "Type your message here...")
-        self.input_box.configure(fg=self.theme["placeholder"])
+        now = time.monotonic()
+        if self.last_escape is not None and now - self.last_escape <= 0.65:
+            self.last_escape = None
+            self._on_interrupt()
+        else:
+            self.last_escape = now
+        return "break"
 
     def _get_input_text(self) -> str:
         if self._placeholder_active:
@@ -457,7 +511,7 @@ class EmberGUI:
     # ── Send / Execute ───────────────────────────────────────────
 
     def _send_message(self):
-        if self.active_request is not None:
+        if self.active_request is not None or self.voice_mode in ("capture", "muting"):
             return
         text = self._get_input_text()
         if not text and not self.attached_files:
@@ -499,7 +553,7 @@ class EmberGUI:
         self._start_query(payload)
 
     def _on_execute(self):
-        if self.active_request is not None:
+        if self.active_request is not None or self.voice_mode in ("capture", "muting"):
             return
         text = self._get_input_text()
         if not text:
@@ -513,66 +567,134 @@ class EmberGUI:
         self._start_query(payload)
 
     def _start_query(self, payload):
+        if self.voice_mode in ("capture", "muting"):
+            return
+        if self.voice_mode == "speech":
+            self._voice_command("mute")
+        self.last_reply = None
+        payload.setdefault("approval_id", self.approval_id)
+        self.approval_id = None
+        self.approval_request = None
+        self.canceled_preview = None
+        self.query_revision += 1
         self.active_request = uuid4().hex
+        self.agent_status = "Task active"
+        self._update_action_buttons()
+        self.last_escape = None
         payload["request_id"] = self.active_request
         self.interrupt_btn.configure(state=tk.NORMAL)
         threading.Thread(target=self._do_query, args=(payload,), daemon=True).start()
 
     def _do_query(self, payload: dict):
+        data = {}
         try:
             resp = requests.post(
                 f"{self.api_base}/query",
                 json=payload, timeout=300,
             )
             if resp.status_code == 200:
-                answer = resp.json().get("response", "(no response)")
+                result = resp.json()
+                if not isinstance(result, dict) or result.get("request_id") != payload["request_id"]:
+                    raise RuntimeError("Task ID mismatch.")
+                data = result
+                answer = data.get("response", "(no response)")
             else:
                 answer = f"[Error {resp.status_code}] {resp.text}"
         except requests.ConnectionError:
             answer = "[Error] Cannot connect to EmberOS service. Is it running?"
         except Exception as e:
             answer = f"[Error] {e}"
-        self.response_queue.put((payload["request_id"], answer, True))
+        self.response_queue.put((payload["request_id"], answer, True, data))
 
     def _poll_responses(self):
         try:
             while True:
-                target, answer, final = self.response_queue.get_nowait()
-                if target != self.active_request:
-                    continue
+                target, answer, final, data = self.response_queue.get_nowait()
+                if final:
+                    if target != self.active_request:
+                        continue
+                    self.active_request = None
+                    if data.get("pending_confirmation"):
+                        if target == self.canceled_preview:
+                            answer = "Preview canceled."
+                        elif isinstance(data.get("approval_id"), str):
+                            self.approval_id = data["approval_id"]
+                            self.approval_request = target
+                    self.last_reply = answer
+                    if data.get("task_state") == "stopped":
+                        self.agent_status = "Stopped"
+                    elif self.approval_id:
+                        self.agent_status = "Approval required"
+                    else:
+                        self.agent_status = "Ready" if data.get("task_state") == "completed" else "Request failed"
+                else:
+                    if data.get("revision") != self.query_revision:
+                        continue
+                    if data.get("discarded"):
+                        self._invalidate_preview(data["discarded"])
                 ts = datetime.now().strftime("%H:%M")
                 self._append_chat(f"[{ts}] EmberOS: {answer}", "agent")
-                if final:
-                    self.active_request = None
-                    self.agent_status = "Ready"
-                    self.interrupt_btn.configure(state=tk.DISABLED)
-                else:
-                    self.interrupt_btn.configure(state=tk.NORMAL)
+                self._update_action_buttons()
         except queue.Empty:
             pass
+        self._poll_voice()
+        self._poll_status_results()
         self.root.after(100, self._poll_responses)
 
     # ── Interrupt / Rollback / Cancel ────────────────────────────
 
+    def _task_client(self):
+        address = urlsplit(self.api_base)
+        if address.hostname not in ("127.0.0.1", "localhost") or address.port is None:
+            raise RuntimeError("Voice and task controls require the local loopback service.")
+        return LocalTaskClient(address.port)
+
     def _on_interrupt(self):
+        if self.voice_mode != "idle":
+            self._voice_command("mute")
+        self._request_control("interrupt")
+
+    def _on_pause(self):
+        if self.voice_mode != "idle":
+            self._voice_command("mute")
+        action = "resume" if self.pause_btn.cget("text") == "Resume" else "pause"
+        self._request_control(action)
+
+    def _request_control(self, action):
         target = self.active_request
-        if target is None:
-            return
-        self.interrupt_btn.configure(state=tk.DISABLED)
+        revision = self.query_revision
 
-        def request_stop():
+        def request():
+            discarded = None
             try:
-                resp = requests.post(f"{self.api_base}/control",
-                                     json={"action": "interrupt", "request_id": target}, timeout=5)
-                message = resp.json().get("status") if resp.ok else "Stop request failed."
+                client = self._task_client()
+                task = client.status()
+                if revision != self.query_revision:
+                    return
+                if not task["busy"]:
+                    if action != "interrupt" or task["last_task"] is None or not task["has_preview"]:
+                        raise RuntimeError("No active task.")
+                    task = task["last_task"]
+                    control = "discard_preview"
+                else:
+                    control = action
+                if target is not None and task["request_id"] != target:
+                    raise RuntimeError("No matching task.")
+                if not client.control(control, task, None):
+                    raise RuntimeError("Task state changed.")
+                if control == "discard_preview":
+                    discarded = task["request_id"]
+                message = {"interrupt": "Stop requested.", "pause": "Pause requested.",
+                           "resume": "Resume requested.", "discard_preview": "Preview canceled."}[control]
             except Exception:
-                message = "The service did not confirm Stop."
-            self.response_queue.put((target, message, False))
+                message = "The service did not confirm the control."
+            self.response_queue.put((target, message, False,
+                                     {"revision": revision, "discarded": discarded}))
 
-        threading.Thread(target=request_stop, daemon=True).start()
+        threading.Thread(target=request, daemon=True).start()
 
     def _on_rollback(self):
-        if self.active_request is not None:
+        if self.active_request is not None or self.voice_mode in ("capture", "muting"):
             return
         self._start_query({"input": "undo"})
 
@@ -585,18 +707,147 @@ class EmberGUI:
         self.input_box.insert("1.0", "Type your message here...")
         self.input_box.configure(fg=self.theme["placeholder"])
 
-    def _poll_snapshot_state(self):
-        def _check():
+    def _invalidate_preview(self, target):
+        self.canceled_preview = target
+        if self.approval_request == target:
+            self.approval_id = None
+            self.approval_request = None
+
+    def _decide_preview(self, decision):
+        if self.approval_id is None or self.active_request is not None or self.voice_mode in ("capture", "muting"):
+            return
+        self._append_chat("You: Confirm" if decision == "yes" else "You: Cancel preview", "user")
+        self._start_query({"input": decision})
+
+    def _update_action_buttons(self):
+        busy = self.active_request is not None
+        blocked = busy or self.voice_mode in ("capture", "muting")
+        for button in (self.send_btn, self.execute_btn):
+            button.configure(state=tk.DISABLED if blocked else tk.NORMAL)
+        self.attach_btn.configure(state=tk.DISABLED if self.voice_mode in ("capture", "muting") else tk.NORMAL)
+        self.rollback_btn.configure(state=tk.NORMAL if self.has_snapshots and not blocked else tk.DISABLED)
+        if self.approval_id is None:
+            self.approval_row.grid_remove()
+        else:
+            self.approval_row.grid()
+            for button in (self.confirm_btn, self.reject_btn):
+                button.configure(state=tk.DISABLED if blocked else tk.NORMAL)
+        self.pause_btn.configure(state=tk.NORMAL if busy and self.agent_status != "Stopping" else tk.DISABLED)
+        if not busy:
+            self.pause_btn.configure(text="Pause")
+        self.voice_talk.configure(
+            text="Mute microphone" if self.voice_mode == "capture" else "Talk",
+            state=tk.DISABLED if self.voice_mode == "muting" else tk.NORMAL)
+        self.voice_read.configure(
+            text="Silence" if self.voice_mode == "speech" else "Read reply",
+            state=tk.NORMAL if self.voice_mode == "speech" or
+            (self.voice_mode == "idle" and self.last_reply) else tk.DISABLED)
+
+    def _set_voice_state(self, mode, message):
+        self.voice_mode = mode
+        self.voice_status.configure(text=message)
+        self._update_action_buttons()
+
+    def _talk(self):
+        self._voice_command("mute" if self.voice_mode == "capture" else "listen")
+
+    def _read_reply(self):
+        self._voice_command("mute" if self.voice_mode == "speech" else "speak", self.last_reply)
+
+    def _start_voice(self):
+        if self.voice_process is not None and self.voice_process.process.poll() is None:
+            return
+        self._close_voice()
+        port = self._task_client().port
+        self.voice_process = VoiceProcess(
+            port, lambda process, event: self.voice_events.put((process, event)))
+
+    def _voice_command(self, action, message=None):
+        try:
+            if action != "mute":
+                self._start_voice()
+            if self.voice_process is None:
+                return
+            self.voice_generation += 1
+            command = {"action": action, "generation": self.voice_generation,
+                       "request_id": self.active_request, "text": message[:400] if message else None}
+            mode, status = {
+                "listen": ("capture", "Prepare microphone. Wait for the prompt."),
+                "speak": ("speech", "Microphone muted. Prepare local speech."),
+                "mute": ("muting", "Mute requested."),
+            }[action]
+            self._set_voice_state(mode, status)
+            process = self.voice_process
+            generation = self.voice_generation
+            process.send(command)
+            if action == "mute":
+                self.root.after(3000, lambda: self._check_mute(process, generation))
+        except Exception:
+            self._close_voice()
+            self._set_voice_state("idle", "Voice unavailable. Check the local installation.")
+
+    def _check_mute(self, process, generation):
+        if (process is self.voice_process and generation == self.voice_generation
+                and self.voice_mode == "muting"):
+            self._close_voice()
+            self._set_voice_state("idle", "Audio process closed. Check task status.")
+
+    def _poll_voice(self):
+        while True:
             try:
-                resp = requests.get(f"{self.api_base}/status", timeout=3)
-                if resp.status_code == 200:
-                    has = resp.json().get("has_snapshots", False)
-                    self.root.after(0, lambda: self.rollback_btn.configure(
-                        state=tk.NORMAL if has else tk.DISABLED))
-            except Exception:
-                pass
-        threading.Thread(target=_check, daemon=True).start()
-        self.root.after(5000, self._poll_snapshot_state)
+                process, event = self.voice_events.get_nowait()
+            except queue.Empty:
+                return
+            if process is not self.voice_process:
+                continue
+            if event is None:
+                self._close_voice()
+                self._set_voice_state("idle", "Voice unavailable. Check the local installation.")
+                continue
+            if (event.get("generation") != self.voice_generation
+                    or event.get("mode") not in ("idle", "capture", "speech")
+                    or not isinstance(event.get("message"), str)):
+                continue
+            self._set_voice_state(event["mode"], event["message"])
+            if event.get("event") == "result":
+                if event.get("invalidate_preview"):
+                    self._invalidate_preview(event.get("request_id"))
+                if event.get("intent") != "silence":
+                    self.last_reply = event["message"]
+                draft = event.get("draft")
+                if draft:
+                    if not self._get_input_text():
+                        self._placeholder_active = False
+                        self.input_box.delete("1.0", tk.END)
+                        self.input_box.insert("1.0", draft)
+                        self.input_box.configure(fg=self.theme["input_text"])
+                        self.input_box.focus_set()
+                    else:
+                        self.voice_status.configure(text="The message box has text. Clear it before you dictate again.")
+                self._update_action_buttons()
+
+    def _close_voice(self):
+        process = self.voice_process
+        if process is not None:
+            self.voice_process = None
+            self.voice_generation += 1
+            process.close()
+
+    def _poll_status_results(self):
+        while True:
+            try:
+                task = self.status_results.get_nowait()
+            except queue.Empty:
+                return
+            self.has_snapshots = bool(task.get("has_snapshots"))
+            if task.get("memory_entries") is not None:
+                self.memory_count = task["memory_entries"]
+            if self.active_request == task.get("request_id") and self.active_request:
+                state = task.get("task_state")
+                self.pause_btn.configure(text="Resume" if state in ("pausing", "paused") else "Pause")
+                self.agent_status = {"paused": "Paused", "pausing": "Pause requested",
+                                     "stopping": "Stopping"}.get(state, "Task active")
+            self._update_action_buttons()
 
     # ── Ribbon / Status Updates ──────────────────────────────────
 
@@ -620,30 +871,33 @@ class EmberGUI:
         self.root.after(2000, self._update_ribbon)
 
     def _update_status_bar(self):
-        try:
-            cpu = psutil.cpu_percent(interval=0)
-            ram = psutil.virtual_memory().percent
-            # Get memory count from service
-            mem_count = "?"
+        metrics = "CPU and RAM status unavailable"
+        if psutil is not None:
             try:
-                resp = requests.get(f"{self.api_base}/status", timeout=2)
-                if resp.status_code == 200:
-                    mem_count = resp.json().get("memory_entries", "?")
-            except Exception:
+                metrics = (f"CPU: {psutil.cpu_percent(interval=0):.0f}%  •  "
+                           f"RAM: {psutil.virtual_memory().percent:.0f}%")
+            except (OSError, psutil.Error):
                 pass
-            self.status_label.configure(
-                text=f"Status: {self.agent_status}  \u2022  "
-                     f"Model: Local Runtime  \u2022  "
-                     f"CPU: {cpu:.0f}%  \u2022  RAM: {ram:.0f}%  \u2022  "
-                     f"Memory: {mem_count} conversations"
-            )
-        except Exception:
-            pass
+        self.status_label.configure(
+            text=f"Status: {self.agent_status}  •  Model: Local Runtime  •  {metrics}  •  "
+                 f"Memory: {self.memory_count} conversations")
+
+        def fetch():
+            try:
+                response = requests.get(f"{self.api_base}/status", timeout=2)
+                if response.ok:
+                    task = response.json()
+                    if isinstance(task, dict):
+                        self.status_results.put(task)
+            except requests.RequestException:
+                pass
+        threading.Thread(target=fetch, daemon=True).start()
         self.root.after(3000, self._update_status_bar)
 
     # ── Window Close ─────────────────────────────────────────────
 
     def _on_close(self):
+        self._close_voice()
         try:
             geo = self.root.geometry()
             _save_config_value("gui_geometry", geo)

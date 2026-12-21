@@ -51,13 +51,17 @@
           <Button Name="Organize" Content="Choose folder…" AutomationProperties.Name="Preview folder organization"/>
           <Button Name="Memory" Content="Check RAM"/>
           <Button Name="Undo" Content="Undo…" AutomationProperties.Name="Preview file recovery"/>
+          <Button Name="VoiceTalk" Content="Talk" AutomationProperties.Name="Push to talk"/>
+          <Button Name="VoiceRead" Content="Read reply" IsEnabled="False"/>
         </WrapPanel>
+        <TextBlock Name="VoiceStatus" Text="Microphone muted. Echo cancellation unavailable. Push-to-talk only."
+                   Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="6,0,0,8"/>
         <Border Style="{StaticResource Card}" Padding="10" BorderThickness="1" BorderBrush="{StaticResource Outline}">
           <DockPanel>
             <Button Name="Send" Style="{StaticResource Primary}" DockPanel.Dock="Right" Content="Send" Margin="8,0,0,0" MinWidth="84"/>
             <Button Name="StopTask" DockPanel.Dock="Right" Content="■   Stop" Background="{StaticResource Danger}"
                     Foreground="{StaticResource Ink}" FontWeight="SemiBold" MinWidth="84" Margin="8,0,0,0"
-                    AutomationProperties.Name="Stop the active task" ToolTip="Press Escape twice to stop." Visibility="Collapsed"/>
+                    AutomationProperties.Name="Stop the active task" ToolTip="Press Escape twice to stop."/>
             <Button Name="PauseTask" DockPanel.Dock="Right" Content="Pause" Margin="8,0,0,0" Visibility="Collapsed"/>
             <TextBox Name="Input" AutomationProperties.Name="Message to EmberOS" FontSize="16"/>
           </DockPanel>

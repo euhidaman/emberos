@@ -1,10 +1,12 @@
 """CLI interface for EmberOS-Windows — Rich-styled REPL with prompt-toolkit."""
 
 import json
+import os
 import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import click
 import requests
@@ -12,24 +14,25 @@ import requests
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 # ── Ember colour palette ──────────────────────────────────────────
-EMBER_ORANGE      = "#ff6b35"
-EMBER_ORANGE_LITE = "#f7931e"
-EMBER_TEXT        = "#f0f0fa"
-EMBER_DIM         = "#a0a0b0"
+EMBER_SKY         = "#82c9ff"
+EMBER_TEXT        = "#f3f8ff"
+EMBER_DIM         = "#b9cde9"
 EMBER_SUCCESS     = "#4caf50"
-EMBER_WARNING     = "#ffc107"
+EMBER_WARNING     = "#f4e28a"
 EMBER_ERROR       = "#f44336"
 EMBER_INFO        = "#64b5f6"
-EMBER_DARK        = "#1a1a24"
+EMBER_DARK        = "#0b1933"
 
 
 # ── Helpers ───────────────────────────────────────────────────────
 
 def _runtime_python() -> Path:
-    embed_py = ROOT_DIR / "env" / "python-embed" / "python.exe"
-    if embed_py.exists():
-        return embed_py
-    return ROOT_DIR / "env" / "venv" / "Scripts" / "python.exe"
+    if os.name == "nt":
+        for candidate in (ROOT_DIR / "env" / "python-embed" / "python.exe",
+                          ROOT_DIR / "env" / "venv" / "Scripts" / "python.exe"):
+            if candidate.is_file():
+                return candidate
+    return Path(sys.executable)
 
 
 def _api_base() -> str:
@@ -57,8 +60,16 @@ def _service_name() -> str:
 
 def _control_action(action: str, base: str, request_id=None) -> dict:
     try:
-        resp = requests.post(f"{base}/control", json={"action": action, "request_id": request_id}, timeout=30)
-        return resp.json() if resp.status_code == 200 else {"error": resp.text}
+        if urlsplit(base).hostname not in ("127.0.0.1", "localhost"):
+            return {"error": "Task controls require the local loopback service."}
+        with requests.Session() as session:
+            session.trust_env = False
+            task = session.get(f"{base}/task-status", timeout=3).json()
+            if task.get("request_id") != request_id or not request_id:
+                return {"error": "No matching task."}
+            resp = session.post(f"{base}/control", json={"action": action, "request_id": request_id,
+                                                        "generation": task["generation"]}, timeout=5)
+            return resp.json() if resp.status_code == 200 else {"error": resp.text}
     except requests.ConnectionError:
         return {"error": "Cannot connect to EmberOS service."}
     except Exception as e:
@@ -69,14 +80,23 @@ def _control_action(action: str, base: str, request_id=None) -> dict:
 
 @click.group()
 def cli():
-    """EmberOS-Windows — AI-powered agentic OS layer."""
+    """EmberOS local assistant."""
     pass
 
 
 @cli.command()
 def start():
-    """Start the EmberOS Windows Service."""
+    """Start the Windows service or the foreground local service."""
     import subprocess
+    if os.name != "nt":
+        try:
+            subprocess.run([str(_runtime_python()), "-m", "emberos.service"],
+                           cwd=ROOT_DIR, check=True)
+        except KeyboardInterrupt:
+            pass
+        except subprocess.CalledProcessError as exc:
+            raise click.ClickException("The foreground service failed.") from exc
+        return
     svc = _service_name()
     result = subprocess.run(["sc.exe", "start", svc], capture_output=True, text=True)
     if result.returncode == 0:
@@ -91,6 +111,8 @@ def start():
 def stop():
     """Stop the EmberOS Windows Service."""
     import subprocess
+    if os.name != "nt":
+        raise click.ClickException("Press Ctrl+C in the terminal that started the service.")
     svc = _service_name()
     result = subprocess.run(["sc.exe", "stop", svc], capture_output=True, text=True)
     if result.returncode == 0:
@@ -116,6 +138,54 @@ def task_control(action, request_id):
     if "error" in result:
         raise click.ClickException(result["error"])
     click.echo(result["status"])
+
+
+@cli.command("talk")
+@click.option("--request-id", default=None, help="Optional ID of the task to control.")
+def talk(request_id):
+    """Use one local push-to-talk request. Press Ctrl+C to mute."""
+    from emberos.voice_client import VoiceProcess
+
+    address = urlsplit(_api_base())
+    if address.hostname not in ("127.0.0.1", "localhost") or address.port is None:
+        raise click.ClickException("Voice requires the local loopback service.")
+    done = threading.Event()
+    failed = threading.Event()
+    generation = 1
+
+    def show(process, event):
+        if event is None:
+            if not done.is_set():
+                click.echo("Voice unavailable. Check the local installation.")
+                failed.set()
+                done.set()
+        elif event.get("generation") == generation:
+            click.echo(event["message"])
+            if event.get("event") == "unavailable":
+                failed.set()
+            if event.get("draft"):
+                click.echo(event["draft"])
+            if event["mode"] == "idle":
+                done.set()
+
+    voice = VoiceProcess(address.port, show)
+    try:
+        voice.send({"action": "listen", "generation": generation, "request_id": request_id})
+        done.wait()
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except KeyboardInterrupt:
+        generation += 1
+        done.clear()
+        try:
+            voice.send({"action": "mute", "generation": generation})
+            done.wait(3)
+        except (RuntimeError, KeyboardInterrupt):
+            pass
+    finally:
+        voice.close()
+    if failed.is_set():
+        raise click.exceptions.Exit(1)
 
 
 @cli.command("query")
@@ -166,6 +236,8 @@ def logs():
 @cli.command()
 def install():
     """Register the EmberOS Windows Service."""
+    if os.name != "nt":
+        raise click.ClickException("Use the foreground service on this platform.")
     import subprocess
     runtime_py = _runtime_python()
     if not runtime_py.exists():
@@ -183,6 +255,8 @@ def install():
 @cli.command()
 def uninstall():
     """Unregister the EmberOS Windows Service."""
+    if os.name != "nt":
+        raise click.ClickException("Use the foreground service on this platform.")
     import subprocess
     runtime_py = _runtime_python()
     if not runtime_py.exists():
@@ -290,7 +364,7 @@ def _print_banner(console, connected: bool, status_data: dict):
                 f"  [{EMBER_DIM}](service not running — start with:[/{EMBER_DIM}]"
                 f" [bold]emberos start[/bold][{EMBER_DIM}])[/{EMBER_DIM}]")
 
-    console.print(f"  [bold {EMBER_ORANGE}]Windows AI Agent Layer[/bold {EMBER_ORANGE}]  —  v1.0")
+    console.print(f"  [bold {EMBER_SKY}]Local AI Assistant[/bold {EMBER_SKY}]  —  v1.0")
     console.print(info)
     console.print(f"  [{EMBER_DIM}]Type [bold]:help[/bold] for commands · [bold]:quit[/bold] or Ctrl+D to exit[/{EMBER_DIM}]")
     console.print()
@@ -326,9 +400,9 @@ def _show_help(console, arg: str = ""):
 
     # General help table
     table = Table(
-        title=f"[bold {EMBER_ORANGE}]EmberOS Terminal Commands[/bold {EMBER_ORANGE}]",
-        border_style=EMBER_ORANGE,
-        header_style=f"bold {EMBER_ORANGE}",
+        title=f"[bold {EMBER_SKY}]EmberOS Terminal Commands[/bold {EMBER_SKY}]",
+        border_style=EMBER_SKY,
+        header_style=f"bold {EMBER_SKY}",
         show_lines=True,
     )
     table.add_column("Command",     style=f"bold {EMBER_INFO}", min_width=12)
@@ -376,6 +450,7 @@ def _show_status(console, base: str):
             _row(t, "Model",          d.get("model", "?"))
             _row(t, "Task state",     d.get("task_state", "?"))
             _row(t, "Task ID",        d.get("request_id") or "None")
+            _row(t, "Generation",     d.get("generation", "?"))
             _row(t, "Inference port", d.get("server_port", "?"))
             mem = d.get("memory_entries", 0)
             _row(t, "Memory entries", mem)
@@ -400,8 +475,8 @@ def _show_status(console, base: str):
                 if hw.get("cuda_version"):
                     _row(t, "CUDA", hw["cuda_version"])
 
-            console.print(Panel(t, title=f"[bold {EMBER_ORANGE}]EmberOS Status[/bold {EMBER_ORANGE}]",
-                                border_style=EMBER_ORANGE, padding=(0, 1)))
+            console.print(Panel(t, title=f"[bold {EMBER_SKY}]EmberOS Status[/bold {EMBER_SKY}]",
+                                border_style=EMBER_SKY, padding=(0, 1)))
         else:
             console.print(Panel(f"HTTP {resp.status_code}: {resp.text}",
                                 title="Status Error", border_style=EMBER_ERROR))
@@ -417,7 +492,7 @@ def _show_status(console, base: str):
             body += (f"\n\n[{EMBER_DIM}]Hardware:[/{EMBER_DIM}]  "
                      f"{hw.get('cpu_arch','?')}  ·  {hw.get('ram_gb','?')} GB RAM"
                      f"  ·  {hw.get('gpu_name','no GPU')}")
-        console.print(Panel(body, title=f"[bold {EMBER_ORANGE}]EmberOS Status[/bold {EMBER_ORANGE}]",
+        console.print(Panel(body, title=f"[bold {EMBER_SKY}]EmberOS Status[/bold {EMBER_SKY}]",
                             border_style=EMBER_ERROR, padding=(0, 1)))
 
     except Exception as e:
@@ -431,8 +506,8 @@ def _show_tools(console):
     for category, tools in _TOOL_CATEGORIES:
         t = Table(
             title=f"[bold]{category}[/bold]",
-            border_style=EMBER_ORANGE,
-            header_style=f"bold {EMBER_ORANGE}",
+            border_style=EMBER_SKY,
+            header_style=f"bold {EMBER_SKY}",
             show_lines=False,
             min_width=60,
         )
@@ -478,13 +553,13 @@ def _show_context(console):
     except Exception:
         pass
 
-    tree = Tree(f"[bold {EMBER_ORANGE}]System Context[/bold {EMBER_ORANGE}]")
+    tree = Tree(f"[bold {EMBER_SKY}]System Context[/bold {EMBER_SKY}]")
     tree.add(f"[{EMBER_INFO}]Active Window[/{EMBER_INFO}]  {active_win}")
     tree.add(f"[{EMBER_INFO}]Clipboard[/{EMBER_INFO}]      {clipboard}")
     tree.add(f"[{EMBER_INFO}]CPU Usage[/{EMBER_INFO}]      {cpu_pct:.1f}%")
     tree.add(f"[{EMBER_INFO}]RAM Usage[/{EMBER_INFO}]      {ram_pct:.0f}% used  ({ram_avail:.1f} GB available)")
 
-    console.print(Panel(tree, border_style=EMBER_ORANGE, padding=(0, 1)))
+    console.print(Panel(tree, border_style=EMBER_SKY, padding=(0, 1)))
 
 
 def _show_history(console, history: list, arg: str = ""):
@@ -502,9 +577,9 @@ def _show_history(console, history: list, arg: str = ""):
         return
 
     t = Table(
-        title=f"[bold {EMBER_ORANGE}]Command History[/bold {EMBER_ORANGE}]",
-        border_style=EMBER_ORANGE,
-        header_style=f"bold {EMBER_ORANGE}",
+        title=f"[bold {EMBER_SKY}]Command History[/bold {EMBER_SKY}]",
+        border_style=EMBER_SKY,
+        header_style=f"bold {EMBER_SKY}",
     )
     t.add_column("#",       style=EMBER_DIM, min_width=4)
     t.add_column("Command", min_width=40)
@@ -544,9 +619,9 @@ def _show_snapshots(console, base: str):
         return
 
     t = Table(
-        title=f"[bold {EMBER_ORANGE}]File Snapshots[/bold {EMBER_ORANGE}]",
-        border_style=EMBER_ORANGE,
-        header_style=f"bold {EMBER_ORANGE}",
+        title=f"[bold {EMBER_SKY}]File Snapshots[/bold {EMBER_SKY}]",
+        border_style=EMBER_SKY,
+        header_style=f"bold {EMBER_SKY}",
         show_lines=True,
     )
     t.add_column("Snapshot ID",   style=EMBER_DIM,  min_width=22)
@@ -608,9 +683,9 @@ def _show_config(console, arg: str = ""):
         data = json.load(f)
 
     t = Table(
-        title=f"[bold {EMBER_ORANGE}]EmberOS Configuration[/bold {EMBER_ORANGE}]",
-        border_style=EMBER_ORANGE,
-        header_style=f"bold {EMBER_ORANGE}",
+        title=f"[bold {EMBER_SKY}]EmberOS Configuration[/bold {EMBER_SKY}]",
+        border_style=EMBER_SKY,
+        header_style=f"bold {EMBER_SKY}",
         show_lines=False,
     )
     t.add_column("Setting", style=f"bold {EMBER_INFO}", min_width=28)
@@ -658,7 +733,7 @@ def _do_query(console, base: str, user_input: str):
     thread.start()
 
     with Progress(
-        SpinnerColumn(style=EMBER_ORANGE),
+        SpinnerColumn(style=EMBER_SKY),
         TextColumn(f"[{EMBER_DIM}]EmberOS is thinking…[/{EMBER_DIM}]"),
         console=console,
         transient=True,
@@ -689,7 +764,7 @@ def _do_query(console, base: str, user_input: str):
     else:
         console.print(Panel(
             response,
-            title=f"[bold {EMBER_ORANGE}]EmberOS[/bold {EMBER_ORANGE}]",
+            title=f"[bold {EMBER_SKY}]EmberOS[/bold {EMBER_SKY}]",
             border_style=EMBER_SUCCESS,
             padding=(0, 1),
         ))
@@ -750,7 +825,7 @@ def _repl_loop():
 
     session = PromptSession(
         history=FileHistory(str(history_file)),
-        style=PTStyle.from_dict({"prompt": f"{EMBER_ORANGE} bold"}),
+        style=PTStyle.from_dict({"prompt": f"{EMBER_SKY} bold"}),
     )
 
     cmd_history: list[str] = []
@@ -819,7 +894,7 @@ def _repl_loop():
     console.print()
     console.print(Panel(
         f"[{EMBER_DIM}]Thank you for using EmberOS.  Goodbye![/{EMBER_DIM}]",
-        border_style=EMBER_ORANGE,
+        border_style=EMBER_SKY,
         padding=(0, 2),
     ))
     console.print()

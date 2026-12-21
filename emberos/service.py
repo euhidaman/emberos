@@ -81,6 +81,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/status":
             self._handle_status()
+        elif self.path == "/task-status":
+            self._send_json(200, self.server.task_status())
         elif self.path == "/health":
             self._send_json(200, {"status": "ok"})
         else:
@@ -203,10 +205,20 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         if data is None:
             return
         action = data.get("action")
-        if action in ("interrupt", "pause", "resume"):
-            if self.server.control(action, data.get("request_id")):
+        if action in ("interrupt", "pause", "resume", "voice_pause", "voice_release",
+                      "voice_keep", "discard_preview"):
+            voice_id = data.get("voice_id")
+            if ((voice_id is not None or action in ("voice_pause", "voice_release", "voice_keep"))
+                    and (not isinstance(voice_id, str) or not 1 <= len(voice_id) <= 80)):
+                self._send_json(400, {"error": "Invalid or missing voice ID."})
+                return
+            if self.server.control(action, data.get("request_id"), data.get("generation"),
+                                   voice_id):
                 status = {"interrupt": "Stop requested.", "pause": "Pause requested.",
-                          "resume": "Resume requested."}
+                          "resume": "Resume requested.", "voice_pause": "Pause requested.",
+                          "voice_release": "Voice pause released.",
+                          "voice_keep": "Task remains paused.",
+                          "discard_preview": "Preview canceled."}
                 self._send_json(200, {"status": status[action]})
             else:
                 self._send_json(409, {"error": "No matching task or invalid task state."})
@@ -325,7 +337,9 @@ except ImportError:
 
 
 if __name__ == "__main__":
-    if _HAS_WIN32 and len(sys.argv) > 1 and sys.argv[1] in ("install", "remove", "start", "stop", "restart", "update"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("install", "remove", "start", "stop", "restart", "update"):
+        if not _HAS_WIN32:
+            sys.exit("Windows service commands require Windows and pywin32. Use the foreground service.")
         win32serviceutil.HandleCommandLine(EmberOSService)
     else:
         # Run standalone
