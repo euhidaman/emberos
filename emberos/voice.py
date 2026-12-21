@@ -12,6 +12,7 @@ import re
 import struct
 import threading
 from uuid import uuid4
+from emberos.local_access import verify_connection
 
 SAMPLE_RATE = 16000
 FRAME_MS = 20
@@ -111,7 +112,9 @@ class LocalTaskClient:
         conn = HTTPConnection("127.0.0.1", self.port, timeout=2)
         try:
             body = json.dumps(data) if data is not None else None
-            conn.request(method, path, body, {"Content-Type": "application/json"})
+            headers = verify_connection(conn, self.port)
+            headers["Content-Type"] = "application/json"
+            conn.request(method, path, body, headers)
             response = conn.getresponse()
             payload = response.read(16385)
             if len(payload) > 16384:

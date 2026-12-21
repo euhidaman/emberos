@@ -93,6 +93,14 @@ class VoiceServiceTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
+        old_runtime = os.environ.get("EMBEROS_RUNTIME_DIR")
+        os.environ["EMBEROS_RUNTIME_DIR"] = str(self.root / "runtime")
+        def restore_runtime():
+            if old_runtime is None:
+                os.environ.pop("EMBEROS_RUNTIME_DIR", None)
+            else:
+                os.environ["EMBEROS_RUNTIME_DIR"] = old_runtime
+        self.addCleanup(restore_runtime)
         self.folder = self.root / "project"
         self.folder.mkdir()
         for source in (ROOT_DIR / "README.md", ROOT_DIR / "emberos" / "config.py"):
@@ -132,7 +140,7 @@ class VoiceServiceTests(unittest.TestCase):
     def post(self, path, **fields):
         client = HTTPConnection(*self.server.server_address, timeout=5)
         try:
-            client.request("POST", path, json.dumps(fields), {"Content-Type": "application/json"})
+            client.request("POST", path, json.dumps(fields), {"Content-Type": "application/json", "Authorization": "Bearer " + self.server.access.token})
             response = client.getresponse()
             return response.status, json.loads(response.read())
         finally:
@@ -426,7 +434,7 @@ class VoiceServiceTests(unittest.TestCase):
         package = self.root / "emberos"
         package.mkdir()
         for name in ("__init__.py", "config.py", "voice.py", "voice_audio.py",
-                     "voice_client.py", "platform_runtime.py", "cli.py"):
+                     "voice_client.py", "platform_runtime.py", "cli.py", "local_access.py"):
             shutil.copy2(ROOT_DIR / "emberos" / name, package)
 
     def test_real_audio_process_protocol_with_absent_packs(self):

@@ -44,16 +44,12 @@ class DesktopStartup(unittest.TestCase):
         self.spawn.assert_not_called()
 
     def test_status_requires_ember_response(self):
-        with patch.object(app.http.client, "HTTPConnection") as make:
-            conn = make.return_value
-            response = conn.getresponse.return_value
-            response.status = 200
-            for body, expected in [(b'{"status":"ok"}',app.BUSY),
-                                   (b'{"service":"running","model":"local","server_port":8765,"runtime_server":"running","has_snapshots":false}',app.READY)]:
-                response.read.return_value = body
-                self.assertEqual(app.api_state(8766), expected)
-            conn.connect.side_effect = ConnectionRefusedError
-            self.assertEqual(app.api_state(8766), app.FREE)
+        # Preserve the original response shape check. The authenticated
+        # transport is exercised against the real service in test_policy.
+        import json
+        for body, expected in [(b'{"status":"ok"}', False),
+                               (b'{"service":"running","model":"local","server_port":8765,"runtime_server":"running","has_snapshots":false}', True)]:
+            self.assertEqual(app.ready_status(json.loads(body)), expected)
 
 
 class LauncherProbeAndCommand(unittest.TestCase):

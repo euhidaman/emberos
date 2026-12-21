@@ -2,7 +2,7 @@
   <PropertyGroup><TargetFramework>net48</TargetFramework><OutputType>WinExe</OutputType><AssemblyName>EmberOS-Chat</AssemblyName><LangVersion>5</LangVersion></PropertyGroup>
   <ItemGroup>
     <Reference Include="PresentationFramework"/><Reference Include="PresentationCore"/><Reference Include="WindowsBase"/>
-    <Reference Include="System.Xaml"/><Reference Include="System.Net.Http"/><Reference Include="System.Web.Extensions"/>
+    <Reference Include="System.Security"/><Reference Include="System.Xaml"/><Reference Include="System.Net.Http"/><Reference Include="System.Web.Extensions"/>
     <EmbeddedResource Include="Chat.xaml;Picker.xaml;Theme.xaml"><LogicalName>%(Filename)%(Extension)</LogicalName></EmbeddedResource>
   </ItemGroup>
 </Project>

@@ -12,6 +12,10 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from emberos.local_access import verify_connection
+from emberos.config import load_config
 READY, FREE, BUSY = "ready", "free", "occupied"
 CONNECT_TIMEOUT = 6
 REQUEST_TIMEOUT = 3
@@ -46,6 +50,12 @@ def has_listener(port):
         return True
 
 
+def ready_status(data):
+    return (isinstance(data, dict) and data.get("service") == "running"
+            and data.get("model") == "local" and data.get("server_port")
+            and "runtime_server" in data and "has_snapshots" in data)
+
+
 def api_state(port, listener=has_listener):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=CONNECT_TIMEOUT)
     try:
@@ -67,17 +77,13 @@ def api_state(port, listener=has_listener):
 
         if conn.sock is not None:
             conn.sock.settimeout(REQUEST_TIMEOUT)
-        conn.request("GET", "/status", headers={"Connection": "close"})
+        conn.request("GET", "/status", headers=verify_connection(conn, port))
         response = conn.getresponse()
         if response.status != 200:
             logging.info("API probe on port %d returned HTTP %d", port, response.status)
             return BUSY
         data = json.loads(response.read(32768))
-        if (isinstance(data, dict) and data.get("service") == "running"
-                and data.get("model") == "local" and data.get("server_port")
-                and "runtime_server" in data and "has_snapshots" in data):
-            return READY
-        return BUSY
+        return READY if ready_status(data) else BUSY
     except (OSError, ValueError, http.client.HTTPException) as exc:
         listening = listener(port)
         state = BUSY if listening else FREE
@@ -183,14 +189,14 @@ def _mutex_scope(port):
         kernel32.CloseHandle(handle)
 
 
-def run():
+def run(tray=False):
     logs = Path(os.environ["LOCALAPPDATA"]) / "EmberOS" / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=logs / "launcher.log", encoding="utf-8", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     logging.info("Launcher starting with interpreter %s", sys.executable)
 
-    python = embedded_python()
+    python = Path(sys.executable) if tray else embedded_python()
     if not python.is_file():
         raise FileNotFoundError("Embedded Python is missing. Run setup.ps1 from the EmberOS folder.")
     if os.path.normcase(str(Path(sys.executable).resolve())) != os.path.normcase(str(python.resolve())):
@@ -198,12 +204,16 @@ def run():
                            "Current interpreter: %s" % sys.executable)
 
     chat = ROOT / "build" / "desktop" / "EmberOS-Chat.exe"
-    if not chat.is_file():
+    if not tray and not chat.is_file():
         raise FileNotFoundError("WPF client missing. Run desktop\\install-shortcuts.cmd again.")
-    cfg = json.loads((ROOT / "config/default.json").read_text(encoding="utf-8-sig"))
-    port = int(cfg.get("agent_api_port", 8766))
+    port = load_config().agent_api_port
     if not 0 < port < 65536:
         raise ValueError("Invalid agent_api_port in config/default.json")
+
+    if tray and api_state(port) == READY:
+        subprocess.Popen([str(python), "-m", "emberos.tray"], cwd=ROOT,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+        return 0
 
     with _mutex_scope(port) as acquired:
         if not acquired:
@@ -211,7 +221,7 @@ def run():
             return 2
 
         def spawn():
-            command = backend_command(ROOT)
+            command = [str(python), "-u", "-m", "emberos.service"]
             logging.info("Starting backend with interpreter %s", command[0])
             with (logs / "backend-startup.log").open("ab") as out:
                 return subprocess.Popen(command, cwd=ROOT,
@@ -219,8 +229,12 @@ def run():
                                         creationflags=subprocess.CREATE_NO_WINDOW)
 
         ensure_api(port, api_state, other_backend, spawn)
+        if tray:
+            subprocess.Popen([str(python), "-m", "emberos.tray"], cwd=ROOT,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+            return 0
         logging.info("API ready. Opening WPF.")
-        result = subprocess.run([str(chat)], cwd=ROOT)
+        result = subprocess.run([str(chat), str(port)], cwd=ROOT)
         if result.returncode:
             raise RuntimeError("WPF exited with code %d." % result.returncode)
         logging.info("Chat closed. The backend remains available.")
@@ -229,7 +243,7 @@ def run():
 
 if __name__ == "__main__":
     try:
-        sys.exit(run())
+        sys.exit(run(tray="--tray" in sys.argv[1:]))
     except Exception as exc:
         logging.exception("Launcher failed")
         print(str(exc), file=sys.stderr)

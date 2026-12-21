@@ -24,12 +24,12 @@ def take_screenshot(save_path: str = None) -> str:
         return "Screenshot requires Pillow (PIL) — not available in this environment."
     try:
         from PIL import ImageGrab
-        _SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
         if save_path:
             out = Path(save_path)
         else:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             out = _SCREENSHOTS_DIR / f"screenshot_{ts}.png"
+        out.parent.mkdir(parents=True, exist_ok=True)
         img = ImageGrab.grab()
         img.save(str(out))
         return f"Screenshot saved: {out}"
@@ -136,7 +136,7 @@ def extract_audio(video_src: str, dst: str = None) -> str:
             return f"File not found: {video_src}"
         out = Path(dst) if dst else p.parent / f"{p.stem}_audio.mp3"
         result = subprocess.run(
-            ["ffmpeg", "-i", str(p), "-q:a", "2", "-map", "a", str(out), "-y"],
+            ["ffmpeg", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", str(p), "-q:a", "2", "-map", "a", str(out), "-y"],
             capture_output=True, text=True, timeout=120,
         )
         if result.returncode != 0:
@@ -159,7 +159,7 @@ def extract_video_clip(src: str, start: str, duration: str, dst: str = None) -> 
             return f"File not found: {src}"
         out = Path(dst) if dst else p.parent / f"{p.stem}_clip{p.suffix}"
         result = subprocess.run(
-            ["ffmpeg", "-i", str(p), "-ss", str(start), "-t", str(duration),
+            ["ffmpeg", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", str(p), "-ss", str(start), "-t", str(duration),
              "-c", "copy", str(out), "-y"],
             capture_output=True, text=True, timeout=300,
         )

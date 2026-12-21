@@ -1,5 +1,8 @@
 """Serialize jobs and control them at cooperative checkpoints."""
 import threading
+import socket
+import time
+from emberos.local_access import LocalAccess
 from http.server import ThreadingHTTPServer
 from uuid import uuid4
 
@@ -75,6 +78,7 @@ class Job:
 class AgentServer(ThreadingHTTPServer):
     # A file transaction must finish before the interpreter can exit.
     daemon_threads = False
+    allow_reuse_address = not hasattr(socket, 'SO_EXCLUSIVEADDRUSE')
 
     def __init__(self, address, handler, agent):
         self.agent = agent
@@ -83,9 +87,29 @@ class AgentServer(ThreadingHTTPServer):
         self._generation = 0
         self._used_ids = set()
         self.approval_id = None
+        self.approval_deadline = 0
         self._last_task = None
         self._closing = False
-        super().__init__(address, handler)
+        if address[0] not in ("127.0.0.1", "localhost"):
+            raise ValueError("The local API requires the IPv4 loopback address.")
+        self.access = None
+        super().__init__(("127.0.0.1", address[1]), handler)
+        try:
+            self.access = LocalAccess(self.server_port)
+        except BaseException:
+            super().server_close()
+            raise
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def server_close(self):
+        if self.access is not None:
+            self.access.close()
+            self.access = None
+        super().server_close()
 
     def get_request(self):
         conn, addr = super().get_request()
@@ -171,6 +195,10 @@ class AgentServer(ThreadingHTTPServer):
     def task_status(self):
         with self._state:
             job = self._active
+            if (job is None and self.approval_id is not None
+                    and time.monotonic() >= self.approval_deadline):
+                self.approval_id = None
+                self.agent.pending_confirmation = None
             return {"busy": job is not None,
                     "request_id": job.ident if job else None,
                     "generation": self._generation,

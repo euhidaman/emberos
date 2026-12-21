@@ -1,39 +1,21 @@
 """Tool registry and built-in tools for EmberOS-Windows."""
 
-import concurrent.futures
-import json
+import inspect
+from uuid import uuid4
 import logging
 import os
-import subprocess
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from emberos.config import ROOT_DIR
+from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, PolicyError,
+                            authorize, normalize_arguments, path_observation,
+                            validate_value, DENIED, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY)
+
 
 logger = logging.getLogger("emberos.tools")
-
-# Tool logging to file
-_tools_log_file = ROOT_DIR / "logs" / "tools.log"
-
-
-def _log_tool_call(name: str, params: dict, result: dict) -> None:
-    """Append tool call to the tools log file."""
-    try:
-        _tools_log_file.parent.mkdir(parents=True, exist_ok=True)
-        import time
-        entry = {
-            "timestamp": time.time(),
-            "tool": name,
-            "params": params,
-            "success": result.get("success", False),
-        }
-        with open(_tools_log_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
-    except Exception:
-        pass
-
 
 @dataclass
 class ToolResult:
@@ -56,7 +38,8 @@ class ToolDef:
 class ToolRegistry:
     """Central registry of callable tools."""
 
-    def __init__(self):
+    def __init__(self, task_manager=None):
+        self.task_manager = task_manager
         self._tools: dict[str, ToolDef] = {}
         self._register_builtins()
 
@@ -77,57 +60,123 @@ class ToolRegistry:
                 "parameters": t.parameters,
             }
             for t in self._tools.values()
+            if t.name in READ_ONLY | LOCAL_EFFECTS | REVIEW_EFFECTS
+            and (os.name == "nt" or t.name not in WINDOWS_ONLY)
         ]
 
-    def execute_tool(self, name: str, params: dict) -> ToolResult:
-        """Execute a registered tool by name."""
-        tool = self._tools.get(name)
-        if not tool:
-            result = ToolResult(success=False, error=f"Unknown tool: {name}")
-            _log_tool_call(name, params, result.to_dict())
-            return result
-
+    def prepare(self, name, params, source="proposal"):
+        """Validate the full argument set and resolve the tool's exact targets."""
+        tool = self._tools.get(name) if isinstance(name, str) else None
+        if tool is None or name in DENIED:
+            raise PolicyError("Unknown or prohibited tool.")
+        if name in WINDOWS_ONLY and os.name != "nt":
+            raise PolicyError("This native capability is unavailable on this platform.")
+        if name == "take_screenshot" and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
+            raise PolicyError("Screenshot access requires the native compositor permission adapter.")
+        if not isinstance(params, dict) or set(params) - set(tool.parameters):
+            raise PolicyError("Invalid tool arguments.")
+        signature = inspect.signature(tool.func)
+        for key, value in params.items():
+            if value is None and signature.parameters[key].default is None:
+                continue
+            if not validate_value(value, tool.parameters[key]["type"]):
+                raise PolicyError(f"Invalid argument: {key}.")
         try:
-            output = tool.func(**params)
-            result = ToolResult(success=True, result=output)
-        except Exception as e:
-            logger.exception("Tool '%s' failed", name)
-            result = ToolResult(success=False, error=str(e))
+            bound = signature.bind(**params)
+        except TypeError as exc:
+            raise PolicyError("Missing or invalid tool arguments.") from exc
+        bound.apply_defaults()
+        args, paths, overwrites = normalize_arguments(name, bound.arguments)
+        input_keys = {
+            "read_file": "path", "summarize_file": "path", "grep_file": "path",
+            "get_file_info": "path", "list_dir": "path", "open_file": "path",
+            "diff_files": "path_a", "extract_patterns": "path",
+            "find_files": "search_root", "find_large_files": "root",
+            "find_old_files": "root", "find_duplicate_files": "root",
+            "organize_folder": "folder", "folder_explain": "folder",
+            "grep_folder": "folder", "batch_read_folder": "folder",
+            "copy_file": "src", "move_file": "src", "resize_image": "src",
+            "rotate_image": "src", "convert_image": "src",
+            "get_image_info": "src", "extract_video_clip": "src",
+            "extract_archive": "src", "list_archive_contents": "src",
+            "extract_audio": "video_src",
+        }
+        if source == "proposal" or name not in READ_ONLY:
+            inputs = [args[input_keys[name]]] if name in input_keys else []
+            if name == "diff_files":
+                inputs.append(args["path_b"])
+            inputs.extend(args.get("sources", []))
+            inputs.extend(args.get("file_paths", []))
+            if any(not Path(path).exists() for path in inputs):
+                raise PolicyError("A requested input path does not exist.")
+        return args, paths, overwrites
 
-        _log_tool_call(name, params, result.to_dict())
-        return result
+    def decision(self, name, params, identity, source):
+        args, paths, overwrites = self.prepare(name, params, source)
+        target = ActionTarget(source, paths, overwrites)
+        observation = path_observation(paths)
+        if name in ("complete_task", "remove_task"):
+            manager = self.task_manager() if self.task_manager else _get_task_manager()
+            observation = digest(manager.select_ids([args["task_id"]]))
+        decision = authorize(*identity, name, args, target, observation)
+        return args, observation, decision
 
-    def execute_parallel(self, calls: list[dict]) -> list[ToolResult]:
-        """Execute multiple tool calls in parallel."""
-        max_workers = min(8, os.cpu_count() or 4)
-        results = [None] * len(calls)
+    def execute_tool(self, name, params, *, identity=None, source="proposal",
+                     approval=None, snapshot_mgr=None, cancelled=lambda: False):
+        """Dispatch only a validated action within the local policy."""
+        identity = identity or (LOCAL_PRINCIPAL, uuid4().hex, 0)
+        try:
+            args, observation, decision = self.decision(name, params, identity, source)
+            plan = {"tool": name, "params": args}
+            if decision == "deny":
+                return ToolResult(False, error="The policy denied this action.")
+            if decision == "preview" or approval is not None:
+                if not isinstance(approval, Approval) or not approval.consume(identity, plan, observation):
+                    return ToolResult(False, error="The action requires an exact approval.")
+            if cancelled():
+                return ToolResult(False, error="Stopped.")
+            if name == "organize_folder" and not args["preview_only"]:
+                return ToolResult(False, error="Request an exact file move preview.")
+            if name in ("remove_task", "clear_completed_tasks"):
+                return ToolResult(False, error="Request an exact task removal preview.")
+            if name in ("add_task", "list_tasks", "complete_task"):
+                manager = self.task_manager() if self.task_manager else _get_task_manager()
+                output = _run_task_tool(manager, name, args)
+            elif name in ("move_file", "rename_file", "delete_file"):
+                from use_cases import file_ops
+                from emberos.snapshot import SnapshotManager
+                func = getattr(file_ops, name)
+                output = func(**args, snapshot_mgr=snapshot_mgr or SnapshotManager())
+            else:
+                output = self._tools[name].func(**args)
+            return ToolResult(True, output)
+        except ImportError as exc:
+            return ToolResult(False, error=f"The optional local dependency is unavailable. {exc}")
+        except (PolicyError, OSError, ValueError, RuntimeError) as exc:
+            return ToolResult(False, error=str(exc))
+        except Exception:
+            logger.exception("Tool failed")
+            return ToolResult(False, error="The local tool failed.")
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_map = {}
-            for i, call in enumerate(calls):
-                name = call.get("tool", "")
-                params = call.get("params", {})
-                future = executor.submit(self.execute_tool, name, params)
-                future_map[future] = i
-
-            for future in concurrent.futures.as_completed(future_map):
-                idx = future_map[future]
-                try:
-                    results[idx] = future.result()
-                except Exception as e:
-                    results[idx] = ToolResult(success=False, error=str(e))
-
-        return results
+    def execute_parallel(self, calls):
+        """Validate every proposal before dispatch. Preserve effect order."""
+        if not isinstance(calls, list) or not 1 <= len(calls) <= 8:
+            return [ToolResult(False, error="Invalid proposal list.")]
+        identity = (LOCAL_PRINCIPAL, uuid4().hex, 0)
+        try:
+            for call in calls:
+                if not isinstance(call, dict) or set(call) != {"tool", "params"}:
+                    raise PolicyError("Invalid proposal.")
+                if self.decision(call["tool"], call["params"], identity, "proposal")[2] != "allow":
+                    raise PolicyError("A proposal requires approval or is prohibited.")
+        except (PolicyError, ValueError, OSError, RuntimeError) as exc:
+            return [ToolResult(False, error=str(exc))]
+        return [self.execute_tool(call["tool"], call["params"], identity=identity)
+                for call in calls]
 
     def _register_builtins(self) -> None:
         """Register all built-in tools."""
 
-        self.register(
-            name="run_shell",
-            description="Run a shell command and return stdout/stderr",
-            parameters={"cmd": {"type": "string", "description": "Shell command to execute"}},
-            func=_tool_run_shell,
-        )
         self.register(
             name="read_file",
             description="Read a file's content",
@@ -728,17 +777,6 @@ class ToolRegistry:
 
 # ── Built-in tool implementations ──────────────────────────────────
 
-def _tool_run_shell(cmd: str) -> str:
-    result = subprocess.run(
-        cmd, shell=True, capture_output=True, text=True, timeout=60,
-        cwd=str(ROOT_DIR),
-    )
-    output = result.stdout
-    if result.stderr:
-        output += "\n[STDERR]\n" + result.stderr
-    return output.strip()
-
-
 def _tool_read_file(path: str) -> str:
     from use_cases.file_analysis import read_attached_file
     p = Path(path)
@@ -780,8 +818,8 @@ def _tool_open_file(path: str) -> str:
     p = Path(path)
     if not p.is_absolute():
         p = ROOT_DIR / p
-    os.startfile(str(p))
-    return f"Opened {p}"
+    from use_cases.app_launcher import open_file_with_default_app
+    return open_file_with_default_app(str(p))
 
 
 def _tool_search_web(url: str) -> str:
@@ -805,19 +843,15 @@ def _tool_close_window(title: str) -> str:
 
 
 def _tool_get_system_info() -> dict:
-    from emberos.gpu_detect import detect_hardware
-    profile = detect_hardware()
-    return {
-        "cpu_arch": profile.cpu_arch,
-        "cpu_cores": profile.cpu_cores,
-        "cpu_threads": profile.cpu_threads,
-        "ram_gb": profile.ram_gb,
-        "gpu_available": profile.gpu_available,
-        "gpu_name": profile.gpu_name,
-        "gpu_vram_mb": profile.gpu_vram_mb,
-        "gpu_mode": profile.gpu_mode,
-        "cuda_version": profile.cuda_version,
-    }
+    import platform
+    from emberos.config import available_cpus
+    info = {"cpu_arch": platform.machine(), "cpu_threads": available_cpus()}
+    try:
+        import psutil
+        info["ram_bytes"] = psutil.virtual_memory().total
+    except ImportError:
+        pass
+    return info
 
 
 def _tool_kill_process(target: str) -> str:
@@ -1140,12 +1174,19 @@ def _get_task_manager():
 
 
 def _tool_add_task(title: str, due_date: str = None, priority: str = "normal") -> str:
-    task = _get_task_manager().add(title, due_date, priority)
+    return _add_task(_get_task_manager(), title, due_date, priority)
+
+
+def _add_task(manager, title, due_date, priority):
+    task = manager.add(title, due_date, priority)
     return f"Task #{task['id']} added: {task['title']} (priority: {task['priority']})"
 
 
 def _tool_list_tasks(show_all: bool = False) -> str:
-    mgr = _get_task_manager()
+    return _list_tasks(_get_task_manager(), show_all)
+
+
+def _list_tasks(mgr, show_all):
     tasks = mgr.list_all() if show_all else mgr.list_pending()
     if not tasks:
         return "No tasks found." if show_all else "No pending tasks."
@@ -1160,20 +1201,41 @@ def _tool_list_tasks(show_all: bool = False) -> str:
 
 
 def _tool_complete_task(task_id: int) -> str:
-    task = _get_task_manager().complete(int(task_id))
+    return _complete_task(_get_task_manager(), task_id)
+
+
+def _complete_task(manager, task_id):
+    task = manager.complete(int(task_id))
     if task is None:
         return f"Task #{task_id} not found or already completed."
     return f"Task #{task_id} completed: {task['title']}"
 
 
 def _tool_remove_task(task_id: int) -> str:
-    removed = _get_task_manager().remove(int(task_id))
+    return _remove_task(_get_task_manager(), task_id)
+
+
+def _remove_task(manager, task_id):
+    removed = manager.remove(int(task_id))
     return f"Task #{task_id} deleted." if removed else f"Task #{task_id} not found."
 
 
 def _tool_clear_completed_tasks() -> str:
-    count = _get_task_manager().clear_completed()
+    return _clear_completed(_get_task_manager())
+
+
+def _clear_completed(manager):
+    count = manager.clear_completed()
     return f"Cleared {count} completed task(s)."
+
+
+def _run_task_tool(manager, name, args):
+    handlers = {
+        "add_task": _add_task, "list_tasks": _list_tasks,
+        "complete_task": _complete_task, "remove_task": _remove_task,
+        "clear_completed_tasks": _clear_completed,
+    }
+    return handlers[name](manager, **args)
 
 
 # ── Multi-document / synthesis tool implementations ──────────────────

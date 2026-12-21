@@ -1,5 +1,11 @@
 # Verifikasi EmberOS pada Windows
 
+## Current policy checks
+
+Use the [current native smoke checks](desktop/README.md#local-policy-smoke-checks). Start the backend under the signed-in user account. Use `python -B -m emberos.cli status` to check the authenticated API. Use the desktop shortcut or `launch.ps1` for per-user startup.
+
+The sections below record the earlier prototype and its test procedure. The current per-user backend supersedes the earlier system-service and raw HTTP commands.
+
 ## Hasil dari laptop pengguna, paket 20261210
 
 Windows, PowerShell 5.1, CPU-only. Pengguna menjalankan 20 tes Python (OK). Dengan .NET Framework 4.8 dan C# 5, desktop\launch.cmd membangun dan membuka WPF melalui csc.exe bawaan. Tidak ada .NET SDK yang terpasang atau diperlukan. Build dotnet terdahulu adalah pemeriksaan terpisah di Linux.

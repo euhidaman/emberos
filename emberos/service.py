@@ -6,9 +6,11 @@ import logging.handlers
 import re
 import sys
 import threading
+import time
 from uuid import uuid4
 from http.server import BaseHTTPRequestHandler
 from emberos.request_control import AgentServer
+from emberos.policy import APPROVAL_SECONDS, Approval, parse_json
 from pathlib import Path
 
 # Resolve root before anything else
@@ -41,6 +43,8 @@ logger = logging.getLogger("emberos.service")
 class AgentAPIHandler(BaseHTTPRequestHandler):
     """Minimal HTTP API handler for the agent service."""
 
+    protocol_version = "HTTP/1.1"
+
     @property
     def agent(self):
         return self.server.agent
@@ -64,7 +68,57 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         logger.debug("API: %s", format % args)
 
+    def _local_headers(self):
+        # Reject browser origins and DNS rebinding before the request body.
+        host = self.headers.get_all("Host", [])
+        expected_host = f"127.0.0.1:{self.server.server_port}"
+        valid_hosts = [[expected_host]]
+        if self.server.server_port == 80:
+            valid_hosts.append(["127.0.0.1"])
+        return host in valid_hosts and self.headers.get("Origin") is None
+
+    def _authorized(self):
+        authorization = self.headers.get_all("Authorization", [])
+        access = self.server.access
+        if (not self._local_headers() or access is None or len(authorization) != 1
+                or not access.accepts(authorization[0])):
+            self._send_json(403, {"error": "Local API access denied."})
+            return False
+        return True
+
+    def _prove_identity(self):
+        nonce = self.headers.get_all("X-Ember-Nonce", [])
+        proof = self.headers.get_all("X-Ember-Proof", [])
+        access = self.server.access
+        if (not self._local_headers() or access is None or len(nonce) != 1 or len(proof) != 1
+                or self.headers.get("Transfer-Encoding") is not None
+                or self.headers.get("Content-Length", "0") != "0"):
+            self._send_json(403, {"error": "Local API access denied."})
+            return
+        answer = access.prove(nonce[0], proof[0])
+        if answer is None:
+            self._send_json(403, {"error": "Local API access denied."})
+            return
+        self._send_json(200, {"status": "ok"}, proof=answer)
+
+    def handle_expect_100(self):
+        if not self._authorized():
+            return False
+        lengths = self.headers.get_all("Content-Length", [])
+        try:
+            if (len(lengths) != 1 or self.headers.get("Transfer-Encoding") is not None
+                    or not 0 < int(lengths[0]) <= 1024 * 1024):
+                raise ValueError()
+        except ValueError:
+            self._send_json(400, {"error": "Invalid request size."})
+            return False
+        self.send_response_only(100)
+        self.end_headers()
+        return True
+
     def do_POST(self):
+        if not self._authorized():
+            return
         if self.path == "/query":
             self._handle_query()
         elif self.path == "/restart":
@@ -79,6 +133,23 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Not found"})
 
     def do_GET(self):
+        if self.path == "/health":
+            if self.headers.get("X-Ember-Nonce") is not None:
+                self._prove_identity()
+                return
+            if (self.headers.get("Authorization") is None
+                    and self.headers.get("X-Ember-Proof") is None):
+                # Liveness exposes a constant only. Clients must still prove
+                # listener identity before sending credentials or queries.
+                if (not self._local_headers()
+                        or self.headers.get("Transfer-Encoding") is not None
+                        or self.headers.get_all("Content-Length", []) not in ([], ["0"])):
+                    self._send_json(403, {"error": "Local API access denied."})
+                else:
+                    self._send_json(200, {"status": "ok"})
+                return
+        if not self._authorized():
+            return
         if self.path == "/status":
             self._handle_status()
         elif self.path == "/task-status":
@@ -90,10 +161,13 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
 
     def _read_request(self):
         try:
-            length = int(self.headers.get("Content-Length", 0))
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or self.headers.get("Transfer-Encoding") is not None:
+                raise ValueError()
+            length = int(lengths[0])
             if not 0 < length <= 1024 * 1024:
                 raise ValueError()
-            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            data = parse_json(self.rfile.read(length).decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError()
             for key in ("request_id", "approval_id"):
@@ -108,6 +182,9 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
     def _handle_query(self):
         data = self._read_request()
         if data is not None:
+            if set(data) - {"input", "attached_files", "request_id", "approval_id"}:
+                self._send_json(400, {"error": "Unknown query field."})
+                return
             self._exclusive(lambda: self._query(data), data.get("request_id"))
 
     def _query(self, data):
@@ -115,7 +192,10 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
 
         user_input = data.get("input", "")
         attached_files = data.get("attached_files", [])
-        if not isinstance(user_input, str) or not isinstance(attached_files, list):
+        if (not isinstance(user_input, str) or len(user_input) > 65536
+                or not isinstance(attached_files, list) or len(attached_files) > 32
+                or any(not isinstance(path, str) or not path or len(path) > 4096
+                       for path in attached_files)):
             return 400, {"error": "Invalid input."}
         if not user_input and not attached_files:
             return 400, {"error": "Missing input."}
@@ -140,7 +220,11 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         fresh_selection = (approval_id is None and self.server.approval_id is None
                            and re.fullmatch(r"undo file [0-9]+", user_input.strip(), re.I))
         if is_decision(user_input) and not fresh_selection:
+            if self.server.approval_id and time.monotonic() >= self.server.approval_deadline:
+                self.agent.pending_confirmation = None
+                self.server.approval_id = None
             if (attached_files or not approval_id or approval_id != self.server.approval_id
+                    or time.monotonic() >= self.server.approval_deadline
                     or not self.agent.pending_confirmation):
                 return 409, {"error": "Approval expired or missing. Request a new preview."}
         else:
@@ -152,19 +236,17 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         if self.agent.job_token.checkpoint():
             return 200, {"response": "Stopped."}
         if attached_files:
-            from use_cases.file_analysis import analyze_attached_files
-            file_content = analyze_attached_files(
-                attached_files, user_input or "Analyze the attached files", llm_client=None)
-            if len(file_content) > 4000:
-                file_content = file_content[:4000] + "\n[... truncated]"
-            user_input = f"{user_input}\n\n[Attached file(s)]\n{file_content}"
-
-        response = ("Stopped." if self.agent.job_token.checkpoint()
-                    else self.agent.run_once(user_input))
+            response = self.agent.analyze_attachments(attached_files, user_input)
+        else:
+            response = ("Stopped." if self.agent.job_token.checkpoint()
+                        else self.agent.run_once(user_input))
         pending = bool(self.agent.pending_confirmation)
         result = {"response": response, "pending_confirmation": pending}
         if pending:
             self.server.approval_id = uuid4().hex
+            approval = self.agent.pending_confirmation.get("approval")
+            self.server.approval_deadline = (approval.expires if isinstance(approval, Approval)
+                                             else time.monotonic() + APPROVAL_SECONDS)
             result["approval_id"] = self.server.approval_id
             if "approval_id" not in data:
                 result["response"] += (f"\nTo approve, enter yes {self.server.approval_id}"
@@ -179,8 +261,13 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         self.agent.pending_confirmation = None
         self.agent.pending_clarification = None
         self.server.approval_id = None
-        if not self.agent.bitnet.restart_server():
-            return 503, {"error": "Runtime restart failed."}
+        self.agent.disconnect_runtime()
+        try:
+            if not self.agent.bitnet.restart_server():
+                return 503, {"error": "The local runtime is unavailable."}
+        except OSError:
+            return 503, {"error": "The local runtime is unavailable."}
+        self.agent.connect_runtime()
         return 200, {"status": "restarted"}
 
     def _handle_status(self):
@@ -203,6 +290,9 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
     def _handle_control(self):
         data = self._read_request()
         if data is None:
+            return
+        if set(data) - {"action", "request_id", "generation", "voice_id"}:
+            self._send_json(400, {"error": "Unknown control field."})
             return
         action = data.get("action")
         if action in ("interrupt", "pause", "resume", "voice_pause", "voice_release",
@@ -233,10 +323,16 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         result["status"] = "confirmation required" if result.get("pending_confirmation") else "completed"
         return code, result
 
-    def _send_json(self, code: int, data: dict):
+    def _send_json(self, code: int, data: dict, *, proof=None):
         body = json.dumps(data).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        if proof is None:
+            self.close_connection = True
+            self.send_header("Connection", "close")
+        else:
+            self.send_header("X-Ember-Proof", proof)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -306,6 +402,18 @@ try:
             try:
                 from emberos.agent import EmberAgent
                 from emberos.config import load_config
+
+                import win32api
+                import win32con
+                import win32security
+                token = win32security.OpenProcessToken(win32api.GetCurrentProcess(),
+                                                      win32con.TOKEN_QUERY)
+                try:
+                    sid = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+                    if win32security.ConvertSidToStringSid(sid) in ("S-1-5-18", "S-1-5-19", "S-1-5-20"):
+                        raise PermissionError("Start the local API under the intended user's account.")
+                finally:
+                    token.Close()
 
                 config = load_config()
                 _setup_logging()

@@ -2,7 +2,7 @@
 
 Supports writing content to TXT, Markdown, PDF, and DOCX formats.
 PDF uses fpdf2 and DOCX uses python-docx — both are optional with
-graceful fallbacks to plain text when not installed.
+a clear unavailable state if either package is absent.
 """
 
 import logging
@@ -16,13 +16,25 @@ def write_document(path: str, content: str, fmt: str = None) -> str:
 
     Format is determined by the file extension or the fmt override.
     Supported: txt, md, pdf, docx.
-    Falls back to plain text when a format-specific library is absent.
+    Reports an unavailable format-specific library before a write.
     """
     p = Path(path)
     ext = (fmt or p.suffix or ".txt").lstrip(".").lower()
     if ext == "markdown":
         ext = "md"
 
+    if ext not in ("txt", "md", "pdf", "docx"):
+        return "Unsupported document format."
+    if ext == "pdf":
+        try:
+            from fpdf import FPDF  # noqa: F401
+        except ImportError:
+            return "PDF output requires the local fpdf2 package."
+    if ext == "docx":
+        try:
+            from docx import Document  # noqa: F401
+        except ImportError:
+            return "DOCX output requires the local python-docx package."
     p.parent.mkdir(parents=True, exist_ok=True)
 
     if ext in ("txt", "md"):
@@ -31,8 +43,6 @@ def write_document(path: str, content: str, fmt: str = None) -> str:
         return _write_pdf(p, content)
     elif ext == "docx":
         return _write_docx(p, content)
-    else:
-        return _write_text(p.with_suffix(".txt"), content)
 
 
 def _write_text(path: Path, content: str) -> str:
@@ -46,7 +56,7 @@ def _write_text(path: Path, content: str) -> str:
 
 
 def _write_pdf(path: Path, content: str) -> str:
-    """Write a PDF using fpdf2. Falls back to .txt if fpdf2 is absent."""
+    """Write a PDF with the installed fpdf2 package."""
     try:
         from fpdf import FPDF  # noqa: F401
 
@@ -78,22 +88,13 @@ def _write_pdf(path: Path, content: str) -> str:
         return f"PDF saved: {path}  ({size_str})"
 
     except ImportError:
-        txt_path = path.with_suffix(".txt")
-        try:
-            txt_path.write_text(content, encoding="utf-8")
-            return (
-                f"fpdf2 is not installed — saved as plain text: {txt_path}\n"
-                "To enable PDF output run:  "
-                "env\\python-embed\\python.exe -m pip install fpdf2"
-            )
-        except Exception as e:
-            return f"Failed to write document: {e}"
+        return "PDF output requires the local fpdf2 package."
     except Exception as e:
         return f"PDF generation failed: {e}"
 
 
 def _write_docx(path: Path, content: str) -> str:
-    """Write a DOCX using python-docx. Falls back to .txt if absent."""
+    """Write a DOCX with the installed python-docx package."""
     try:
         from docx import Document  # noqa: F401
 
@@ -117,15 +118,6 @@ def _write_docx(path: Path, content: str) -> str:
         return f"DOCX saved: {path}  ({size_str})"
 
     except ImportError:
-        txt_path = path.with_suffix(".txt")
-        try:
-            txt_path.write_text(content, encoding="utf-8")
-            return (
-                f"python-docx is not installed — saved as plain text: {txt_path}\n"
-                "To enable DOCX output run:  "
-                "env\\python-embed\\python.exe -m pip install python-docx"
-            )
-        except Exception as e:
-            return f"Failed to write document: {e}"
+        return "DOCX output requires the local python-docx package."
     except Exception as e:
         return f"DOCX generation failed: {e}"

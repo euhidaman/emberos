@@ -22,11 +22,14 @@ class LLMClient:
     def __init__(self, host: str = "127.0.0.1", port: int = 8765,
                  temperature: float = 0.7, max_tokens: int = 512,
                  timeout: int = 300):
-        self.base_url = f"http://{host}:{port}"
+        if host not in ("127.0.0.1", "localhost"):
+            raise ValueError("Local inference requires the IPv4 loopback address.")
+        self.base_url = f"http://127.0.0.1:{port}"
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.timeout = timeout
         self._session = requests.Session()
+        self._session.trust_env = False
         self._lock = _BITNET_LOCK
         self._cooldown_until = 0.0   # timestamp — skip all calls until then
         self.cancelled = None
@@ -41,6 +44,11 @@ class LLMClient:
         except Exception:
             pass
         self._session = requests.Session()
+        self._session.trust_env = False
+
+    def complete(self, messages, **kwargs):
+        """Return local model text. The caller validates any action proposal."""
+        return self.chat(messages, **kwargs)
 
     def chat(self, messages: list, temperature: Optional[float] = None,
              max_tokens: Optional[int] = None) -> str:
@@ -71,9 +79,13 @@ class LLMClient:
                     resp = self._session.post(
                         self._url("/v1/chat/completions"),
                         json=payload,
-                        timeout=self.timeout,
+                        timeout=self.timeout, allow_redirects=False,
                     )
+                    if self.cancelled is not None and self.cancelled():
+                        raise InterruptedError("Task stopped.")
                     resp.raise_for_status()
+                    if resp.status_code != 200:
+                        raise ValueError("Invalid local model response status.")
                     data = resp.json()
                     if self.cancelled is not None and self.cancelled():
                         raise InterruptedError("Task stopped.")
@@ -118,9 +130,11 @@ class LLMClient:
                 self._url("/v1/chat/completions"),
                 json=payload,
                 timeout=self.timeout,
-                stream=True,
+                stream=True, allow_redirects=False,
             )
             resp.raise_for_status()
+            if resp.status_code != 200:
+                raise ValueError("Invalid local model response status.")
 
             for line in resp.iter_lines(decode_unicode=True):
                 if not line:
@@ -147,7 +161,7 @@ class LLMClient:
     def health_check(self) -> bool:
         """Check if the server is healthy."""
         try:
-            resp = self._session.get(self._url("/health"), timeout=5)
+            resp = self._session.get(self._url("/health"), timeout=5, allow_redirects=False)
             return resp.status_code == 200
         except Exception:
             return False

@@ -100,6 +100,45 @@ class TaskManager:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def removal_candidates(self, all_tasks=False):
+        with self._lock:
+            sql = "SELECT id, title, due_date, priority, created_at, completed, completed_at FROM tasks"
+            if not all_tasks:
+                sql += " WHERE completed = 1"
+            rows = self._conn.execute(sql + " ORDER BY id LIMIT 1001").fetchall()
+            if len(rows) > 1000:
+                raise ValueError("Select at most 1000 tasks at a time.")
+            return [self._row_to_dict(row) for row in rows]
+
+    def select_ids(self, ids):
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id, title, due_date, priority, created_at, completed, completed_at "
+                f"FROM tasks WHERE id IN ({placeholders}) ORDER BY id", ids).fetchall()
+            return [self._row_to_dict(row) for row in rows]
+
+    def remove_ids(self, ids, expected):
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    f"SELECT id, title, due_date, priority, created_at, completed, completed_at "
+                    f"FROM tasks WHERE id IN ({placeholders}) ORDER BY id", ids).fetchall()
+                if [self._row_to_dict(row) for row in rows] != expected:
+                    raise ValueError("The tasks changed. Request a new preview.")
+                cursor = self._conn.execute(f"DELETE FROM tasks WHERE id IN ({placeholders})", ids)
+                self._conn.commit()
+                return cursor.rowcount
+            except BaseException:
+                self._conn.rollback()
+                raise
+
     def clear_completed(self) -> int:
         with self._lock:
             cur = self._conn.execute("DELETE FROM tasks WHERE completed = 1")

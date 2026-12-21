@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import click
 import requests
+from emberos.local_access import api_base, api_get, api_post, local_session, local_request
 
 from emberos.platform_runtime import runtime_python
 
@@ -32,15 +33,7 @@ def _runtime_python() -> Path:
     return runtime_python(ROOT_DIR)
 
 def _api_base() -> str:
-    try:
-        cfg = ROOT_DIR / "config" / "default.json"
-        if cfg.exists():
-            with open(cfg, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return f"http://{data.get('server_host','127.0.0.1')}:{data.get('agent_api_port',8766)}"
-    except Exception:
-        pass
-    return "http://127.0.0.1:8766"
+    return api_base()
 
 
 def _service_name() -> str:
@@ -56,14 +49,14 @@ def _service_name() -> str:
 
 def _control_action(action: str, base: str, request_id=None) -> dict:
     try:
-        if urlsplit(base).hostname not in ("127.0.0.1", "localhost"):
+        if urlsplit(base).hostname != "127.0.0.1":
             return {"error": "Task controls require the local loopback service."}
-        with requests.Session() as session:
+        with local_session() as session:
             session.trust_env = False
-            task = session.get(f"{base}/task-status", timeout=3).json()
+            task = local_request("GET", f"{base}/task-status", session=session, timeout=3).json()
             if task.get("request_id") != request_id or not request_id:
                 return {"error": "No matching task."}
-            resp = session.post(f"{base}/control", json={"action": action, "request_id": request_id,
+            resp = local_request("POST", f"{base}/control", session=session, json={"action": action, "request_id": request_id,
                                                         "generation": task["generation"]}, timeout=5)
             return resp.json() if resp.status_code == 200 else {"error": resp.text}
     except requests.ConnectionError:
@@ -82,25 +75,15 @@ def cli():
 
 @cli.command()
 def start():
-    """Start the Windows service or the foreground local service."""
+    """Start the current user's foreground local service."""
     import subprocess
-    if os.name != "nt":
-        try:
-            subprocess.run([str(_runtime_python()), "-m", "emberos.service"],
-                           cwd=ROOT_DIR, check=True)
-        except KeyboardInterrupt:
-            pass
-        except subprocess.CalledProcessError as exc:
-            raise click.ClickException("The foreground service failed.") from exc
-        return
-    svc = _service_name()
-    result = subprocess.run(["sc.exe", "start", svc], capture_output=True, text=True)
-    if result.returncode == 0:
-        click.echo(f"Service '{svc}' started.")
-    else:
-        click.echo(f"Failed to start service: {result.stderr.strip() or result.stdout.strip()}")
-        click.echo("You may need to run as Administrator, or start manually:")
-        click.echo(f"  {_runtime_python()} -m emberos.service")
+    try:
+        subprocess.run([str(_runtime_python()), "-m", "emberos.service"],
+                       cwd=ROOT_DIR, check=True)
+    except KeyboardInterrupt:
+        pass
+    except subprocess.CalledProcessError as exc:
+        raise click.ClickException("The foreground service failed.") from exc
 
 
 @cli.command()
@@ -144,7 +127,7 @@ def talk(request_id, listen):
     from emberos.voice_client import VoiceProcess
 
     address = urlsplit(_api_base())
-    if address.hostname not in ("127.0.0.1", "localhost") or address.port is None:
+    if address.hostname != "127.0.0.1" or address.port is None:
         raise click.ClickException("Voice requires the local loopback service.")
     done = threading.Event()
     failed = threading.Event()
@@ -197,7 +180,7 @@ def query_cmd(text):
     console = Console()
     base = _api_base()
     try:
-        resp = requests.post(f"{base}/query", json={"input": text}, timeout=600)
+        resp = api_post(f"{base}/query", json={"input": text}, timeout=600)
         if resp.status_code == 200:
             answer = resp.json().get("response", "(no response)")
             console.print(Panel(answer, border_style=EMBER_SUCCESS, padding=(0, 1)))
@@ -323,7 +306,6 @@ _TOOL_CATEGORIES = [
         ("close_window",     "Close a window by its title"),
     ]),
     ("Shell & Process", [
-        ("run_shell",    "Execute a shell command and return output"),
         ("kill_process", "Kill a process by name or PID"),
     ]),
     ("Clipboard & Web", [
@@ -435,7 +417,7 @@ def _show_status(console, base: str):
         table.add_row(f"[{EMBER_DIM}]{key}[/{EMBER_DIM}]", val_str)
 
     try:
-        resp = requests.get(f"{base}/status", timeout=5)
+        resp = api_get(f"{base}/status", timeout=5)
         if resp.status_code == 200:
             d = resp.json()
             t = Table(show_header=False, box=None, padding=(0, 2))
@@ -600,7 +582,7 @@ def _show_snapshots(console, base: str):
 
     try:
         # Check if any snapshots exist
-        resp = requests.get(f"{base}/status", timeout=5)
+        resp = api_get(f"{base}/status", timeout=5)
         has_snaps = resp.json().get("has_snapshots", False) if resp.status_code == 200 else True
     except Exception:
         has_snaps = True  # Try anyway if offline
@@ -652,7 +634,7 @@ def _do_rollback(console, base: str):
     from rich.panel import Panel
 
     try:
-        resp = requests.post(f"{base}/control", json={"action": "rollback"}, timeout=15)
+        resp = api_post(f"{base}/control", json={"action": "rollback"}, timeout=15)
         if resp.status_code == 200:
             data   = resp.json()
             detail = data.get("detail", "Rollback complete.")
@@ -712,7 +694,7 @@ def _do_query(console, base: str, user_input: str):
 
     def _fetch():
         try:
-            resp = requests.post(
+            resp = api_post(
                 f"{base}/query",
                 json={"input": user_input},
                 timeout=600,
@@ -777,7 +759,7 @@ def _pipe_loop(base: str):
         if not text:
             continue
         try:
-            resp = requests.post(f"{base}/query", json={"input": text}, timeout=300)
+            resp = api_post(f"{base}/query", json={"input": text}, timeout=300)
             if resp.status_code == 200:
                 print(resp.json().get("response", ""), flush=True)
             else:
@@ -806,7 +788,7 @@ def _repl_loop():
     connected   = False
     status_data = {}
     try:
-        resp = requests.get(f"{base}/status", timeout=3)
+        resp = api_get(f"{base}/status", timeout=3)
         if resp.status_code == 200:
             connected   = True
             status_data = resp.json()

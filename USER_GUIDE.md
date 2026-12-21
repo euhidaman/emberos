@@ -64,12 +64,11 @@ To guarantee portable accessibility, all local dependencies securely reside unde
 * **Start Terminal REPL:** .\emberos.bat repl
 * **Startup Background Process:** .\launch.ps1
 
-### Running the Daemon Safely
-Whenever direct checks are needed on current stability, check natively in PowerShell:
-* **Verify System Health:** Get-Service EmberOSAgent
-* **Launch Dead Engine:** Start-Service EmberOSAgent
-* **Halt Operating Engine:** Stop-Service EmberOSAgent
-* **Reboot Runtime System:** Restart-Service EmberOSAgent
+### Local service controls
+
+Use the selected Python 3.11 interpreter. Start the foreground backend with `python -B -m emberos.service`. Check the authenticated service with `python -B -m emberos.cli status`. Press Ctrl+C in the backend terminal to stop the service.
+
+On Windows, `launch.ps1` starts the current user's backend and tray. See the [local policy guide](desktop/README.md#local-policy-and-api-access) for exact approvals and runtime credentials.
 
 ---
 
@@ -128,6 +127,6 @@ If electing to use the REPL interface, several explicit directives stand ready:
 If graphical assets refuse to render cleanly, fall back temporarily via .\emberos.bat gui.
 
 **Performance or Model Drag Experiencing Bottlenecks?**  
-Possible culprits include extended persistent conversations stacking token context lengths heavily. Utilize basic terminal resets or execute Restart-Service EmberOSAgent broadly effectively.
+Possible culprits include extended persistent conversations stacking token context lengths heavily. Stop the current user backend in its terminal. Start the backend again.
 
 ---

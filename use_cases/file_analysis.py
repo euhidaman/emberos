@@ -11,6 +11,8 @@ import zipfile
 from emberos.known_folders import user_folder
 from pathlib import Path
 
+from emberos.policy import scoped_entry
+
 logger = logging.getLogger("emberos.use_cases.file_analysis")
 
 _TEXT_EXTENSIONS = {
@@ -790,7 +792,7 @@ def batch_read_folder(folder: str, extensions: list = None,
     total_chars = 0
 
     for p in sorted(root.iterdir()):
-        if not p.is_file():
+        if not scoped_entry(p) or not p.is_file():
             continue
         if p.suffix.lower() not in filter_exts:
             skipped.append(p.name)
@@ -847,7 +849,7 @@ def folder_explain(folder: str) -> dict:
 
     try:
         for p in root.iterdir():
-            if not p.is_file():
+            if not scoped_entry(p) or not p.is_file():
                 continue
             try:
                 size = p.stat().st_size
@@ -931,7 +933,7 @@ def grep_folder(folder: str, pattern: str, extensions: list = None,
 
     # Collect candidate files sorted alphabetically for deterministic results
     candidates = sorted(
-        (p for p in root.iterdir() if p.is_file() and p.suffix.lower() in ext_set),
+        (p for p in root.iterdir() if scoped_entry(p) and p.is_file() and p.suffix.lower() in ext_set),
         key=lambda p: p.name.lower(),
     )
 

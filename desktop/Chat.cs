@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
+using System.Threading;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -34,6 +36,7 @@ internal sealed class EmberChat
     string lastReply;
     string voiceCanceledRequest;
     string voiceTaskAtStart;
+    long voiceQueryAtStart;
     string pendingVoiceCommand;
     bool voiceWriteActive;
     readonly System.Diagnostics.Stopwatch escape = new System.Diagnostics.Stopwatch();
@@ -264,6 +267,22 @@ internal sealed class EmberChat
             SetVoiceState(mode, (string)data["message"],
                 data.TryGetValue("microphone_open", out mic) && Object.Equals(mic, true));
             if (Object.Equals(data["event"], "result")) {
+                long revision = voiceQueryAtStart;
+                long voice = voiceGeneration;
+                string expected = voiceTaskAtStart;
+                string observedId = data["request_id"] as string;
+                if (revision != queryRevision || expected != (activeRequest ?? approvalRequest)
+                    || (expected != null && expected != observedId)) return;
+                var current = await TaskStatus();
+                var observed = Object.Equals(current["busy"], true) ? current :
+                    current["last_task"] as Dictionary<string,object>;
+                if (voiceProcess != process || voice != voiceGeneration || revision != queryRevision
+                    || expected != (activeRequest ?? approvalRequest)) return;
+                if (observedId == null) {
+                    if (observed != null || data["task_generation"] != null) return;
+                } else if (observed == null || !Object.Equals(observed["request_id"], observedId)
+                    || Convert.ToInt64(observed["generation"]) != Convert.ToInt64(data["task_generation"]))
+                    return;
                 object spoken;
                 ShowTranscript(data.TryGetValue("transcript", out spoken) ? spoken as string : null);
                 if (Object.Equals(data["invalidate_preview"], true)) {
@@ -273,8 +292,7 @@ internal sealed class EmberChat
                         ClearApproval();
                     }
                 }
-                if (!Object.Equals(data["intent"], "silence") &&
-                    (voiceTaskAtStart == null || voiceTaskAtStart == activeRequest)) {
+                if (!Object.Equals(data["intent"], "silence")) {
                     lastReply = (string)data["message"];
                     Find<Button>("VoiceRead").IsEnabled = !voiceCapture;
                     Find<Button>("VoiceDuplex").IsEnabled = !voiceCapture;
@@ -348,9 +366,10 @@ internal sealed class EmberChat
             if (action != "mute") StartVoice();
             if (voiceProcess == null) return;
             voiceGeneration++;
-            voiceTaskAtStart = activeRequest;
+            voiceTaskAtStart = activeRequest ?? approvalRequest;
+            voiceQueryAtStart = queryRevision;
             pendingVoiceCommand = json.Serialize(new {
-                action=action, generation=voiceGeneration, request_id=activeRequest ?? approvalRequest,
+                action=action, generation=voiceGeneration, request_id=voiceTaskAtStart,
                 text=message == null ? null : message.Substring(0, Math.Min(400, message.Length))
             });
             if (action == "listen" || action == "listen_onset")
@@ -588,13 +607,71 @@ internal sealed class EmberChat
         }
     }
 
+    sealed class LocalAccessHandler : DelegatingHandler {
+        public LocalAccessHandler() : base(new HttpClientHandler {
+            AllowAutoRedirect=false, UseProxy=false
+        }) { }
+        static string Proof(string token, string role, string nonce) {
+            using (var hmac = new HMACSHA256(Encoding.ASCII.GetBytes(token)))
+                return BitConverter.ToString(hmac.ComputeHash(Encoding.ASCII.GetBytes(
+                    role + ":" + nonce))).Replace("-", "").ToLowerInvariant();
+        }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
+                                                                     CancellationToken cancellation) {
+            Uri address = request.RequestUri;
+            if (address.Scheme != "http" || address.Host != "127.0.0.1" ||
+                !String.IsNullOrEmpty(address.UserInfo))
+                throw new InvalidOperationException("The API requires the IPv4 loopback address.");
+            string directory = Environment.GetEnvironmentVariable("EMBEROS_RUNTIME_DIR");
+            if (String.IsNullOrEmpty(directory))
+                directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                         "EmberOS", "runtime");
+            string path = Path.Combine(directory, "api-" + address.Port + ".token");
+            byte[] encrypted;
+            using (var input = File.OpenRead(path)) {
+                if (input.Length > 4096) throw new InvalidDataException("Invalid local API credential.");
+                using (var buffer = new MemoryStream()) {
+                    input.CopyTo(buffer);
+                    encrypted = buffer.ToArray();
+                }
+            }
+            string token = Encoding.ASCII.GetString(ProtectedData.Unprotect(
+                encrypted, null, DataProtectionScope.CurrentUser));
+            if (!System.Text.RegularExpressions.Regex.IsMatch(token, "^[a-f0-9]{64}$"))
+                throw new InvalidDataException("Invalid local API credential.");
+            byte[] random = new byte[32];
+            using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(random);
+            string nonce = BitConverter.ToString(random).Replace("-", "").ToLowerInvariant();
+            using (var challenge = new HttpRequestMessage(HttpMethod.Get, new Uri(address, "/health"))) {
+                challenge.Headers.Add("X-Ember-Nonce", nonce);
+                challenge.Headers.Add("X-Ember-Proof", Proof(token, "client", nonce));
+                using (var timer = CancellationTokenSource.CreateLinkedTokenSource(cancellation)) {
+                    timer.CancelAfter(2000);
+                    using (var response = await base.SendAsync(challenge, timer.Token).ConfigureAwait(false)) {
+                        IEnumerable<string> proofs;
+                        if (!response.IsSuccessStatusCode ||
+                            !response.Headers.TryGetValues("X-Ember-Proof", out proofs) ||
+                            proofs.SingleOrDefault() != Proof(token, "server", nonce))
+                            throw new InvalidOperationException("The local listener did not prove its identity.");
+                        await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+            request.Headers.ExpectContinue = false;
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            return await base.SendAsync(request, cancellation).ConfigureAwait(false);
+        }
+    }
+
     [STAThread]
-    public static void Main() {
+    public static void Main(string[] args) {
         try {
             var config=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText("config/default.json"));
             object port;
-            var address=new UriBuilder("http","127.0.0.1",config.TryGetValue("agent_api_port",out port) ? Convert.ToInt32(port) : 8766);
-            using (var client=new HttpClient(new HttpClientHandler { AllowAutoRedirect=false, UseProxy=false })) {
+            int apiPort = args.Length == 1 ? Int32.Parse(args[0]) :
+                (config.TryGetValue("agent_api_port",out port) ? Convert.ToInt32(port) : 8766);
+            var address=new UriBuilder("http","127.0.0.1",apiPort);
+            using (var client=new HttpClient(new LocalAccessHandler())) {
                 client.BaseAddress=address.Uri;
                 client.Timeout=System.Threading.Timeout.InfiniteTimeSpan;
                 var app=new Application();

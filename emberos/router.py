@@ -61,7 +61,7 @@ _SYSTEM = (
     "You are an intent classifier for a desktop AI assistant. "
     "Given the tool list and a user query, output ONLY the tool name. "
     "If two tools are needed in order, output both separated by ->. "
-    "No explanation. No extra words. Just the tool name(s)."
+    "Output none if no tool fits. No explanation or extra words."
 )
 
 _PROMPT = """\
@@ -99,11 +99,21 @@ def route(query: str, llm_client) -> dict:
         }
     Returns {"tool": None, "chain": None} on any failure.
     """
-    import re
-
-    prompt = _PROMPT.format(manifest=TOOL_MANIFEST, query=query)
+    import os
+    from emberos.policy import relevant_names
+    descriptions = dict(line.split(":", 1) for line in TOOL_MANIFEST.splitlines())
+    if os.name != "nt":
+        for name in ("volume_up", "volume_down", "mute", "dark_mode", "brightness_up",
+                     "brightness_down", "lock", "sleep", "shutdown", "restart",
+                     "window_list", "window_minimize", "window_focus"):
+            descriptions.pop(name, None)
+    selected = relevant_names(query, descriptions)
+    if not selected:
+        return {"tool": None, "chain": None}
+    manifest = "\n".join(f"{name}:{descriptions[name]}" for name in selected)
+    prompt = _PROMPT.format(manifest=manifest, query=query)
     try:
-        raw = llm_client.chat(
+        raw = llm_client.complete(
             [
                 {"role": "system", "content": _SYSTEM},
                 {"role": "user",   "content": prompt},
@@ -113,26 +123,9 @@ def route(query: str, llm_client) -> dict:
     except Exception:
         return {"tool": None, "chain": None}
 
-    # Normalise: lowercase, collapse whitespace, strip punctuation at edges
-    cleaned = raw.lower().strip(" .,;:\n")
-
-    # Keep only first line (model sometimes emits follow-up lines)
-    first_line = cleaned.splitlines()[0] if cleaned else ""
-
-    # Replace spaces within a tool name attempt (e.g. "list tasks" -> "list_tasks")
-    # but keep "->" separators intact
-    parts_raw = [p.strip() for p in first_line.split("->")]
-    parts = [re.sub(r"\s+", "_", re.sub(r"[^\w\s]", "", p)) for p in parts_raw if p.strip()]
-
-    if not parts:
+    if raw == "none":
         return {"tool": None, "chain": None}
-
-    # Validate against known tool names; reject hallucinated names
-    valid_parts = [p for p in parts if p in _VALID_TOOLS]
-    if not valid_parts:
-        return {"tool": None, "chain": None}
-
-    if len(valid_parts) == 1:
-        return {"tool": valid_parts[0], "chain": None}
-
-    return {"tool": valid_parts[0], "chain": valid_parts}
+    parts = [part.strip() for part in raw.split("->")]
+    if not 1 <= len(parts) <= 2 or any(part not in selected for part in parts):
+        return {"tool": None, "chain": None, "invalid": True}
+    return {"tool": parts[0], "chain": parts if len(parts) == 2 else None}

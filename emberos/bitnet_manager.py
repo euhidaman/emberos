@@ -38,6 +38,8 @@ class BitNetManager:
     """Manages the BitNet llama-server process."""
 
     def __init__(self, config: Config):
+        if config.server_host not in ("127.0.0.1", "localhost"):
+            raise ValueError("Local inference requires the IPv4 loopback address.")
         self.config = config
         self._proc: Optional[subprocess.Popen] = None
         self._server_port: int = config.server_port
@@ -73,41 +75,18 @@ class BitNetManager:
 
     def _launch(self) -> Optional[subprocess.Popen]:
         """Start the BitNet inference server as a subprocess."""
-        # If a server is already answering on the configured port, reuse it
-        _sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            _already_up = _sock.connect_ex((self.config.server_host, self.config.server_port)) == 0
-        finally:
-            _sock.close()
-        if _already_up:
-            import requests as _req
-            try:
-                r = _req.get(
-                    f"http://{self.config.server_host}:{self.config.server_port}/health",
-                    timeout=3,
-                )
-                if r.status_code == 200:
-                    logger.info(
-                        "BitNet server already running on port %d — reusing",
-                        self.config.server_port,
-                    )
-                    self._server_port = self.config.server_port
-                    return None  # type: ignore[return-value]
-            except Exception:
-                pass  # Not a live BitNet; fall through to normal startup
-
         binary = self.server_binary
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise FileNotFoundError(f"BitNet server binary not found at {binary}")
-
         model_path = self.config.abs_model_path
         if not model_path.exists():
             raise FileNotFoundError(f"Model not found at {model_path}")
 
+        # Do not send private requests to a runtime owned by another process.
         # Find a free port, never use the agent API port
         try:
             self._server_port = _find_free_port(
-                self.config.server_host,
+                "127.0.0.1",
                 self.config.server_port,
                 exclude_ports=(self.config.agent_api_port,),
             )
@@ -122,7 +101,7 @@ class BitNetManager:
         cmd = [
             str(binary),
             "--model", str(model_path),
-            "--host", self.config.server_host,
+            "--host", "127.0.0.1",
             "--port", str(self._server_port),
             "--ctx-size", str(self.config.context_size),
             "--threads", str(self.config.threads),
@@ -162,7 +141,7 @@ class BitNetManager:
     def _wait(self, timeout: int) -> bool:
         import requests
 
-        url = f"http://{self.config.server_host}:{self._server_port}/health"
+        url = f"http://127.0.0.1:{self._server_port}/health"
         deadline = time.time() + timeout
         delay = 2.0
 
@@ -173,7 +152,9 @@ class BitNetManager:
                 return False
 
             try:
-                resp = requests.get(url, timeout=5)
+                with requests.Session() as session:
+                    session.trust_env = False
+                    resp = session.get(url, timeout=5, allow_redirects=False)
                 if resp.status_code == 200:
                     logger.info("BitNet server is ready on port %d", self._server_port)
                     return True

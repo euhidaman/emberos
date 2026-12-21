@@ -8,9 +8,9 @@ In an existing working installation, double-click **desktop\install-shortcuts.cm
 
 The installer uses the Windows .NET Framework compiler through **desktop\launch.cmd /build-only**, including the original WPF resources and explicit C# 5 language mode. The project file also supports developer SDK builds. An SDK is optional.
 
-The icon uses the local agent API if already ready. It waits for a starting Windows service or standalone backend. Otherwise it starts **env\python-embed\python.exe** as the signed-in user, without a console. A connection timeout is checked against the local TCP listener table before it is treated as an occupied port. The launcher uses the Windows mutex API through ctypes, not pywin32. It does not elevate, start, stop, or change the Windows service. Leave an already-running startup to finish before opening another backend manually. The service and manual commands do not participate in the icon's lock.
+The icon verifies the local agent API if it is ready. It waits for a backend that is in its startup period. Otherwise it starts **env\python-embed\python.exe** as the signed-in user, without a console. A connection timeout is checked against the local TCP listener table before it is treated as an occupied port. The launcher uses the Windows mutex API through ctypes, not pywin32. It does not elevate, start, stop, or change the Windows service. Leave an already-running startup to finish before opening another backend manually. The service and manual commands do not participate in the icon's lock.
 
-**Closing chat leaves the backend running**, including one launched by the icon. A small message explains this after the WPF window closes. This avoids interrupting file operations and makes reopening faster. The backend continues to use memory. For a persistent managed installation, the existing Windows service provides service lifecycle controls, but registration normally requires an administrator and its user profile can differ from Explorer. The shortcut is for an interactive single-user demo. Do not run the chat as administrator.
+**Closing chat leaves the backend running**, including one launched by the icon. A small message explains this after the WPF window closes. This avoids interrupting file operations and makes reopening faster. The backend continues to use memory. Use the backend under the signed-in Windows account. A managed Windows service requires the same account and a loaded user profile. System service accounts cannot provide the interactive user API. Use the foreground service or the shortcut for routine use.
 
 Launcher diagnostics, including the first port probe and the exact Python executable used to spawn the backend, are in **%LOCALAPPDATA%\EmberOS\logs\launcher.log**. Backend startup output is in **%LOCALAPPDATA%\EmberOS\logs\backend-startup.log**. Service and model logs remain under **logs** in the project. The manual Windows test procedure is in WINDOWS-VERIFY.md.
 
@@ -189,10 +189,72 @@ Repeat these checks on each OS.
 
 Use actual monotonic timestamps and authorized audio for latency measurements. Report the speech onset to pause time, detection to silence time, and spoken Stop to acknowledgement time separately. The initial goals are 150 ms to pause and 30 ms to silence.
 
+## Local policy and API access
+
+The service uses IPv4 loopback. An unauthenticated `GET /health` returns only `{"status": "ok"}`. All other API routes require the current user's credential. Clients check the listener proof before they send credentials or queries. The service rejects browser origins and non-loopback Host headers.
+
+The service stores a new credential for each listener. The current OS account is the principal for the API. Other applications under that account can use the credential. The service removes the credential file during a normal shutdown.
+
+| Platform | Runtime directory |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%/EmberOS/runtime` |
+| macOS | `~/Library/Application Support/EmberOS/runtime` |
+| Linux | `$XDG_RUNTIME_DIR/emberos` if available, or `~/.local/state/emberos/runtime` |
+
+An explicit `EMBEROS_RUNTIME_DIR` selects a user-owned directory. Use the same value for each client and the service. DPAPI protects the Windows credential. On POSIX systems, the directory must have mode 0700 and the credential file must have mode 0600.
+
+The action policy checks the actual registry and manifest. Each JSON proposal must contain the tool name and its arguments. A model reply cannot approve its own proposal. A destructive, privileged, or external action requires a single-use preview with a 300-second deadline.
+
+Each registry permit identifies one job and its generation. The pending preview identifies its original job. After the user approves the preview, the service issues permits for the approval request. A file preview identifies the selected paths and their observed state. The policy rejects a changed target, a canceled preview, or a replayed approval. For a task removal, the preview lists the exact task IDs. A later task cannot enter that removal plan.
+
+Model text cannot run a shell. Native termination by process name and window closure require a future native identity adapter. Windows-only native tools report an unavailable capability on other systems. The service performs no passive desktop or clipboard observation at startup.
+
+The previous `confirm_destructive` configuration remains readable. The required approval policy applies to all values of that setting.
+
+### Local policy smoke checks
+
+Use a disposable copy of the project. Use the current user's installed Python 3.11 interpreter. Set no model paths to live packs.
+
+**Windows**
+
+```powershell
+& .\env\python-embed\python.exe -B -m unittest discover -s tests -p test_policy.py -v
+& .\env\python-embed\python.exe -B -m emberos.service
+```
+
+Use a second terminal to run `desktop\launch.cmd` or the CLI query command. Check the DPAPI credential for the signed-in user.
+
+**macOS and Linux**
+
+```sh
+env/venv/bin/python -B -m unittest discover -s tests -p test_policy.py -v
+env/venv/bin/python -B -m emberos.service
+```
+
+Use a second terminal to run the portable client or the CLI query command. Check the private runtime directory and file permissions.
+
+Repeat these checks on each OS.
+
+1. Request a directory list for the disposable copy.
+2. Request an exact move or delete preview.
+3. Inspect the target paths.
+4. Cancel the preview.
+5. Check that all original bytes match.
+6. Request a new preview.
+7. Approve the new preview.
+8. Request Undo.
+9. Compare the restored bytes.
+10. Check Stop and status during an active task.
+11. Repeat the startup with no model pack.
+
+The automated policy suite uses actual loopback services and copies of project files. It checks denied requests, listener identity, malformed proposals, expiry, concurrent approval, and file recovery.
+
 ### Evidence and gaps
 
 | Capability | Windows | macOS | Linux |
 | --- | --- | --- | --- |
+| Current-user API and listener proof | DPAPI and WPF native checks pending | Native check pending | Real loopback and POSIX permission checks passed |
+| Direct, manifest, and JSON policy | Native check pending | Native check pending | Real direct and registry dispatch passed. Manifest handler selection passed without a live model. |
 | Shared task control and preview cancellation | Native test pending | Native test pending | Real loopback checks passed |
 | File recovery | Native test pending | Native test pending | Restored project file bytes matched |
 | Voice process and absent packs | Native test pending | Native test pending | Actual Python process and CLI checks passed |
@@ -227,4 +289,55 @@ A separate process check used the same CPU and address-space limits. The process
 
 Speech onset to pause, detection to acoustic silence, and spoken Stop acknowledgement have no measurements. The source size excludes installed Python and native libraries. Full installation size, model memory, and native device behavior remain unverified. The 2-core and 4 GiB limits are engineering targets for the complete assistant.
 
-The shared platform module selects the current Python interpreter on macOS and Linux. It selects an installed Windows runtime when available. The audio process uses the interpreter of its Python client. The service has a foreground entry point on all three systems. The inference manager selects the native server executable for the current OS. Windows service registration requires Windows and pywin32. The service imports those native APIs only on Windows. The task engine uses cooperative action boundaries. Atomic effect admission across all platform actions and native input release require later verification. Per-user API access checks, broader platform actions, and complete native packaging remain dependencies for later phases.
+The shared platform module selects the current Python interpreter on macOS and Linux. It selects an installed Windows runtime when available. The audio process uses the interpreter of its Python client. The service has a foreground entry point on all three systems. The inference manager selects the native server executable for the current OS. Windows service registration requires Windows and pywin32. The service imports those native APIs only on Windows. The task engine uses cooperative action boundaries. Atomic effect admission across all platform actions and native input release require later verification. Broader native actions and complete native packaging remain dependencies for later phases.
+
+
+### Phase 04 native Linux observations
+
+The native policy check used Python 3.11.4 on Linux x86-64 with kernel `5.14.0-741.37.1.el9_9.0.1.x86_64`. The service had CPU affinity for two cores and a 4 GiB address-space limit. The interpreter had requests, Click, and Rich. It had no psutil, prompt-toolkit, or Tk.
+
+A constrained run of 94 tests passed before the final compatibility changes. A separate process used the normal service and CLI entry points. No model packs or native audio or desktop devices were in use.
+
+| Measurement | Observation |
+| --- | --- |
+| Startup to authenticated status | 227.91 ms |
+| Initial resident memory | 42,556 KiB |
+| Idle CPU over 2.0 s | 0 ticks |
+| Owned model child processes | 0 |
+| Discard preview acknowledgement | 0.50 ms |
+| Actual approval expiry check | 300.103 s, HTTP 409 |
+| Peak resident memory after expiry | 44,564 KiB |
+| Copied source and runtime files | 888,725 bytes |
+
+The disk value includes the disposable source, test logs, and service data. It excludes installed dependencies and model packs. The service exited with code 0. The credential file was absent after shutdown. The protected file retained its original bytes after the expired approval.
+
+Native Windows and macOS execution, desktop permission prompts, live model classification, accelerator fallback, ARM64, and acoustic performance remain unverified. Native input release and atomic filesystem effect admission remain later dependencies. The policy protects the API within the current user account. The model runtime requires its own access isolation in phase 06.
+
+
+The policy suite before the compatibility repair passed 96 tests in each of three runs. It preserves the 76 earlier checks and adds 20 policy checks. Two runs used the two-core and 4 GiB limits. The runs used hash seeds 17, 31, and 83. The time zones were UTC, America/Toronto, and Europe/Paris. The last run used reverse test order and a 1 ms Python thread switch interval.
+
+A final constrained standalone check reached authenticated status in 246.96 ms. The normal CLI directory query passed. The service exited with code 0 and removed its credential.
+
+The reviewed edge-case runs measured text Stop acknowledgement at 1.41 ms, 0.57 ms, and 0.61 ms. These observations give no acoustic latency measurement. Python syntax and desktop XML checks passed. The Linux host has no WPF, Mono, .NET SDK, or PowerShell compiler.
+
+### Phase 04 compatibility repair
+
+The host CPU check requires the constant loopback health response. The repair permits this response without a credential. The service still requires credentials for task status, queries, approvals, and controls. An unrelated registry job could use an approval for an earlier job. The repair binds each registry permit to its exact job and generation.
+
+All 98 tests passed in each of four runs with zero skips. The suite includes the 76 prior regression checks and 22 policy checks. The older fixture tests remain separate from the real policy evidence. Three runs used two CPU cores and a 4 GiB address-space limit. They used different hash seeds, time zones, test orders, and thread switch intervals. Python syntax and desktop XML checks passed.
+
+The host CPU check passed without changes to its script. It used Python 3.11.4 on Linux x86-64 and kernel `5.14.0-741.37.1.el9_9.0.1.x86_64`. The configuration selected one inference thread and zero GPU layers. The check restored five copied project files and compared their original bytes. The total check took 451.09 ms, with peak resident memory of 35,328 KiB.
+
+A separate constrained process check used the normal service and CLI commands in a disposable copy. The service had no model packs. The CLI directory query passed. A file deletion required approval, a replay returned HTTP 409, and Undo restored the original file. All five project files matched their original bytes.
+
+| Measurement | Observation |
+| --- | --- |
+| Startup to authenticated status | 254.08 ms |
+| Initial resident memory | 42,736 KiB |
+| Idle CPU over 2.0 s | 0 ticks at 100 ticks/s |
+| Owned model child processes | 0 |
+| Peak resident memory | 45,756 KiB |
+| Copied project and runtime files | 1,018,274 bytes |
+| Text Stop acknowledgement across four suite runs | 0.55–1.13 ms |
+
+The process exited with code 0 and removed its API credential. The disk measurement excludes installed dependencies and model packs. The native Windows and macOS checks remain unverified. ARM64, GPU fallback, acoustic latency, live model execution, and native desktop permissions remain unverified. The 2-core and 4 GiB resource limits remain engineering targets.

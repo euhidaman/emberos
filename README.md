@@ -15,41 +15,60 @@ Windows, macOS, and Linux are product targets. The assistant must work on a CPU-
 
 The optional voice process has push-to-talk, speech-onset pause, local speech output, and an echo cancellation adapter. The desktop clients show the microphone state and recognized speech. See the [desktop guide](desktop/README.md#optional-local-voice) for local voice packs, portable entry points, native smoke tests, and current evidence. The native desktop and audio checks remain incomplete.
 
+## Local access and approvals
+
+Start the service under your user account. The loopback health check returns a fixed liveness response. All other API routes require the current user's credential. The clients verify the local listener before they send a credential or a query.
+
+The service binds to IPv4 loopback. The API credential changes each time the service starts. On Windows, DPAPI protects the credential for the current user. On macOS and Linux, the runtime directory and credential file have user-only permissions.
+
+The service uses one action policy for direct requests, manifest intents, and JSON tool proposals. The policy checks tool names, arguments, and resolved targets. Destructive, privileged, or external actions require an exact preview and approval. A preview expires after 300 seconds. The old confirmation cannot authorize a different plan. A model can propose actions only. Arbitrary shell commands are prohibited.
+
+The CLI and desktop clients retain Stop independently of the model. File moves and deletes use the recovery journal. See the [policy smoke checks and evidence](desktop/README.md#local-policy-and-api-access).
+
 ## ✨ Key Features
 
-- **🔒 100% Local Privacy:** Everything runs on your hardware. Data is never sent to the cloud.
+- **Local inference:** The assistant uses a local runtime. A browser request requires approval.
 - **⚡ Super-efficient Runtime:** Built alongside `llama.cpp` and `bitnet.cpp` loading tools to execute small footprint models like the 1.58-bit model configurations.
-- **💻 Native Windows Integration:** Deeply integrated intelligently with PowerShell to execute and trace system commands reliably.
-- **🛡️ Safeties & Auto-Rollbacks:** Features built-in auto-snapshots prior to any destructive operation. Delete the wrong files? Just ask EmberOS to roll it back.
+- **Desktop integration:** The policy checks native capabilities before dispatch. Platform verification continues.
+- **File recovery:** Use Undo to restore journaled file moves or deletes.
 - **🧠 Continuous Memory:** Keep track of personal facts and persistent preferences spanning throughout conversational sessions via native snapshot storage.
 - **🎨 Rich Multi-Modal Interface:** Utilize either the robust native terminal REPL or the convenient desktop GUI.
 
 ## 🚀 Quick Start
 
 ### Prerequisites
-- Windows 10 or Windows 11
-- Git
-- PowerShell 5.1+
-- (Optional) NVIDIA/AMD GPU for hardware-accelerated model running.
 
-### 1. Installation
-Clone the codebase to your desired desktop environment:
-```powershell
-git clone https://github.com/euhidaman/EmberOS-Windows.git
-cd EmberOS-Windows
+Use Python 3.11 on Windows, macOS, or Linux. Install the CPU dependencies from an authorized offline wheel directory. Use Tk for the portable desktop. WPF remains available on Windows.
+
+### Install the local dependencies
+
+On macOS or Linux, create a local Python environment.
+
+```sh
+python3.11 -m venv env/venv
+env/venv/bin/python -m pip install --no-index --find-links "$EMBEROS_WHEELS" requests click rich prompt-toolkit psutil
 ```
 
-### 2. Environment Setup
-Initialize the embeddable Python execution environment and download requisite dependencies natively:
-```powershell
-.\setup.ps1
+On Windows, use the existing EmberOS installation or a Python 3.11 environment. Install the same dependencies from local wheels. See the [desktop guide](desktop/README.md#local-packs) for speech dependencies.
+
+### Start the local service
+
+Use the selected Python interpreter in the project directory.
+
+```sh
+python -B -m emberos.service
 ```
 
-### 3. Launching EmberOS
-To boot EmberOS into proper background-service mode and open the system tray functionality:
-```powershell
-.\launch.ps1
+Open a second terminal. Submit a direct query or start the portable client.
+
+```sh
+python -B -m emberos.cli query "list tasks"
+python -B -m emberos.gui
 ```
+
+On Windows, run `desktop\launch.cmd` for WPF after the service starts. Use `launch.ps1` for the per-user tray.
+
+No model pack is necessary for direct file and task commands. Use the CPU defaults. Check the [capability table](desktop/README.md#evidence-and-gaps) for native gaps.
 
 ## 🎮 Interfaces
 
@@ -77,15 +96,15 @@ EmberOS fundamentally responds to practical, every-day scenarios:
 - *"Find all PDFs in my Downloads folder"*
 - *"Organize my desktop by creating folders for Images and Documents"*
 - *"How much memory is currently available globally?"*
-- *"Remember that my Wi-Fi password is 'GuestNetwork2024'"*
+- *"Remember to review README.md"*
 - *"Launch Spotify and open Chrome"*
 
 ## 📖 External Documentation
 - Read the **[User Guide](USER_GUIDE.md)** for exhaustive details on CLI features, troubleshooting, and architectural flows.
 
 ## 🏗️ Core Architecture
-- **EmberOS Service** (`EmberOSAgent`): Maintains a background event loop and model runner context.
-- **CLI/GUI Clients**: Acts purely as front-end channels to issue instructions to the underlying Windows process.
+- **EmberOS service:** Maintains task state and the local model runtime under the current user account.
+- **CLI/GUI Clients**: Use the authenticated local API on each supported platform.
 - **Memory File Systems**: Resides natively inside `data\vectors` and basic snapshots inside `data\backups\`.
 
 ---

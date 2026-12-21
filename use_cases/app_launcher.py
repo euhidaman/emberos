@@ -3,6 +3,8 @@
 import logging
 import os
 import subprocess
+import sys
+import shutil
 from pathlib import Path
 
 from emberos.config import ROOT_DIR
@@ -126,8 +128,18 @@ def open_file_with_default_app(path: str) -> str:
     p = Path(path)
     if not p.exists():
         return f"File not found: {path}"
-    os.startfile(str(p))
-    return f"Opening {p.name}..."
+    try:
+        if os.name == "nt":
+            os.startfile(str(p))
+        else:
+            command = shutil.which("open" if sys.platform == "darwin" else "xdg-open")
+            if not command:
+                return "The local desktop file opener is unavailable."
+            subprocess.Popen([command, str(p)], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        return f"Requested file open: {p}"
+    except OSError as exc:
+        return f"Could not open the file: {exc}"
 
 
 def launch_app_from_path(path: str) -> str:

@@ -32,10 +32,8 @@ class Config:
     temperature: float = 0.7
     max_tokens: int = 512
     system_prompt: str = (
-        "You are EmberOS, an AI agent layer running on this computer. "
-        "You can observe system context (active window, clipboard), execute tools, "
-        "manage files, run shell commands, and assist the user with any task. "
-        "Be concise, practical, and proactive."
+        "You are EmberOS, a local assistant. Propose actions only through listed tools. "
+        "The user controls permissions and approvals."
     )
     memory_db_path: str = "data/ember.db"
     vector_store_path: str = "data/vectors"

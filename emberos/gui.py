@@ -20,6 +20,7 @@ try:
 except ImportError:
     psutil = None
 import requests
+from emberos.local_access import api_base, api_get, api_post
 
 from emberos.voice import LocalTaskClient
 from emberos.voice_client import VoiceProcess
@@ -70,15 +71,7 @@ THEMES = {
 
 
 def _load_api_base() -> str:
-    try:
-        cfg_path = ROOT_DIR / "config" / "default.json"
-        if cfg_path.exists():
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return f"http://{data.get('server_host', '127.0.0.1')}:{data.get('agent_api_port', 8766)}"
-    except Exception:
-        pass
-    return "http://127.0.0.1:8766"
+    return api_base()
 
 
 def _load_config_value(key, default=None):
@@ -119,11 +112,13 @@ class EmberGUI:
         self.last_escape = None
         self.voice_process = None
         self.voice_events = queue.SimpleQueue()
+        self.voice_result_checks = queue.SimpleQueue()
         self.voice_generation = 0
         self.voice_mode = "idle"
         self.voice_microphone_open = False
         self.voice_release_failed = False
         self.voice_task_at_start = None
+        self.voice_query_at_start = 0
         self.last_reply = None
         self.has_snapshots = False
         self.memory_count = "?"
@@ -307,7 +302,7 @@ class EmberGUI:
         right_btns = tk.Frame(btn_row)
         right_btns.pack(side=tk.RIGHT)
 
-        self.execute_btn = tk.Button(right_btns, text="Execute", bd=0,
+        self.execute_btn = tk.Button(right_btns, text="Tool JSON", bd=0,
                                      command=self._on_execute)
         self.execute_btn.pack(side=tk.LEFT, padx=2)
 
@@ -572,12 +567,13 @@ class EmberGUI:
         text = self._get_input_text()
         if not text:
             return
-        if not messagebox.askyesno("Execute Command", f"Run directly: {text}?"):
+        if not text.lstrip().startswith(("{", "[")):
+            messagebox.showinfo("Tool JSON", "Enter a registered tool in JSON format.")
             return
         ts = datetime.now().strftime("%H:%M")
         self._append_chat(f"[{ts}] You (execute): {text}", "user")
         self.input_box.delete("1.0", tk.END)
-        payload = {"input": f'{{"tool": "run_shell", "params": {{"cmd": "{text}"}}}}'}
+        payload = {"input": text}
         self._start_query(payload)
 
     def _start_query(self, payload):
@@ -603,7 +599,7 @@ class EmberGUI:
     def _do_query(self, payload: dict):
         data = {}
         try:
-            resp = requests.post(
+            resp = api_post(
                 f"{self.api_base}/query",
                 json=payload, timeout=300,
             )
@@ -660,7 +656,7 @@ class EmberGUI:
 
     def _task_client(self):
         address = urlsplit(self.api_base)
-        if address.hostname not in ("127.0.0.1", "localhost") or address.port is None:
+        if address.hostname != "127.0.0.1" or address.port is None:
             raise RuntimeError("Voice and task controls require the local loopback service.")
         return LocalTaskClient(address.port)
 
@@ -803,9 +799,10 @@ class EmberGUI:
             if self.voice_process is None:
                 return
             self.voice_generation += 1
-            self.voice_task_at_start = self.active_request
+            self.voice_task_at_start = self.active_request or self.approval_request
+            self.voice_query_at_start = self.query_revision
             command = {"action": action, "generation": self.voice_generation,
-                       "request_id": self.active_request or self.approval_request,
+                       "request_id": self.voice_task_at_start,
                        "text": message[:400] if message else None}
             mode, status = {
                 "listen": ("capture", "Prepare microphone. Wait for the prompt."),
@@ -835,7 +832,7 @@ class EmberGUI:
             try:
                 process, event = self.voice_events.get_nowait()
             except queue.Empty:
-                return
+                break
             if process is not self.voice_process:
                 continue
             if event is None:
@@ -856,23 +853,55 @@ class EmberGUI:
             self._set_voice_state(event["mode"], event["message"],
                                   event.get("microphone_open") is True)
             if event.get("event") == "result":
-                self._show_transcript(event.get("transcript") or "")
-                if event.get("invalidate_preview"):
-                    self._invalidate_preview(event.get("request_id"))
-                if (event.get("intent") != "silence" and
-                        (self.voice_task_at_start is None or self.voice_task_at_start == self.active_request)):
-                    self.last_reply = event["message"]
-                draft = event.get("draft")
-                if draft:
-                    if not self._get_input_text():
-                        self._placeholder_active = False
-                        self.input_box.delete("1.0", tk.END)
-                        self.input_box.insert("1.0", draft)
-                        self.input_box.configure(fg=self.theme["input_text"])
-                        self.input_box.focus_set()
-                    else:
-                        self.voice_status.configure(text="The message box has text. Clear it before you dictate again.")
-                self._update_action_buttons()
+                expected = self.voice_task_at_start
+                revision = self.voice_query_at_start
+                if (revision != self.query_revision
+                        or expected != (self.active_request or self.approval_request)
+                        or (expected is not None and event.get("request_id") != expected)):
+                    continue
+                threading.Thread(target=self._check_voice_result,
+                                 args=(process, event, expected, revision), daemon=True).start()
+
+        while True:
+            try:
+                process, event, expected, revision = self.voice_result_checks.get_nowait()
+            except queue.Empty:
+                break
+            if (process is not self.voice_process or event["generation"] != self.voice_generation
+                    or revision != self.query_revision
+                    or expected != (self.active_request or self.approval_request)):
+                continue
+            self._show_transcript(event.get("transcript") or "")
+            if event.get("invalidate_preview"):
+                self._invalidate_preview(event.get("request_id"))
+            if event.get("intent") != "silence":
+                self.last_reply = event["message"]
+            draft = event.get("draft")
+            if draft:
+                if not self._get_input_text():
+                    self._placeholder_active = False
+                    self.input_box.delete("1.0", tk.END)
+                    self.input_box.insert("1.0", draft)
+                    self.input_box.configure(fg=self.theme["input_text"])
+                    self.input_box.focus_set()
+                else:
+                    self.voice_status.configure(text="The message box has text. Clear it before you dictate again.")
+            self._update_action_buttons()
+
+    def _check_voice_result(self, process, event, expected, revision):
+        try:
+            task = self._task_client().status()
+            target = task if task["busy"] else task["last_task"]
+            if target is None:
+                matches = event.get("request_id") is None and event.get("task_generation") is None
+            else:
+                matches = (target["request_id"] == event.get("request_id")
+                           and type(event.get("task_generation")) is int
+                           and target["generation"] == event["task_generation"])
+            if matches:
+                self.voice_result_checks.put((process, event, expected, revision))
+        except (OSError, ValueError, RuntimeError):
+            pass
 
     def _close_voice(self):
         process = self.voice_process
@@ -932,7 +961,7 @@ class EmberGUI:
 
         def fetch():
             try:
-                response = requests.get(f"{self.api_base}/status", timeout=2)
+                response = api_get(f"{self.api_base}/status", timeout=2)
                 if response.ok:
                     task = response.json()
                     if isinstance(task, dict):

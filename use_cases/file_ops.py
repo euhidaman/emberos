@@ -9,6 +9,8 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 
+from emberos.policy import scoped_files
+
 logger = logging.getLogger("emberos.use_cases.file_ops")
 
 _TEXT_EXTENSIONS = {
@@ -76,7 +78,7 @@ def find_files(query: str, search_root: str = None, file_type: str = None,
     results = []
     query_lower = query.lower()
     try:
-        for p in root.rglob("*"):
+        for p in scoped_files(root):
             if len(results) >= 50:
                 break
             if not p.is_file():
@@ -157,6 +159,9 @@ def copy_file(src: str, dst: str) -> str:
     if not s.exists():
         return f"Source not found: {src}"
     if s.is_dir():
+        # Complete the scope check before the first destination write.
+        for _ in scoped_files(s, strict=True):
+            pass
         shutil.copytree(str(s), dst)
     else:
         Path(dst).parent.mkdir(parents=True, exist_ok=True)
@@ -449,6 +454,7 @@ def _plan_groups(root, groups):
                 move = {
                     "source": str(source), "destination": str(destination),
                     "size": info.st_size, "mtime_ns": info.st_mtime_ns,
+                    "device": info.st_dev, "inode": info.st_ino, "ctime_ns": info.st_ctime_ns,
                 }
                 _validate_move(root, move)
                 destinations.add(destination)
@@ -471,7 +477,9 @@ def _validate_move(root: Path, move: dict) -> None:
         raise ValueError("A planned path is outside the selected folder or redirected.")
     info = source.stat()
     if (not source.is_file() or info.st_size != move["size"]
-            or info.st_mtime_ns != move["mtime_ns"]):
+            or info.st_mtime_ns != move["mtime_ns"]
+            or ("inode" in move and (info.st_ino, info.st_dev, info.st_ctime_ns)
+                != (move["inode"], move["device"], move["ctime_ns"]))):
         raise ValueError(f"Source changed: {source}")
     if destination.parent.exists() and not destination.parent.is_dir():
         raise ValueError(f"Destination folder unavailable: {destination.parent}")
@@ -567,10 +575,14 @@ def compress_to_zip(sources: list[str], dst: str = None) -> str:
         out = first.parent / f"{first.stem}_archive.zip"
 
     try:
+        for source in paths:
+            if source.is_dir():
+                for _ in scoped_files(source, strict=True):
+                    pass
         with zipfile.ZipFile(str(out), "w", zipfile.ZIP_DEFLATED) as zf:
             for p in paths:
                 if p.is_dir():
-                    for f in p.rglob("*"):
+                    for f in scoped_files(p, strict=True):
                         if f.is_file():
                             zf.write(str(f), f.relative_to(p.parent))
                 else:
@@ -639,7 +651,7 @@ def find_large_files(root: str = None, min_mb: float = 100,
     min_bytes = int(min_mb * 1024 * 1024)
     results = []
     try:
-        for p in search_root.rglob("*"):
+        for p in scoped_files(search_root):
             if not p.is_file():
                 continue
             try:
@@ -664,7 +676,7 @@ def find_old_files(root: str = None, older_than_days: int = 365,
     cutoff = datetime.now().timestamp() - (older_than_days * 86400)
     results = []
     try:
-        for p in search_root.rglob("*"):
+        for p in scoped_files(search_root):
             if not p.is_file():
                 continue
             try:
@@ -691,17 +703,12 @@ def find_duplicate_files(root: str = None, limit: int = 50) -> dict:
     hashes = {}
     sizes = {}
     count = 0
-    for directory, _, names in os.walk(search_root):
-        for name in names:
-            path = Path(directory) / name
-            try:
-                if path.is_file():
-                    by_size.setdefault(path.stat().st_size, []).append(path)
-                    count += 1
-            except OSError:
-                continue
-            if count >= 2000:
-                break
+    for path in scoped_files(search_root):
+        try:
+            by_size.setdefault(path.stat().st_size, []).append(path)
+            count += 1
+        except OSError:
+            continue
         if count >= 2000:
             break
     for size, paths in by_size.items():

@@ -407,11 +407,7 @@ Write-Host "  Config updated."
 New-Item -ItemType Directory -Force -Path "$ROOT\logs" | Out-Null
 New-Item -ItemType Directory -Force -Path "$ROOT\data"  | Out-Null
 
-Write-Host "  Registering Windows Service..."
-$verb = 'install'
-if (Get-Service EmberOSAgent -ErrorAction SilentlyContinue) { $verb = 'update' }
-Invoke-EmberNative $venvPython @('-m','emberos.service',$verb)
-Get-Service EmberOSAgent -ErrorAction Stop | Out-Null
+Write-Host "  EmberOS uses the current user's local backend."
 if (-not $SkipShortcuts) { Install-EmberUserShortcuts }
 
 # ==============================================================================

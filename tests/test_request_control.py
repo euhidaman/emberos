@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -18,6 +19,9 @@ from emberos.service import AgentAPIHandler
 
 class RequestControl(unittest.TestCase):
     def setUp(self):
+        access = tempfile.TemporaryDirectory()
+        self.addCleanup(access.cleanup)
+        self.enterContext(patch.dict(os.environ, {"EMBEROS_RUNTIME_DIR": access.name}))
         self.agent = Mock(interrupt_flag=False, pending_confirmation=None)
         self.agent.config.gpu_mode = "cpu"
         self.agent.bitnet.server_port = 8765
@@ -35,7 +39,7 @@ class RequestControl(unittest.TestCase):
     def post(self, path, **fields):
         client = HTTPConnection(*self.server.server_address, timeout=3)
         try:
-            client.request("POST", path, json.dumps(fields), {"Content-Type":"application/json"})
+            client.request("POST", path, json.dumps(fields), {"Content-Type":"application/json", "Authorization": "Bearer " + self.server.access.token})
             response = client.getresponse()
             return response.status, json.loads(response.read())
         finally:

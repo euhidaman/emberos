@@ -7,17 +7,22 @@ import re
 import threading
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from emberos.known_folders import user_folder
-from emberos.file_intent import organize_request, looks_like_file_action, HELP as FILE_HELP
+from emberos.file_intent import (organize_request, looks_like_file_action, HELP as FILE_HELP,
+                                 PATH as EXPLICIT_PATH, START as PATH_START)
 from emberos.bitnet_manager import BitNetManager
 from emberos.config import Config, load_config
 from emberos.context import SystemContextMonitor
 from emberos.llm_client import LLMClient
 from emberos.memory import ConversationStore, VectorStore, ContextWindowManager
 from emberos.snapshot import SnapshotManager
-from emberos.tools import ToolRegistry, ToolResult
+from emberos.tools import ToolRegistry
+from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, MAX_CALLS,
+                            PolicyError, authorize, digest, local_path,
+                            path_observation, parse_json, relevant_names)
 
 logger = logging.getLogger("emberos.agent")
 
@@ -31,9 +36,6 @@ _WEB_SEARCH_KEYWORDS = ("search the web", "look up", "google", "find online", "s
 _BROWSER_KEYWORDS = ("go to ", "open http", "open www", "open the website")
 _VISION_STUB_KEYWORDS = ("what is in this image", "describe this image", "analyze this image",
                          "what does the image show", "explain the chart")
-
-_DESTRUCTIVE_SHELL = ("del ", "rm ", "rmdir ", "format ", "remove-item",
-                      "rd ", "erase ")
 
 # App launch detection: matched against prefixes "open/launch/start + alias"
 _APP_LAUNCH_PREFIXES = ("open ", "launch ", "start ")
@@ -136,7 +138,7 @@ _TASK_LIST_KEYWORDS = ("show my tasks", "list my tasks", "show tasks", "list tas
 _TASK_COMPLETE_KEYWORDS = ("complete task", "mark task", "done task", "finish task",
                              "mark as done", "complete #", "done #", "task done")
 _TASK_REMOVE_KEYWORDS = ("remove task", "delete task", "delete to-do", "remove todo")
-_TASK_CLEAR_KEYWORDS = ("clear completed tasks", "clear done tasks", "remove completed",
+_TASK_CLEAR_KEYWORDS = ("clear all tasks", "clear completed tasks", "clear done tasks", "remove completed",
                           "clean up tasks", "clear finished tasks")
 
 _COMPRESS_KEYWORDS = ("compress", "zip the file", "zip the folder", "create a zip",
@@ -318,6 +320,15 @@ def _looks_like_tool_call(text: str) -> bool:
     return (t.startswith("{") or t.startswith("[{")) and '"tool"' in t
 
 
+def _explicit_paths(text):
+    paths = []
+    for match in EXPLICIT_PATH.finditer(text):
+        value = next(value for value in match.groups() if value is not None).strip()
+        if re.match(PATH_START, value):
+            paths.append((value, match.start()))
+    return paths
+
+
 def _parse_file_query(text: str):
     """Parse a natural-language file reference into (filename, search_root).
 
@@ -331,18 +342,18 @@ def _parse_file_query(text: str):
     import os
     from pathlib import Path as _Path
 
-    # 1. Absolute Windows path (e.g. C:\something\file.ext)
-    abs_match = re.search(r'[A-Za-z]:\\[\w\\/ \-\.]+', text)
-    if abs_match:
-        raw = abs_match.group().rstrip()
-        p = _Path(raw)
-        if p.suffix:
-            return raw, None            # full file path
-        # It's a directory — see if a filename appears before it
-        fname_m = re.search(_ext_pattern(), text[:abs_match.start()])
+    # An explicit path has priority over known folders or conversation state.
+    paths = _explicit_paths(text)
+    if len(paths) > 1:
+        raise PolicyError("Specify one file or folder path.")
+    if paths:
+        raw, offset = paths[0]
+        if os.path.isfile(raw) or _Path(raw).suffix:
+            return raw, None
+        fname_m = re.search(_ext_pattern(), text[:offset], re.IGNORECASE)
         if fname_m:
             return fname_m.group().strip(), raw
-        return None, raw
+        return raw, None
 
     # 2. Extract filename (word.ext)
     ext_pat = _ext_pattern()
@@ -421,7 +432,7 @@ class EmberAgent:
             temperature=self.config.temperature,
             max_tokens=self.config.max_tokens,
         )
-        self.tools = ToolRegistry()
+        self.tools = ToolRegistry(task_manager=lambda: self._task_mgr)
         self.session_id = str(uuid.uuid4())
         self.conv_store = ConversationStore(str(self.config.abs_memory_db_path))
         self.vector_store = None
@@ -461,9 +472,6 @@ class EmberAgent:
             "last_output_path": None,
         }
 
-        # Handler map for LLM-based routing — populated lazily on first use
-        self._tool_handler_map: dict = {}
-
         self._server_started = False
 
     @staticmethod
@@ -474,7 +482,10 @@ class EmberAgent:
 
     def _build_system_message(self, context_str: str, user_input: str) -> str:
         tool_signatures = []
-        for tool in self.tools.list_tools():
+        tools = {tool["name"]: tool for tool in self.tools.list_tools()}
+        names = relevant_names(user_input, {name: tool["description"] for name, tool in tools.items()})
+        for name in names:
+            tool = tools[name]
             param_names = ", ".join(tool["parameters"].keys())
             tool_signatures.append(f"{tool['name']}({param_names})" if param_names else tool["name"])
 
@@ -484,6 +495,7 @@ class EmberAgent:
         system_msg = (
             f"{compact_prompt}\n"
             f"Context: {compact_context}\n"
+            "Propose only listed tools. The user decides whether to approve actions.\n"
             "For actions/tasks use JSON only:\n"
             '{"tool":"tool_name","params":{"arg":"value"}}\n'
             "For questions/chat reply in plain text. Do NOT use JSON for conversation.\n"
@@ -522,8 +534,8 @@ class EmberAgent:
         else:
             logger.info("CPU: %s, %d threads", self.config.cpu_arch, self.config.threads)
 
-        # Start context monitor
-        self.context_monitor.start()
+        # Desktop and clipboard observations require an explicit request.
+        # Do not capture private desktop data as part of service startup.
 
         # Cleanup old snapshots on start
         try:
@@ -531,24 +543,30 @@ class EmberAgent:
         except Exception:
             pass
 
+        # A model-free service must not query an unrelated runtime.
+        self.disconnect_runtime()
         # Start BitNet server
         try:
             self.bitnet.start_server()
             if self.bitnet.wait_for_server(timeout=120):
-                self._server_started = True
-                self.llm = LLMClient(
-                    host=self.config.server_host,
-                    port=self.bitnet.server_port,
-                    temperature=self.config.temperature,
-                    max_tokens=self.config.max_tokens,
-                )
+                self.connect_runtime()
                 self._warmup_llm()
-                self.llm.cancelled = self._cancelled
                 logger.info("Agent fully started")
             else:
                 logger.error("BitNet server failed to start")
         except OSError as e:
             logger.warning("Local inference unavailable. Direct commands remain active: %s", e)
+
+    def disconnect_runtime(self):
+        self.llm = None
+        self._server_started = False
+
+    def connect_runtime(self):
+        """Connect to the local runtime after a successful startup or restart."""
+        self.llm = LLMClient(host=self.config.server_host, port=self.bitnet.server_port,
+                             temperature=self.config.temperature, max_tokens=self.config.max_tokens)
+        self.llm.cancelled = self._cancelled
+        self._server_started = True
 
     def _warmup_llm(self) -> None:
         """Send a trivial request to prime the model's KV cache.
@@ -596,48 +614,198 @@ class EmberAgent:
         with self._lock:
             if self._cancelled():
                 return "Stopped."
-            return self._process(user_input)
+            self._local_identity = (LOCAL_PRINCIPAL, uuid.uuid4().hex,
+                                    getattr(self, "_local_generation", 0) + 1)
+            self._local_generation = self._local_identity[2]
+            try:
+                return self._process(user_input)
+            except InterruptedError:
+                return "Stopped."
+            except (PolicyError, OSError, ValueError) as exc:
+                self.pending_confirmation = None
+                return f"The policy stopped the action. {exc}"
 
     def _cancelled(self):
         """Check the current job at a boundary before the next action."""
         job = getattr(self, "job_token", None)
         return job.checkpoint() if job is not None else getattr(self, "interrupt_flag", False)
 
+    def analyze_attachments(self, paths, user_input):
+        """Read only the explicitly attached files. Treat their contents as data."""
+        from use_cases.file_analysis import analyze_attached_files
+        with self._lock:
+            self.pending_clarification = None
+            try:
+                args = self._read_scope("analyze_files", {"file_paths": paths,
+                                        "user_message": user_input or "Analyze the attached files"})
+                result = analyze_attached_files(
+                    **args, llm_client=self.llm if self._server_started else None)
+            except (PolicyError, ValueError, OSError) as exc:
+                return f"Cannot read the attached files. {exc}"
+            return "Stopped." if self._cancelled() else result
+
+    def _identity(self):
+        job = getattr(self, "job_token", None)
+        if job is not None:
+            return LOCAL_PRINCIPAL, job.ident, job.generation
+        if not hasattr(self, "_local_identity"):
+            self._local_identity = (LOCAL_PRINCIPAL, uuid.uuid4().hex, 0)
+        return self._local_identity
+
+    def _registry(self):
+        if not hasattr(self, "tools"):
+            self.tools = ToolRegistry(task_manager=lambda: self._task_mgr)
+        return self.tools
+
+    def _dispatch_intent(self, name, user_input, handler=None):
+        if self._cancelled():
+            return "Stopped."
+        params = {"input": user_input}
+        if authorize(*self._identity(), "intent:" + name, params,
+                     ActionTarget("direct"), digest(params)) != "allow":
+            return "The policy denied this intent."
+        handler = handler or self._build_handler_map().get(name)
+        if handler is None:
+            return "The policy denied this intent."
+        return handler(user_input)
+
+    def _plan_observation(self, action, params):
+        if action == "delete_file":
+            path = local_path(params["path"])
+            if not os.path.isfile(path):
+                raise PolicyError("Select a regular file that supports recovery.")
+            return path_observation((path,))
+        if action == "batch_delete":
+            paths = tuple(local_path(path) for path in params["paths"])
+            if not all(os.path.isfile(path) for path in paths):
+                raise PolicyError("Select regular files that support recovery.")
+            observations = [path_observation((path,)) for path in paths]
+            if observations != params["observations"]:
+                raise PolicyError("The targets changed. Request a new preview.")
+            return digest(observations)
+        if action == "registry":
+            observations = []
+            for call in params["calls"]:
+                _, observation, decision = self._registry().decision(
+                    call["tool"], call["params"], self._identity(), params["source"])
+                if decision == "deny":
+                    raise PolicyError("The policy denied the proposal.")
+                if call.get("observation") != observation:
+                    raise PolicyError("The target changed. Request a new preview.")
+                observations.append(observation)
+            return digest(observations)
+        if action == "remove_tasks":
+            records = self._task_mgr.select_ids(params["ids"])
+            if records != params["records"]:
+                raise PolicyError("The tasks changed. Request a new preview.")
+            return digest(records)
+        # Move plan and Undo validate each file at the transaction boundary.
+        return digest(params)
+
+    def _queue_preview(self, action, params, description, message=None):
+        if self._cancelled():
+            return "Stopped."
+        observation = self._plan_observation(action, params)
+        if authorize(*self._identity(), "plan:" + action, params,
+                     ActionTarget("direct"), observation) != "preview":
+            raise PolicyError("The policy denied the preview.")
+        plan = {"action": action, "params": params}
+        identity = self._identity()
+        self.pending_confirmation = {
+            **plan, "description": description, "identity": identity,
+            "approval": Approval.issue(identity, plan, observation),
+        }
+        return message or f"{description}\nType yes to approve, or no to cancel."
+
+    def _policy_tool(self, name, params):
+        """Resolve direct action arguments before authorization."""
+        registry = self._registry()
+        args, _, decision = registry.decision(name, params, self._identity(), "direct")
+        if decision == "deny":
+            return "The policy denied this action."
+        if decision == "preview":
+            return self._preview_tools([{"tool": name, "params": args}], "direct")
+        if self._cancelled():
+            return "Stopped."
+        result = registry.execute_tool(name, args, identity=self._identity(),
+                                       source="direct", cancelled=self._cancelled,
+                                       snapshot_mgr=getattr(self, "snapshot_mgr", None))
+        return str(result.result) if result.success else f"Error: {result.error}"
+
+    def _read_scope(self, name, params):
+        args, _, decision = self._registry().decision(name, params, self._identity(), "direct")
+        if decision != "allow":
+            raise PolicyError("The policy denied the read.")
+        if self._cancelled():
+            raise InterruptedError("Stopped.")
+        return args
+
+    def _preview_tools(self, calls, source):
+        lines = ["Approve the following local actions:"]
+        reviewed = []
+        for call in calls:
+            args, observation, decision = self._registry().decision(
+                call["tool"], call["params"], self._identity(), source)
+            if decision == "deny":
+                return "The policy denied this action."
+            reviewed.append({"tool": call["tool"], "params": args, "observation": observation})
+            lines.append(f"  {call['tool']}: {json.dumps(args, ensure_ascii=True)}")
+        lines.append("Type yes to approve, or no to cancel.")
+        return self._queue_preview("registry", {"calls": reviewed, "source": source},
+                                   "Execute the listed actions.", "\n".join(lines))
+
     # ── Confirmation Flow ────────────────────────────────────────
 
     def _check_confirmation(self, user_input: str) -> Optional[str]:
-        """Handle pending confirmation if any. Returns a response or None."""
-        if not self.pending_confirmation:
+        """Consume the current preview before any effect can start."""
+        pending = self.pending_confirmation
+        if not pending:
             return None
         lower = user_input.lower().strip()
-        if self.pending_confirmation["action"] == "undo_last" and lower.startswith("undo file"):
-            ids = self.pending_confirmation["params"]["ids"]
-            match = re.fullmatch(r"undo file ([0-9]{1,6})", lower)
-            if not match or not 1 <= int(match.group(1)) <= len(ids):
-                self.pending_confirmation = None
-                return "Invalid file number. Request an undo preview again."
-            selected = ids[int(match.group(1)) - 1]
-            self.pending_confirmation["params"]["ids"] = [selected]
-            return f"Restore selected action {selected}? Type yes or no."
-        if lower in _CONFIRM_YES:
-            action = self.pending_confirmation
-            self.pending_confirmation = None
-            return self._execute_confirmed(action)
-        elif lower in _CONFIRM_NO:
-            desc = self.pending_confirmation.get("description", "operation")
-            self.pending_confirmation = None
-            return f"Cancelled: {desc}"
-        else:
-            self.pending_confirmation = None
-            return None  # treat as new query
+        self.pending_confirmation = None
+        if lower in _CONFIRM_NO:
+            return f"Cancelled: {pending.get('description', 'operation')}"
+        selection = pending["action"] == "undo_last" and lower.startswith("undo file")
+        if lower not in _CONFIRM_YES and not selection:
+            return None
+        plan = {"action": pending["action"], "params": pending["params"]}
+        approval = pending.get("approval")
+        preview_identity = pending.get("identity")
+        # The API has validated the one-use preview ID. Consume its approval
+        # under the original identity before issuing permits for the new job.
+        if preview_identity is None or preview_identity[0] != self._identity()[0]:
+            return "Approval expired. Request a new preview."
+        if not selection:
+            return self._execute_confirmed(plan, approval, preview_identity)
+        try:
+            observation = self._plan_observation(**plan)
+        except (PolicyError, ValueError, OSError):
+            return "The targets changed. Request a new preview."
+        if (not isinstance(approval, Approval)
+                or not approval.consume(preview_identity, plan, observation)):
+            return "Approval expired or the targets changed. Request a new preview."
+        ids = plan["params"]["ids"]
+        match = re.fullmatch(r"undo file ([0-9]{1,6})", lower)
+        if not match or not 1 <= int(match.group(1)) <= len(ids):
+            return "Invalid file number. Request an undo preview again."
+        selected = ids[int(match.group(1)) - 1]
+        return self._queue_preview("undo_last", {"ids": [selected]},
+                                   f"Restore selected action {selected}?")
 
-    def _execute_confirmed(self, action: dict) -> str:
+    def _execute_confirmed(self, action: dict, approval: Approval, preview_identity) -> str:
         """Execute a previously confirmed action."""
         act = action.get("action")
         params = action.get("params", {})
         try:
             if self._cancelled():
                 return "Stopped."
+            observation = self._plan_observation(act, params)
+            if (not isinstance(approval, Approval)
+                    or not approval.consume(preview_identity, action, observation)):
+                return "Approval expired or the targets changed. Request a new preview."
+            if authorize(*self._identity(), "plan:" + act, params, ActionTarget("direct"),
+                         observation) != "preview":
+                return "The policy denied the confirmed action."
             if act in ("smart_organize", "organize_folder"):
                 from use_cases.file_ops import execute_move_plan
                 result = execute_move_plan(
@@ -657,21 +825,40 @@ class EmberAgent:
                     lines.append(f"  {group_name}/  \u2190  {count} file(s)")
                 return "\n".join(lines)
             elif act == "delete_file":
-                from use_cases.file_ops import delete_file
-                return delete_file(params["path"], snapshot_mgr=self.snapshot_mgr)
-            elif act == "bulk_move":
-                from use_cases.file_ops import move_file
+                plan = {"tool": "delete_file", "params": params}
+                permit = Approval(*self._identity(), digest(plan), approval.observation_id,
+                                  approval.expires)
+                result = self._registry().execute_tool(
+                    "delete_file", params, identity=self._identity(), source="direct",
+                    approval=permit, cancelled=self._cancelled, snapshot_mgr=self.snapshot_mgr)
+                return str(result.result) if result.success else f"Error: {result.error}"
+            elif act == "registry":
                 results = []
-                job = self.snapshot_mgr.new_job()
-                for src, dst in zip(params["sources"], params["destinations"]):
+                registry = self._registry()
+                # The observations come from the original preview.
+                reviewed = []
+                for call in params["calls"]:
+                    plan = {"tool": call["tool"], "params": call["params"]}
+                    permit = Approval(*self._identity(), digest(plan), call["observation"],
+                                      approval.expires)
+                    reviewed.append((plan, permit))
+                for plan, permit in reviewed:
                     if self._cancelled():
-                        results.append("Interrupted.")
                         break
-                    results.append(move_file(src, dst, snapshot_mgr=self.snapshot_mgr, job_id=job))
-                return "\n".join(results)
-            elif act == "run_shell":
-                result = self.tools.execute_tool("run_shell", {"cmd": params["cmd"]})
-                return result.result if result.success else f"Error: {result.error}"
+                    result = registry.execute_tool(
+                        plan["tool"], plan["params"], identity=self._identity(),
+                        source=params["source"], approval=permit,
+                        cancelled=self._cancelled,
+                        snapshot_mgr=getattr(self, "snapshot_mgr", None))
+                    results.append(str(result.result) if result.success else f"Error: {result.error}")
+                    if not result.success:
+                        break
+                return "\n".join(results) or "Stopped."
+            elif act == "manifest":
+                return self._execute_manifest(params["chain"], params["input"])
+            elif act == "remove_tasks":
+                count = self._task_mgr.remove_ids(params["ids"], params["records"])
+                return f"Removed {count} task(s)."
             elif act == "batch_delete":
                 from use_cases.file_ops import delete_file
                 paths = params.get("paths", [])
@@ -679,11 +866,14 @@ class EmberAgent:
                     return "No files to delete."
                 results = []
                 job = self.snapshot_mgr.new_job()
-                for path in paths:
+                for path, observation in zip(paths, params["observations"]):
                     if self._cancelled():
                         results.append("Interrupted.")
                         break
                     try:
+                        if path_observation((path,)) != observation:
+                            results.append(f"Target changed: {path}")
+                            break
                         msg = delete_file(path, snapshot_mgr=self.snapshot_mgr, job_id=job)
                         results.append(msg)
                     except Exception as e:
@@ -711,10 +901,6 @@ class EmberAgent:
         All callables accept a single positional argument: the raw user_input string.
         Built lazily so __init__ stays clean and method references resolve correctly.
         """
-        from use_cases.system_queries import (
-            get_battery_status, lock_screen, sleep_system,
-            get_open_windows, minimize_all_windows,
-        )
         return {
             # --- File / folder ---
             "list_dir":           self._handle_list_dir,
@@ -752,13 +938,13 @@ class EmberAgent:
             "dark_mode":          self._handle_dark_mode,
             "brightness_up":      self._handle_brightness,
             "brightness_down":    self._handle_brightness,
-            "battery":            lambda q: get_battery_status(),
-            "lock":               lambda q: lock_screen(),
-            "sleep":              lambda q: sleep_system(),
+            "battery":            lambda q: self._policy_tool("battery_status", {}),
+            "lock":               lambda q: self._policy_tool("lock_screen", {}),
+            "sleep":              lambda q: self._policy_tool("sleep_system", {}),
             "shutdown":           lambda q: self._handle_power("shutdown", q),
             "restart":            lambda q: self._handle_power("restart", q),
-            "window_list":        lambda q: get_open_windows(),
-            "window_minimize":    lambda q: minimize_all_windows(),
+            "window_list":        lambda q: self._policy_tool("get_open_windows", {}),
+            "window_minimize":    lambda q: self._policy_tool("minimize_all_windows", {}),
             "window_focus":       self._handle_window_focus,
             # --- Web / notes ---
             "web_search":         self._handle_web_search,
@@ -784,44 +970,39 @@ class EmberAgent:
         tool  = result.get("tool")
         chain = result.get("chain")
 
+        if result.get("invalid"):
+            return "Invalid intent proposal. No actions were executed."
         if not tool:
             return None
 
-        if not self._tool_handler_map:
-            self._tool_handler_map = self._build_handler_map()
+        steps = chain or [tool]
+        return self._propose_manifest(steps, user_input)
 
-        if chain and len(chain) > 1:
-            # Multi-step: run each handler in order and collect outputs
-            outputs = []
-            for step in chain:
-                if self._cancelled():
-                    return "Stopped."
-                handler = self._tool_handler_map.get(step)
-                if not handler:
-                    continue
-                try:
-                    step_result = handler(user_input)
-                except Exception as e:
-                    logger.warning("Chain step '%s' raised: %s", step, e)
-                    step_result = None
-                if step_result:
-                    outputs.append(str(step_result))
-                # Stop if a confirmation prompt is waiting (e.g. batch_delete)
-                if self.pending_confirmation:
-                    break
-            return "\n\n".join(outputs) if outputs else None
+    def _propose_manifest(self, steps, user_input):
+        handlers = self._build_handler_map()
+        if (not isinstance(steps, list) or not 1 <= len(steps) <= 2
+                or any(not isinstance(step, str) or step not in handlers for step in steps)):
+            return "Invalid intent proposal."
+        args = {"input": user_input}
+        for step in steps:
+            if authorize(*self._identity(), "intent:" + step, args,
+                         ActionTarget("proposal"), digest(args)) != "preview":
+                return "The policy denied this intent proposal."
+        return self._queue_preview("manifest", {"chain": steps, "input": user_input},
+                                   "Resolve this request with: " + ", ".join(steps))
 
-        handler = self._tool_handler_map.get(tool)
-        if not handler:
-            return None
-
-        if self._cancelled():
-            return "Stopped."
-        try:
-            return handler(user_input)
-        except Exception as e:
-            logger.warning("Manifest-routed handler '%s' raised: %s", tool, e)
-            return None
+    def _execute_manifest(self, steps, user_input):
+        handlers = self._build_handler_map()
+        outputs = []
+        for step in steps:
+            if self._cancelled():
+                return "Stopped."
+            result = self._dispatch_intent(step, user_input, handlers[step])
+            if result:
+                outputs.append(str(result))
+            if self.pending_confirmation or self.pending_clarification:
+                break
+        return "\n\n".join(outputs) or "No matching action."
 
     def _route_special_intents(self, user_input: str) -> Optional[str]:
         """Check for special intents and handle them directly. Returns response or None."""
@@ -830,35 +1011,35 @@ class EmberAgent:
         request = None if re.match(r"^(?:undo|rollback)\b", lower) else organize_request(user_input)
         if request is not None:
             folder, by_type = request
-            return self._preview_organize(folder, by_type=by_type) if folder else FILE_HELP
+            return self._dispatch_intent("preview_organize", user_input, lambda q: self._preview_organize(folder, by_type=by_type)) if folder else FILE_HELP
 
         # Identity / self-description
         if any(kw in lower for kw in _IDENTITY_KEYWORDS):
-            return self._handle_identity()
+            return self._dispatch_intent("identity", user_input, lambda q: self._handle_identity())
 
         # Greetings
         if lower in _GREETING_KEYWORDS or lower.rstrip("!,.?") in _GREETING_KEYWORDS:
-            return self._handle_greeting()
+            return self._dispatch_intent("greeting", user_input, lambda q: self._handle_greeting())
 
         # Note saving
         if any(kw in lower for kw in _NOTE_SAVE_KEYWORDS):
-            return self._handle_note_save(user_input)
+            return self._dispatch_intent("note_save", user_input)
 
         # Note querying
         if any(kw in lower for kw in _NOTE_QUERY_KEYWORDS):
-            return self._handle_note_query(user_input)
+            return self._dispatch_intent("note_query", user_input)
 
         # Calendar stub
         if any(kw in lower for kw in _CALENDAR_KEYWORDS):
-            return self._handle_calendar_stub(user_input)
+            return self._dispatch_intent("calendar", user_input, self._handle_calendar_stub)
 
         # System queries (disk, RAM, CPU, processes, uptime) — direct Python, no LLM needed
-        sys_result = self._handle_system_query(user_input)
+        sys_result = self._dispatch_intent("system_query", user_input, self._handle_system_query)
         if sys_result is not None:
             return sys_result
 
         # App launching — direct Python, no LLM needed
-        app_result = self._handle_app_launch(user_input)
+        app_result = self._dispatch_intent("app_launch", user_input, self._handle_app_launch)
         if app_result is not None:
             return app_result
 
@@ -866,40 +1047,40 @@ class EmberAgent:
         # so "find duplicate files" / "find large files" are not swallowed by
         # the broad "find files" keyword in _FILE_FIND_KEYWORDS.
         if any(kw in lower for kw in _FIND_DUPES_KEYWORDS):
-            return self._handle_find_duplicates(user_input)
+            return self._dispatch_intent("find_duplicates", user_input)
         if any(kw in lower for kw in _FIND_LARGE_KEYWORDS):
-            return self._handle_find_large_files(user_input)
+            return self._dispatch_intent("find_large_files", user_input)
         if any(kw in lower for kw in _FIND_OLD_KEYWORDS):
-            return self._handle_find_old_files(user_input)
+            return self._dispatch_intent("find_old_files", user_input)
         if any(kw in lower for kw in _UNDO_KEYWORDS):
-            return self._handle_undo(user_input)
+            return self._dispatch_intent("undo", user_input)
 
         # File finding — direct Python, no LLM needed
-        file_find = self._handle_file_find(user_input)
+        file_find = self._dispatch_intent("file_find", user_input, self._handle_file_find)
         if file_find is not None:
             return file_find
 
         # Directory listing — direct Python, no LLM needed
         if any(kw in lower for kw in _LIST_DIR_KEYWORDS):
-            return self._handle_list_dir(user_input)
+            return self._dispatch_intent("list_dir", user_input)
 
         # Task management — SQLite only, no LLM needed
         if any(kw in lower for kw in _TASK_ADD_KEYWORDS):
-            return self._handle_task_add(user_input)
+            return self._dispatch_intent("add_task", user_input)
         if any(kw in lower for kw in _TASK_LIST_KEYWORDS):
-            return self._handle_task_list(user_input)
+            return self._dispatch_intent("list_tasks", user_input)
         if any(kw in lower for kw in _TASK_COMPLETE_KEYWORDS):
-            return self._handle_task_complete(user_input)
+            return self._dispatch_intent("complete_task", user_input)
         if any(kw in lower for kw in _TASK_REMOVE_KEYWORDS):
-            return self._handle_task_remove(user_input)
+            return self._dispatch_intent("remove_task", user_input)
         if any(kw in lower for kw in _TASK_CLEAR_KEYWORDS):
-            return self._handle_task_clear(user_input)
+            return self._dispatch_intent("clear_tasks", user_input)
         if lower.endswith(("task", "tasks", "todo", "to-do")):
             first = lower.split()[0] if lower.split() else ""
             if first in ("clear", "remove", "delete", "erase", "drop"):
-                return self._handle_task_remove(user_input)
+                return self._dispatch_intent("remove_task", user_input)
             if first in ("complete", "done", "finish", "mark", "finished", "close"):
-                return self._handle_task_complete(user_input)
+                return self._dispatch_intent("complete_task", user_input)
 
         # ── Deterministic ops — run before LLM routing ───────────────────────
         # All of these are pure local operations. Moving them here ensures they
@@ -907,113 +1088,101 @@ class EmberAgent:
 
         # File summarization
         if any(kw in lower for kw in _FILE_SUMMARIZE_KEYWORDS):
-            result = self._handle_file_summarize(user_input)
+            result = self._dispatch_intent("file_summarize", user_input)
             if result is not None:
                 return result
 
         # Smart content-aware organization
         if any(kw in lower for kw in _SMART_ORGANIZE_KEYWORDS):
-            return self._handle_smart_organize(user_input)
+            return self._dispatch_intent("smart_organize", user_input)
 
         # Batch delete from context ("delete those files", "remove all of them")
         if any(kw in lower for kw in _BATCH_DELETE_KEYWORDS):
-            result = self._handle_batch_delete(user_input)
+            result = self._dispatch_intent("batch_delete", user_input)
             if result is not None:
                 return result
 
         # File deletion — keyword match OR naturalistic "delete X.ext" pattern
         if any(kw in lower for kw in _FILE_DELETE_KEYWORDS) or _FILE_DELETE_PAT.search(lower):
-            result = self._handle_file_delete(user_input)
+            result = self._dispatch_intent("file_delete", user_input)
             if result is not None:
                 return result
 
         # Screenshot
         if any(kw in lower for kw in _SCREENSHOT_KEYWORDS):
-            return self._handle_screenshot(user_input)
+            return self._dispatch_intent("screenshot", user_input)
 
         # Volume
         if any(kw in lower for kw in _VOLUME_UP_KEYWORDS):
-            return self._handle_volume("up", user_input)
+            return self._dispatch_intent("volume_up", user_input)
         if any(kw in lower for kw in _VOLUME_DOWN_KEYWORDS):
-            return self._handle_volume("down", user_input)
+            return self._dispatch_intent("volume_down", user_input)
         if any(kw in lower for kw in _MUTE_KEYWORDS):
-            return self._handle_mute()
+            return self._dispatch_intent("mute", user_input)
 
         # Dark mode / theme
         if any(kw in lower for kw in _DARK_MODE_KEYWORDS):
-            return self._handle_dark_mode(user_input)
+            return self._dispatch_intent("dark_mode", user_input)
 
         # Brightness
         if any(kw in lower for kw in _BRIGHTNESS_KEYWORDS):
-            return self._handle_brightness(user_input)
+            return self._dispatch_intent("brightness_up", user_input)
 
         # Battery
         if any(kw in lower for kw in _BATTERY_KEYWORDS):
-            from use_cases.system_queries import get_battery_status
-            return get_battery_status()
+
+            return self._dispatch_intent("battery", user_input)
 
         # Screen lock / sleep / power
         if any(kw in lower for kw in _LOCK_KEYWORDS):
-            from use_cases.system_queries import lock_screen
+
             if self._cancelled():
                 return "Stopped."
-            return lock_screen()
+            return self._dispatch_intent("lock", user_input)
         if any(kw in lower for kw in _SLEEP_KEYWORDS):
-            from use_cases.system_queries import sleep_system
+
             if self._cancelled():
                 return "Stopped."
-            return sleep_system()
+            return self._dispatch_intent("sleep", user_input)
         if any(kw in lower for kw in _SHUTDOWN_KEYWORDS):
-            return self._handle_power("shutdown", user_input)
+            return self._dispatch_intent("shutdown", user_input)
         if any(kw in lower for kw in _RESTART_KEYWORDS):
-            return self._handle_power("restart", user_input)
+            return self._dispatch_intent("restart", user_input)
 
         # Window management
         if any(kw in lower for kw in _WINDOW_LIST_KEYWORDS):
-            from use_cases.system_queries import get_open_windows
-            return get_open_windows()
+
+            return self._dispatch_intent("window_list", user_input)
         if any(kw in lower for kw in _WINDOW_MIN_KEYWORDS):
-            from use_cases.system_queries import minimize_all_windows
+
             if self._cancelled():
                 return "Stopped."
-            return minimize_all_windows()
+            return self._dispatch_intent("window_minimize", user_input)
         if any(kw in lower for kw in _WINDOW_FOCUS_KEYWORDS):
-            return self._handle_window_focus(user_input)
+            return self._dispatch_intent("window_focus", user_input)
 
         # Archive operations
         if any(kw in lower for kw in _COMPRESS_KEYWORDS):
-            return self._handle_compress(user_input)
+            return self._dispatch_intent("compress", user_input)
         if any(kw in lower for kw in _EXTRACT_KEYWORDS):
-            return self._handle_extract(user_input)
+            return self._dispatch_intent("extract", user_input)
 
         # Content search across folder
         if any(kw in lower for kw in _CONTENT_SEARCH_KEYWORDS):
-            return self._handle_content_search(user_input)
+            return self._dispatch_intent("grep_folder", user_input)
 
         # In-file content search / analysis
         if any(kw in lower for kw in _GREP_KEYWORDS):
-            return self._handle_grep(user_input)
+            return self._dispatch_intent("grep_file", user_input)
         if any(kw in lower for kw in _DIFF_KEYWORDS):
-            return self._handle_diff(user_input)
+            return self._dispatch_intent("diff_files", user_input)
         if any(kw in lower for kw in _EXTRACT_PATTERNS_KEYWORDS):
-            return self._handle_extract_patterns(user_input)
+            return self._dispatch_intent("extract_patterns", user_input)
 
-        # ── LLM-based routing (primary path) ─────────────────────────────────
-        # The LLM reads a compact tool manifest and picks the right handler.
-        # This replaces the need to keep growing the keyword lists below.
-        # If the LLM is unavailable, execution falls through to keyword fallback.
-        local_file_request = looks_like_file_action(user_input)
-        if not local_file_request:
-            manifest_result = self._route_via_manifest(user_input)
-            if self._cancelled():
-                return "Stopped."
-            if manifest_result is not None:
-                return manifest_result
-
-        # ── Keyword fallback (when LLM is unavailable) ────────────────────────
+        # Additional deterministic rules.
         # File summarization ("what's in X.pdf", "summarize report.docx in E:\Quant")
         if any(kw in lower for kw in _FILE_SUMMARIZE_KEYWORDS):
-            result = self._handle_file_summarize(user_input)
+            result = self._dispatch_intent("file_summarize", user_input)
             if result is not None:
                 return result
 
@@ -1022,33 +1191,33 @@ class EmberAgent:
                 and lower.split()
                 and lower.split()[0] in {"what", "who", "how", "why", "when", "where",
                                           "explain", "tell", "describe", "which", "show"}):
-            result = self._handle_doc_qa(user_input)
+            result = self._dispatch_intent("doc_qa", user_input)
             if result is not None:
                 return result
 
         # Smart content-aware organization
         if any(kw in lower for kw in _SMART_ORGANIZE_KEYWORDS):
-            return self._handle_smart_organize(user_input)
+            return self._dispatch_intent("smart_organize", user_input)
 
         # Batch delete from context ("delete those files", "remove all of them")
         if any(kw in lower for kw in _BATCH_DELETE_KEYWORDS):
-            result = self._handle_batch_delete(user_input)
+            result = self._dispatch_intent("batch_delete", user_input)
             if result is not None:
                 return result
 
         # File deletion ("delete report.pdf from Downloads")
         if any(kw in lower for kw in _FILE_DELETE_KEYWORDS):
-            result = self._handle_file_delete(user_input)
+            result = self._dispatch_intent("file_delete", user_input)
             if result is not None:
                 return result
 
         # Web search stub
         if any(kw in lower for kw in _WEB_SEARCH_KEYWORDS):
-            return self._handle_web_search(user_input)
+            return self._dispatch_intent("web_search", user_input)
 
         # Browser open
         if any(kw in lower for kw in _BROWSER_KEYWORDS):
-            return self._handle_browser_open(user_input)
+            return self._dispatch_intent("browser_open", user_input, self._handle_browser_open)
 
         # Vision stub
         if any(kw in lower for kw in _VISION_STUB_KEYWORDS):
@@ -1057,108 +1226,111 @@ class EmberAgent:
 
         # Screenshot
         if any(kw in lower for kw in _SCREENSHOT_KEYWORDS):
-            return self._handle_screenshot(user_input)
+            return self._dispatch_intent("screenshot", user_input)
 
         # Volume
         if any(kw in lower for kw in _VOLUME_UP_KEYWORDS):
-            return self._handle_volume("up", user_input)
+            return self._dispatch_intent("volume_up", user_input)
         if any(kw in lower for kw in _VOLUME_DOWN_KEYWORDS):
-            return self._handle_volume("down", user_input)
+            return self._dispatch_intent("volume_down", user_input)
         if any(kw in lower for kw in _MUTE_KEYWORDS):
-            return self._handle_mute()
+            return self._dispatch_intent("mute", user_input)
 
         # Dark mode / theme
         if any(kw in lower for kw in _DARK_MODE_KEYWORDS):
-            return self._handle_dark_mode(user_input)
+            return self._dispatch_intent("dark_mode", user_input)
 
         # Brightness
         if any(kw in lower for kw in _BRIGHTNESS_KEYWORDS):
-            return self._handle_brightness(user_input)
+            return self._dispatch_intent("brightness_up", user_input)
 
         # Battery
         if any(kw in lower for kw in _BATTERY_KEYWORDS):
-            from use_cases.system_queries import get_battery_status
-            return get_battery_status()
+
+            return self._dispatch_intent("battery", user_input)
 
         # Screen lock / sleep / power
         if any(kw in lower for kw in _LOCK_KEYWORDS):
-            from use_cases.system_queries import lock_screen
+
             if self._cancelled():
                 return "Stopped."
-            return lock_screen()
+            return self._dispatch_intent("lock", user_input)
         if any(kw in lower for kw in _SLEEP_KEYWORDS):
-            from use_cases.system_queries import sleep_system
+
             if self._cancelled():
                 return "Stopped."
-            return sleep_system()
+            return self._dispatch_intent("sleep", user_input)
         if any(kw in lower for kw in _SHUTDOWN_KEYWORDS):
-            return self._handle_power("shutdown", user_input)
+            return self._dispatch_intent("shutdown", user_input)
         if any(kw in lower for kw in _RESTART_KEYWORDS):
-            return self._handle_power("restart", user_input)
+            return self._dispatch_intent("restart", user_input)
 
         # Window management
         if any(kw in lower for kw in _WINDOW_LIST_KEYWORDS):
-            from use_cases.system_queries import get_open_windows
-            return get_open_windows()
+
+            return self._dispatch_intent("window_list", user_input)
         if any(kw in lower for kw in _WINDOW_MIN_KEYWORDS):
-            from use_cases.system_queries import minimize_all_windows
+
             if self._cancelled():
                 return "Stopped."
-            return minimize_all_windows()
+            return self._dispatch_intent("window_minimize", user_input)
         if any(kw in lower for kw in _WINDOW_FOCUS_KEYWORDS):
-            return self._handle_window_focus(user_input)
+            return self._dispatch_intent("window_focus", user_input)
 
         # Archive operations
         if any(kw in lower for kw in _COMPRESS_KEYWORDS):
-            return self._handle_compress(user_input)
+            return self._dispatch_intent("compress", user_input)
         if any(kw in lower for kw in _EXTRACT_KEYWORDS):
-            return self._handle_extract(user_input)
+            return self._dispatch_intent("extract", user_input)
 
         # File discovery
         if any(kw in lower for kw in _FIND_LARGE_KEYWORDS):
-            return self._handle_find_large_files(user_input)
+            return self._dispatch_intent("find_large_files", user_input)
         if any(kw in lower for kw in _FIND_OLD_KEYWORDS):
-            return self._handle_find_old_files(user_input)
+            return self._dispatch_intent("find_old_files", user_input)
         if any(kw in lower for kw in _FIND_DUPES_KEYWORDS):
-            return self._handle_find_duplicates(user_input)
+            return self._dispatch_intent("find_duplicates", user_input)
 
         # Content search across folder ("find files containing X in Invoices")
         if any(kw in lower for kw in _CONTENT_SEARCH_KEYWORDS):
-            return self._handle_content_search(user_input)
+            return self._dispatch_intent("grep_folder", user_input)
 
         # Content search / analysis
         if any(kw in lower for kw in _GREP_KEYWORDS):
-            return self._handle_grep(user_input)
+            return self._dispatch_intent("grep_file", user_input)
         if any(kw in lower for kw in _DIFF_KEYWORDS):
-            return self._handle_diff(user_input)
+            return self._dispatch_intent("diff_files", user_input)
         if any(kw in lower for kw in _EXTRACT_PATTERNS_KEYWORDS):
-            return self._handle_extract_patterns(user_input)
+            return self._dispatch_intent("extract_patterns", user_input)
 
         # Directory listing with context tracking
         if any(kw in lower for kw in _LIST_DIR_KEYWORDS):
-            return self._handle_list_dir(user_input)
+            return self._dispatch_intent("list_dir", user_input)
 
         # Folder-level document workflows
         if any(kw in lower for kw in _FOLDER_EXPLAIN_KEYWORDS):
-            return self._handle_folder_explain(user_input)
+            return self._dispatch_intent("folder_explain", user_input)
         if any(kw in lower for kw in _FOLDER_READ_KEYWORDS):
-            return self._handle_folder_docs_request(user_input)
+            return self._dispatch_intent("folder_summarize", user_input)
         if any(kw in lower for kw in _MULTI_DOC_COMPARE_KEYWORDS):
-            return self._handle_multi_doc_compare(user_input)
+            return self._dispatch_intent("multi_doc_compare", user_input)
         if any(kw in lower for kw in _FOLDER_TOPICS_KEYWORDS):
-            return self._handle_folder_topics(user_input)
+            return self._dispatch_intent("folder_topics", user_input)
 
         # Document creation with clarification flow
         if any(kw in lower for kw in _CREATE_DOC_KEYWORDS):
-            return self._handle_create_doc(user_input)
+            return self._dispatch_intent("create_doc", user_input)
 
         # Document QA against loaded context
         if any(kw in lower for kw in _DOC_QA_KEYWORDS):
-            result = self._handle_doc_qa(user_input)
+            result = self._dispatch_intent("doc_qa", user_input)
             if result is not None:
                 return result
 
-        return FILE_HELP if local_file_request else None
+        if looks_like_file_action(user_input):
+            return FILE_HELP
+        manifest_result = self._route_via_manifest(user_input)
+        return "Stopped." if self._cancelled() else manifest_result
 
     def _store_doc_context(self, file_path: str, summary: str) -> None:
         """Store summary + raw content into conversation context for follow-up doc_qa."""
@@ -1166,7 +1338,8 @@ class EmberAgent:
         self._ctx["last_doc_text"] = summary
         try:
             from use_cases.file_analysis import _read_full
-            raw = _read_full(_Path(file_path), max_chars=25000)
+            args = self._read_scope("read_file", {"path": file_path})
+            raw = _read_full(_Path(args["path"]), max_chars=25000)
             if raw and not raw[:60].lower().startswith(("[binary", "[image", "error")):
                 self._ctx["last_doc_full"] = raw
         except Exception:
@@ -1179,6 +1352,10 @@ class EmberAgent:
         from pathlib import Path
 
         filename, search_root = _parse_file_query(user_input)
+
+        def summarize_checked(path):
+            args = self._read_scope("summarize_file", {"path": path})
+            return summarize_file(**args, llm_client=self.llm)
 
         # --- Vague/no-extension reference: "summarize the proposal", "read that PDF" ---
         if not filename:
@@ -1231,7 +1408,7 @@ class EmberAgent:
             if not matches:
                 return None  # let LLM handle it
             if len(matches) == 1:
-                result = summarize_file(matches[0], llm_client=self.llm)
+                result = summarize_checked(matches[0])
                 if result is not None:
                     self._store_doc_context(matches[0], result)
                     return result
@@ -1239,7 +1416,7 @@ class EmberAgent:
             best = max(matches, key=lambda p: sum(
                 kw in Path(p).stem.lower() for kw in words
             ))
-            result = summarize_file(best, llm_client=self.llm)
+            result = summarize_checked(best)
             if result is not None:
                 self._store_doc_context(best, result)
                 return result
@@ -1247,7 +1424,7 @@ class EmberAgent:
 
         # --- Case 1: absolute path was given ---
         if os.path.isabs(filename) or (len(filename) > 2 and filename[1] == ':'):
-            result = summarize_file(filename, llm_client=self.llm)
+            result = summarize_checked(filename)
             if result is not None:
                 self._store_doc_context(filename, result)
                 return result
@@ -1264,7 +1441,7 @@ class EmberAgent:
         if search_root:
             # Try direct path first
             candidate = os.path.join(search_root, filename)
-            result = summarize_file(candidate, llm_client=self.llm)
+            result = summarize_checked(candidate)
             if result is not None:
                 self._store_doc_context(candidate, result)
                 return result
@@ -1274,7 +1451,7 @@ class EmberAgent:
             if root_path.exists():
                 try:
                     for p in root_path.rglob(filename):
-                        r = summarize_file(str(p), llm_client=self.llm)
+                        r = summarize_checked(str(p))
                         if r is not None:
                             self._store_doc_context(str(p), r)
                             return r
@@ -1284,9 +1461,6 @@ class EmberAgent:
 
             # Not found — suggest similar files in that root and elsewhere
             suggestions = find_similar_files(filename, [search_root])
-            if not suggestions:
-                suggestions = find_similar_files(filename)
-
             msg = f"'{filename}' not found in {search_root}."
             if suggestions:
                 names = [f"  • {s}  (in {os.path.dirname(s) or '.'})" for s in suggestions]
@@ -1309,14 +1483,14 @@ class EmberAgent:
             default_roots = [ctx_dir] + default_roots
         for root in default_roots:
             p = Path(root) / filename
-            result = summarize_file(str(p), llm_client=self.llm)
+            result = summarize_checked(str(p))
             if result is not None:
                 self._store_doc_context(str(p), result)
                 return result
             # Shallow rglob (2 levels) to avoid scanning whole drive
             try:
                 for found in Path(root).rglob(filename):
-                    r = summarize_file(str(found), llm_client=self.llm)
+                    r = summarize_checked(str(found))
                     if r is not None:
                         self._store_doc_context(str(found), r)
                         return r
@@ -1346,7 +1520,7 @@ class EmberAgent:
 
         import os
         # Filter to only existing files
-        existing = [f for f in files if os.path.isfile(f)]
+        existing = [local_path(f) for f in files if os.path.isfile(f)]
         if not existing:
             return "The files from the previous search no longer exist."
 
@@ -1357,13 +1531,9 @@ class EmberAgent:
         lines.append("Type 'yes' to confirm, or 'no' to cancel.")
         preview = "\n".join(lines)
 
-        self.pending_confirmation = {
-            "action": "batch_delete",
-            "description": f"delete {len(existing)} file(s)",
-            "params": {"paths": existing},
-            "preview": preview,
-        }
-        return preview
+        observations = [path_observation((local_path(path),)) for path in existing]
+        return self._queue_preview("batch_delete", {"paths": existing, "observations": observations},
+                                   f"Delete {len(existing)} file(s)", preview)
 
     def _handle_file_delete(self, user_input: str) -> Optional[str]:
         """Find a file from a natural-language description and prompt for confirmation before deleting."""
@@ -1414,24 +1584,20 @@ class EmberAgent:
                     break
 
         if not resolved:
-            suggestions = find_similar_files(filename, [search_root] if search_root else None)
+            roots = [search_root] if search_root else (
+                [os.path.dirname(filename)] if os.path.isabs(filename) else None)
+            suggestions = find_similar_files(os.path.basename(filename), roots)
             msg = f"'{filename}' was not found."
             if suggestions:
                 msg += "\n\nDid you mean:\n" + "\n".join(f"  • {s}" for s in suggestions)
             return msg
 
-        self.pending_confirmation = {
-            "action": "delete_file",
-            "params": {"path": resolved},
-            "description": f"Delete: {resolved}",
-        }
+        resolved = local_path(resolved)
         size = os.path.getsize(resolved) if os.path.isfile(resolved) else 0
-        size_str = f"{size // 1024} KB" if size >= 1024 else f"{size} B"
-        return (
-            f"Are you sure you want to permanently delete:\n"
-            f"  {resolved}  ({size_str})\n\n"
-            f"A backup snapshot will be created first. (yes/no)"
-        )
+        message = (f"Delete this file?\n  {resolved} ({size} bytes)\n"
+                   "EmberOS will create a backup. Type yes or no.")
+        return self._queue_preview("delete_file", {"path": resolved},
+                                   f"Delete: {resolved}", message)
 
     def _handle_identity(self) -> str:
         return (
@@ -1494,12 +1660,15 @@ class EmberAgent:
                     {"role": "system", "content": "Reply with only comma-separated tags."},
                     {"role": "user", "content": tag_prompt},
                 ])
-                tags = [t.strip().lower().strip("#") for t in tag_resp.split(",") if t.strip()][:3]
+                tags = [t.strip().lower().strip("#")[:50] for t in tag_resp.split(",") if t.strip()][:3]
             except Exception:
                 pass
 
         if self._cancelled():
             return "Stopped."
+        args = {"title": title, "content": content, "tags": tags}
+        if authorize(*self._identity(), "note_save", args, ActionTarget("direct"), digest(args)) != "allow":
+            return "The policy denied this note."
         note = self.notes_mgr.add(title, content, tags)
         tags_str = ", ".join(note["tags"]) if note["tags"] else "none"
         return f"I've saved that note.\nNote ID: #{note['id']}\nTags: {tags_str}"
@@ -1535,7 +1704,12 @@ class EmberAgent:
             if idx != -1:
                 content = user_input[idx + len(kw):].strip()
                 break
-        note = self.notes_mgr.add(content[:50], content, ["calendar", "reminder"])
+        if self._cancelled():
+            return "Stopped."
+        args = {"title": content[:50], "content": content, "tags": ["calendar", "reminder"]}
+        if authorize(*self._identity(), "note_save", args, ActionTarget("direct"), digest(args)) != "allow":
+            return "The policy denied this note."
+        note = self.notes_mgr.add(**args)
         return (f"Calendar integration is coming soon. I've saved this as a note "
                 f"with the time for now:\nNote ID: #{note['id']}\nTags: calendar, reminder")
 
@@ -1550,8 +1724,7 @@ class EmberAgent:
         import urllib.parse
         safe_query = urllib.parse.quote_plus(query)
         url = f"https://google.com/search?q={safe_query}"
-        return (f"Web search requires internet access. I can open your browser with the search.\n"
-                f"Want me to open that search in your browser? (yes/no)")
+        return self._policy_tool("search_web", {"url": url})
 
     def _handle_browser_open(self, user_input: str) -> str:
         """Open a URL in the browser."""
@@ -1570,13 +1743,7 @@ class EmberAgent:
                         break
             else:
                 return "Please provide a URL to open."
-        try:
-            if self._cancelled():
-                return "Stopped."
-            os.startfile(url)
-            return f"Opening {url} in your browser..."
-        except Exception as e:
-            return f"Failed to open URL: {e}"
+        return self._policy_tool("search_web", {"url": url})
 
     def _handle_app_launch(self, user_input: str) -> Optional[str]:
         """Handle app launch requests like 'open calculator', 'launch vs code'."""
@@ -1590,7 +1757,7 @@ class EmberAgent:
                 if app_hint in APP_ALIASES:
                     if self._cancelled():
                         return "Stopped."
-                    return launch_app(app_hint)
+                    return self._policy_tool("launch_app", {"app_name": app_hint})
                 # Partial: find longest alias contained in app_hint
                 best = max(
                     (alias for alias in APP_ALIASES if alias in app_hint),
@@ -1599,7 +1766,7 @@ class EmberAgent:
                 if best:
                     if self._cancelled():
                         return "Stopped."
-                    return launch_app(best)
+                    return self._policy_tool("launch_app", {"app_name": best})
         return None
 
     def _handle_system_query(self, user_input: str) -> Optional[str]:
@@ -1607,12 +1774,12 @@ class EmberAgent:
         lower = user_input.lower()
 
         if any(kw in lower for kw in _DISK_QUERY_KEYWORDS):
-            from use_cases.system_queries import get_disk_usage
-            return get_disk_usage()
+
+            return self._policy_tool("disk_usage", {})
 
         if any(kw in lower for kw in _RAM_QUERY_KEYWORDS):
-            from use_cases.system_queries import get_ram_status
-            return get_ram_status()
+
+            return self._policy_tool("ram_status", {})
 
         if any(kw in lower for kw in _PROCESS_QUERY_KEYWORDS):
             filter_name = None
@@ -1621,19 +1788,19 @@ class EmberAgent:
             m = _re.search(r'(?:especially\s+any\s+|only\s+|filter\s+)?(\w+)\s+processes?', lower)
             if m and m.group(1) not in ("running", "active", "all", "show", "list", "what"):
                 filter_name = m.group(1)
-            from use_cases.system_queries import get_running_processes
-            return get_running_processes(filter_name)
+
+            return self._policy_tool("running_processes", {"filter_name": filter_name})
 
         if any(kw in lower for kw in _UPTIME_QUERY_KEYWORDS):
-            from use_cases.system_queries import get_system_uptime
-            return get_system_uptime()
+
+            return self._policy_tool("system_uptime", {})
 
         if any(kw in lower for kw in _CPU_QUERY_KEYWORDS):
             if "temperature" in lower or "temp" in lower:
-                from use_cases.system_queries import check_cpu_temperature
-                return check_cpu_temperature()
-            from use_cases.system_queries import get_cpu_info
-            return get_cpu_info()
+
+                return self._policy_tool("cpu_temperature", {})
+
+            return self._policy_tool("cpu_info", {})
 
         return None
 
@@ -1675,6 +1842,12 @@ class EmberAgent:
                 search_root = folder_path
                 break
 
+        paths = _explicit_paths(user_input)
+        if len(paths) > 1:
+            raise PolicyError("Specify one search folder.")
+        if paths:
+            search_root = paths[0][0]
+
         # Modified-time filter
         modified_days = None
         if "today" in lower or "modified today" in lower:
@@ -1690,7 +1863,10 @@ class EmberAgent:
         if m:
             query = m.group(1)
 
-        results = find_files(query, search_root, file_type, modified_days)
+        args = self._read_scope("find_files", {"query": query,
+                                "search_root": search_root or str(Path.home()),
+                                "file_type": file_type, "modified_within_days": modified_days})
+        results = find_files(**args)
 
         if not results:
             root_desc = os.path.basename(search_root) if search_root else "home folder"
@@ -1730,6 +1906,8 @@ class EmberAgent:
     def _preview_organize(self, folder: str, by_type: bool = False) -> str:
         from use_cases.file_ops import organize_folder_by_type, smart_organize_folder
 
+        if os.path.isdir(folder):
+            folder = local_path(folder)
         if by_type:
             result = organize_folder_by_type(folder)
         else:
@@ -1745,12 +1923,10 @@ class EmberAgent:
         for move in moves:
             lines.append(f"  {move['source']} → {move['destination']}")
         lines.append("Type 'yes' to proceed, or 'no' to cancel.")
-        self.pending_confirmation = {
-            "action": "organize_folder" if by_type else "smart_organize",
-            "params": {"folder": result["folder"], "move_plan": moves},
-            "description": f"Organize: {folder}",
-        }
-        return "\n".join(lines)
+        return self._queue_preview(
+            "organize_folder" if by_type else "smart_organize",
+            {"folder": result["folder"], "move_plan": moves},
+            f"Organize: {folder}", "\n".join(lines))
 
     # ── New capability handlers ──────────────────────────────────
 
@@ -1758,81 +1934,86 @@ class EmberAgent:
         from use_cases.media_ops import take_screenshot
         if self._cancelled():
             return "Stopped."
-        return take_screenshot()
+        from use_cases.media_ops import _SCREENSHOTS_DIR
+        path = _SCREENSHOTS_DIR / f"screenshot_{uuid.uuid4().hex}.png"
+        return self._policy_tool("take_screenshot", {"save_path": str(path)})
 
     def _handle_volume(self, direction: str, user_input: str) -> str:
         import re as _re
-        from use_cases.system_queries import volume_up, volume_down, get_volume
+
         # Try to extract a step count ("turn up volume by 5")
         m = _re.search(r'\b(\d+)\b', user_input)
         steps = int(m.group(1)) if m else 2
         if self._cancelled():
             return "Stopped."
         if direction == "up":
-            result = volume_up(steps)
+            result = self._policy_tool("volume_up", {"steps": steps})
         else:
-            result = volume_down(steps)
+            result = self._policy_tool("volume_down", {"steps": steps})
         # Append current level if readable
-        level = get_volume()
+        level = self._policy_tool("get_volume", {})
         if "%" in level:
             result += f"\n{level}"
         return result
 
     def _handle_mute(self) -> str:
-        from use_cases.system_queries import mute_volume
+
         if self._cancelled():
             return "Stopped."
-        return mute_volume()
+        return self._policy_tool("mute_volume", {})
 
     def _handle_dark_mode(self, user_input: str) -> str:
-        from use_cases.system_queries import set_dark_mode, toggle_dark_mode
+
         lower = user_input.lower()
         if "dark" in lower and any(w in lower for w in ("enable", "turn on", "switch to", "on")):
             if self._cancelled():
                 return "Stopped."
-            return set_dark_mode(True)
+            return self._policy_tool("set_dark_mode", {"enable": True})
         if "light" in lower and any(w in lower for w in ("enable", "turn on", "switch to", "on")):
             if self._cancelled():
                 return "Stopped."
-            return set_dark_mode(False)
+            return self._policy_tool("set_dark_mode", {"enable": False})
         if "dark" in lower and any(w in lower for w in ("disable", "turn off", "off")):
             if self._cancelled():
                 return "Stopped."
-            return set_dark_mode(False)
+            return self._policy_tool("set_dark_mode", {"enable": False})
         if self._cancelled():
             return "Stopped."
-        return toggle_dark_mode()
+        return self._policy_tool("toggle_dark_mode", {})
 
     def _handle_brightness(self, user_input: str) -> str:
         import re as _re
-        from use_cases.system_queries import get_brightness, set_brightness
+
         # Look for a percentage or number
         m = _re.search(r'\b(\d{1,3})\s*%?', user_input)
         if m:
             if self._cancelled():
                 return "Stopped."
-            return set_brightness(int(m.group(1)))
+            return self._policy_tool("set_brightness", {"level": int(m.group(1))})
         lower = user_input.lower()
         if any(w in lower for w in ("increase", "higher", "brighter", "up", "raise")):
-            curr = get_brightness()
-            # Parse currently, add 20
-            nm = _re.search(r'(\d+)', curr)
-            new_val = min(100, int(nm.group(1)) + 20) if nm else 80
+            curr = self._policy_tool("get_brightness", {})
+            nm = _re.search(r'(\d+)\s*%', curr)
+            if not nm:
+                return curr
+            new_val = min(100, int(nm.group(1)) + 20)
             if self._cancelled():
                 return "Stopped."
-            return set_brightness(new_val)
+            return self._policy_tool("set_brightness", {"level": new_val})
         if any(w in lower for w in ("decrease", "lower", "dimmer", "dim", "down", "reduce")):
-            curr = get_brightness()
-            nm = _re.search(r'(\d+)', curr)
-            new_val = max(0, int(nm.group(1)) - 20) if nm else 40
+            curr = self._policy_tool("get_brightness", {})
+            nm = _re.search(r'(\d+)\s*%', curr)
+            if not nm:
+                return curr
+            new_val = max(0, int(nm.group(1)) - 20)
             if self._cancelled():
                 return "Stopped."
-            return set_brightness(new_val)
-        return get_brightness()
+            return self._policy_tool("set_brightness", {"level": new_val})
+        return self._policy_tool("get_brightness", {})
 
     def _handle_power(self, action: str, user_input: str) -> str:
         import re as _re
-        from use_cases.system_queries import shutdown_system, restart_system
+
         m = _re.search(r'\bin\s+(\d+)\s*(second|minute|min|sec)', user_input.lower())
         delay = 0
         if m:
@@ -1842,18 +2023,18 @@ class EmberAgent:
         if self._cancelled():
             return "Stopped."
         if action == "shutdown":
-            return shutdown_system(delay)
-        return restart_system(delay)
+            return self._policy_tool("shutdown_system", {"delay_seconds": delay})
+        return self._policy_tool("restart_system", {"delay_seconds": delay})
 
     def _handle_window_focus(self, user_input: str) -> str:
-        from use_cases.system_queries import focus_window
+
         import re as _re
         # Extract what to focus
         m = _re.search(r'(?:focus on|switch to window|bring up|focus window)\s+(.+)', user_input, _re.IGNORECASE)
         fragment = m.group(1).strip() if m else user_input
         if self._cancelled():
             return "Stopped."
-        return focus_window(fragment)
+        return self._policy_tool("focus_window", {"title_fragment": fragment})
 
     # ── Task management handlers ──────────────────────────────────
 
@@ -1909,9 +2090,7 @@ class EmberAgent:
 
         if self._cancelled():
             return "Stopped."
-        task = self._task_mgr.add(title, due, priority)
-        due_str = f" (due: {due})" if due else ""
-        return f"Task added: {task['title']}{due_str}"
+        return self._policy_tool("add_task", {"title": title, "due_date": due, "priority": priority})
 
     def _handle_task_list(self, user_input: str) -> str:
         from use_cases.tasks import time_until_due
@@ -1939,8 +2118,7 @@ class EmberAgent:
                 return f"No task #{n}. You have {len(pending)} pending task(s)."
             if self._cancelled():
                 return "Stopped."
-            task = self._task_mgr.complete(pending[n - 1]["id"])
-            return f"Marked as done: {pending[n - 1]['title']}"
+            return self._policy_tool("complete_task", {"task_id": pending[n - 1]["id"]})
         # Title-based lookup
         title = _re.sub(
             r'^(?:complete|done|finish|mark|finished|close|done with|mark as done)\s+',
@@ -1956,8 +2134,7 @@ class EmberAgent:
         if len(pending) == 1:
             if self._cancelled():
                 return "Stopped."
-            self._task_mgr.complete(pending[0]["id"])
-            return f"Marked as done: {pending[0]['title']}"
+            return self._policy_tool("complete_task", {"task_id": pending[0]["id"]})
         all_pending = self._task_mgr.list_pending()
         lines = [f"Multiple tasks match '{title}'. Specify by number:"]
         for t in pending[:5]:
@@ -1975,8 +2152,7 @@ class EmberAgent:
                 return f"No task #{n}. You have {len(pending)} pending task(s)."
             if self._cancelled():
                 return "Stopped."
-            removed = self._task_mgr.remove(pending[n - 1]["id"])
-            return f"Removed: {pending[n - 1]['title']}" if removed else "Could not remove task."
+            return self._preview_task_removal([pending[n - 1]])
         # Title-based lookup
         title = _re.sub(
             r'^(?:clear|remove|delete|erase|drop)\s+',
@@ -1991,8 +2167,7 @@ class EmberAgent:
         if len(matches) == 1:
             if self._cancelled():
                 return "Stopped."
-            removed = self._task_mgr.remove(matches[0]["id"])
-            return f"Removed: {matches[0]['title']}" if removed else "Could not remove task."
+            return self._preview_task_removal(matches)
         all_pending = self._task_mgr.list_pending()
         lines = [f"Multiple tasks match '{title}'. Specify by number:"]
         for t in matches[:5]:
@@ -2003,15 +2178,21 @@ class EmberAgent:
 
     def _handle_task_clear(self, user_input: str = "") -> str:
         lower = user_input.lower()
-        if any(w in lower for w in ("all", "everything", "every task", "entire")):
-            if self._cancelled():
-                return "Stopped."
-            count = self._task_mgr.clear_all()
-            return f"Cleared all {count} task(s)."
-        if self._cancelled():
-            return "Stopped."
-        count = self._task_mgr.clear_completed()
-        return f"Cleared {count} completed task(s)."
+        all_tasks = any(w in lower for w in ("all", "everything", "every task", "entire"))
+        tasks = self._task_mgr.removal_candidates(all_tasks)
+        return self._preview_task_removal(tasks)
+
+    def _preview_task_removal(self, tasks):
+        if not tasks:
+            return "No tasks to remove."
+        lines = ["Remove these tasks?"]
+        for task in tasks:
+            lines.append(f"  #{task['id']} {task['title']}")
+        lines.append("Type yes to approve, or no to cancel.")
+        records = sorted(tasks, key=lambda task: task["id"])
+        return self._queue_preview("remove_tasks", {"ids": [task["id"] for task in records],
+                                                     "records": records},
+                                   "Remove the listed tasks.", "\n".join(lines))
 
     # ── Archive / file analysis handlers ─────────────────────────
 
@@ -2040,7 +2221,7 @@ class EmberAgent:
             return f"'{filename}' was not found — please provide the full path."
         if self._cancelled():
             return "Stopped."
-        return compress_to_zip([resolved])
+        return self._policy_tool("compress_to_zip", {"sources": [resolved]})
 
     def _handle_extract(self, user_input: str) -> str:
         from use_cases.file_ops import extract_archive
@@ -2066,7 +2247,7 @@ class EmberAgent:
             return f"'{filename}' was not found — please provide the full path."
         if self._cancelled():
             return "Stopped."
-        return extract_archive(resolved)
+        return self._policy_tool("extract_archive", {"src": resolved})
 
     def _handle_find_large_files(self, user_input: str) -> str:
         import re as _re, os
@@ -2082,11 +2263,14 @@ class EmberAgent:
             if folder_kw in lower:
                 root = folder_path
                 break
+        root = self._resolve_folder_from_text(lower, user_input) or root
         min_mb = 100
         m = _re.search(r'(\d+)\s*[mg]b', lower)
         if m:
             min_mb = int(m.group(1))
-        results = find_large_files(root, min_mb, 20)
+        args = self._read_scope("find_large_files", {"root": root or str(Path.home()),
+                                "min_mb": min_mb, "limit": 20})
+        results = find_large_files(**args)
         if not results:
             return f"No files larger than {min_mb} MB found."
         lines = [f"Files larger than {min_mb} MB ({len(results)} found):"]
@@ -2110,7 +2294,10 @@ class EmberAgent:
                 days = val * 365
             else:
                 days = val
-        results = find_old_files(None, days, 20)
+        root = self._resolve_folder_from_text(lower, user_input) or str(Path.home())
+        args = self._read_scope("find_old_files", {"root": root,
+                                "older_than_days": days, "limit": 20})
+        results = find_old_files(**args)
         if not results:
             return f"No files older than {days} days found."
         lines = [f"Files not modified in {days}+ days ({len(results)} found):"]
@@ -2132,7 +2319,9 @@ class EmberAgent:
             if folder_kw in lower:
                 root = folder_path
                 break
-        info = find_duplicate_files(root, 20)
+        root = self._resolve_folder_from_text(lower, user_input) or root
+        args = self._read_scope("find_duplicate_files", {"root": root or str(Path.home()), "limit": 20})
+        info = find_duplicate_files(**args)
         if info["duplicate_groups"] == 0:
             return "No duplicate files found."
         lines = [
@@ -2167,11 +2356,8 @@ class EmberAgent:
         for index, entry in enumerate(batch, 1):
             lines.append(f"{index}. {entry['original_path']} ({entry['state']})")
         lines.append("Type yes to confirm, no to cancel, or undo file N to select a file.")
-        self.pending_confirmation = {
-            "action": "undo_last", "description": "restore selected files",
-            "params": {"ids": [entry["id"] for entry in batch]},
-        }
-        return "\n".join(lines)
+        return self._queue_preview("undo_last", {"ids": [entry["id"] for entry in batch]},
+                                   "Restore selected files.", "\n".join(lines))
 
     def _handle_grep(self, user_input: str) -> str:
         from use_cases.file_analysis import grep_file
@@ -2201,7 +2387,8 @@ class EmberAgent:
                     break
         if not resolved:
             return f"'{filename}' was not found."
-        return grep_file(resolved, pattern)
+        args = self._read_scope("grep_file", {"path": resolved, "pattern": pattern})
+        return grep_file(**args)
 
     def _handle_content_search(self, user_input: str) -> str:
         """Search for a text pattern across all readable files in a folder."""
@@ -2255,7 +2442,8 @@ class EmberAgent:
             return f"Folder not found: {folder}"
 
         # --- Run the search ---
-        result = grep_folder(folder, pattern)
+        args = self._read_scope("grep_folder", {"folder": folder, "pattern": pattern})
+        result = grep_folder(**args)
 
         if "error" in result:
             return f"Search error: {result['error']}"
@@ -2278,7 +2466,8 @@ class EmberAgent:
         # If exactly one match, pre-load its full text for follow-up commands
         if len(matches) == 1:
             try:
-                doc_text = _read_full(Path(matches[0]["path"]), max_chars=15000)
+                args = self._read_scope("read_file", {"path": matches[0]["path"]})
+                doc_text = _read_full(Path(args["path"]), max_chars=15000)
                 if doc_text and not doc_text.startswith("[Binary") and not doc_text.startswith("[Image"):
                     self._ctx["last_doc_text"] = doc_text
                     self._ctx["last_doc_full"] = doc_text
@@ -2308,7 +2497,8 @@ class EmberAgent:
         files = _re.findall(ext_pat, user_input, _re.IGNORECASE)
         if len(files) < 2:
             return "Please specify two files to compare, e.g. 'diff report_v1.txt report_v2.txt'"
-        return diff_files(files[0], files[1])
+        args = self._read_scope("diff_files", {"path_a": files[0], "path_b": files[1]})
+        return diff_files(**args)
 
     def _handle_extract_patterns(self, user_input: str) -> str:
         from use_cases.file_analysis import extract_patterns
@@ -2337,7 +2527,8 @@ class EmberAgent:
         for pt in ("email", "url", "phone", "date", "ipv4"):
             if pt in lower or (pt == "ipv4" and "ip" in lower):
                 types.append(pt)
-        result = extract_patterns(resolved, types or None)
+        args = self._read_scope("extract_patterns", {"path": resolved, "pattern_types": types or None})
+        result = extract_patterns(**args)
         summary = result.pop("_summary", "")
         lines = [summary]
         for ptype, matches in result.items():
@@ -2366,6 +2557,12 @@ class EmberAgent:
         import os
         import re as _re
         from pathlib import Path as _P
+
+        paths = _explicit_paths(original)
+        if len(paths) > 1:
+            raise PolicyError("Specify one folder path.")
+        if paths:
+            return paths[0][0]
 
         home = os.path.expanduser("~")
         _KNOWN = [
@@ -2509,13 +2706,6 @@ class EmberAgent:
                 continue
             return path
 
-        # 6. Absolute path in original text
-        abs_m = _re.search(r'[A-Za-z]:\\[\w\\/ \-\.]+', original)
-        if abs_m:
-            candidate = abs_m.group().rstrip()
-            if _P(candidate).exists():
-                return candidate
-
         # 7. Context fallback
         return self._ctx.get("last_dir")
 
@@ -2635,6 +2825,8 @@ class EmberAgent:
             save_dir = raw_dir if os.path.isabs(raw_dir) else os.path.join(home, "Desktop")
 
         filename = params.get("filename", "document.md")
+        if not filename or filename in (".", "..") or any(c in filename for c in "/\\:"):
+            return "Specify a single file name within the selected folder."
         out_path = os.path.join(save_dir, filename)
 
         content = params.get("content", "")
@@ -2674,8 +2866,9 @@ class EmberAgent:
 
         if self._cancelled():
             return "Stopped."
-        result = write_document(out_path, content)
-        self._ctx["last_output_path"] = out_path
+        result = self._policy_tool("write_document", {"path": out_path, "content": content})
+        if not self.pending_confirmation and not result.startswith("Error:"):
+            self._ctx["last_output_path"] = out_path
         return result
 
     # ── Directory listing ─────────────────────────────────────────
@@ -2690,7 +2883,8 @@ class EmberAgent:
             return "Please specify a folder, e.g. 'list files in Downloads'"
 
         self._ctx["last_dir"] = folder
-        items = list_directory(folder)
+        args = self._read_scope("list_dir", {"path": folder})
+        items = list_directory(**args)
         if items and "error" in items[0]:
             return items[0]["error"]
 
@@ -2713,7 +2907,8 @@ class EmberAgent:
             return "Please specify a folder, e.g. 'explain what my Downloads folder contains'"
 
         self._ctx["last_dir"] = folder
-        info = folder_explain(folder)
+        args = self._read_scope("folder_explain", {"folder": folder})
+        info = folder_explain(**args)
         if "error" in info:
             return info["error"]
 
@@ -2766,9 +2961,9 @@ class EmberAgent:
                 break
 
         # Use large per-file budget so research papers get meaningful extraction
-        result = batch_read_folder(folder, ext_filter,
-                                   max_chars_per_file=15000,
-                                   max_total_chars=100000)
+        args = self._read_scope("batch_read_folder", {"folder": folder, "extensions": ext_filter,
+                                "max_chars_per_file": 15000})
+        result = batch_read_folder(**args, max_total_chars=100000)
         if "error" in result:
             return result["error"]
 
@@ -2778,7 +2973,7 @@ class EmberAgent:
 
         folder_name = os.path.basename(folder) or folder
         self._ctx["last_dir"] = folder
-        self._ctx["last_files"] = [f["name"] for f in files]
+        self._ctx["last_files"] = [str(Path(folder) / f["name"]) for f in files]
 
         names = ", ".join(f["name"] for f in files[:5])
         if len(files) > 5:
@@ -2884,7 +3079,8 @@ class EmberAgent:
         if not folder:
             return "Please specify a folder to compare documents in."
 
-        result = batch_read_folder(folder)
+        args = self._read_scope("batch_read_folder", {"folder": folder})
+        result = batch_read_folder(**args)
         if "error" in result:
             return result["error"]
 
@@ -2899,7 +3095,7 @@ class EmberAgent:
         combined, header = self._format_folder_docs(result, folder_name)
         self._ctx.update({
             "last_dir": folder,
-            "last_files": [f["name"] for f in files],
+            "last_files": [str(Path(folder) / f["name"]) for f in files],
             "last_doc_text": combined,
         })
 
@@ -2937,7 +3133,8 @@ class EmberAgent:
         if not folder:
             return "Please specify a folder, e.g. 'key topics across my Documents folder'"
 
-        result = batch_read_folder(folder)
+        args = self._read_scope("batch_read_folder", {"folder": folder})
+        result = batch_read_folder(**args)
         if "error" in result:
             return result["error"]
 
@@ -3135,6 +3332,8 @@ class EmberAgent:
     def _process(self, user_input: str) -> str:
         """Internal processing logic."""
         # Clarification flow takes priority (collecting answers to queued questions)
+        if self.pending_clarification is not None and user_input.lstrip().startswith(("{", "[")):
+            self.pending_clarification = None
         if self.pending_clarification is not None:
             cl_result = self._advance_clarification(user_input)
             self._store_turn(user_input, cl_result)
@@ -3145,6 +3344,12 @@ class EmberAgent:
         if conf_result is not None:
             return conf_result
 
+        if user_input.lstrip().startswith(("{", "[")):
+            calls = self._extract_tool_calls(user_input)
+            if not calls:
+                return "Invalid tool proposal."
+            return self._dispatch_proposals(calls)
+
         # Check special intents
         special = self._route_special_intents(user_input)
         if special is not None:
@@ -3154,8 +3359,11 @@ class EmberAgent:
         if self._cancelled():
             return "Stopped."
 
-        # Capture context
-        context_str = self.context_monitor.format_context()
+        if self.llm is None:
+            return "The local model is unavailable. Direct commands remain available."
+
+        # No passive desktop observations are part of the model prompt.
+        context_str = ""
         timestamp = datetime.now(timezone.utc).isoformat()
 
         system_msg = self._build_system_message(context_str, user_input)
@@ -3171,7 +3379,7 @@ class EmberAgent:
         if self._cancelled():
             return "Stopped."
         try:
-            response = self.llm.chat(messages)
+            response = self.llm.complete(messages)
         except Exception as e:
             logger.error("LLM call failed: %s", e)
             return f"[Error communicating with LLM: {e}]"
@@ -3179,63 +3387,20 @@ class EmberAgent:
         if self._cancelled():
             return "Stopped."
 
-        # Check for tool calls in response
+        if not isinstance(response, str):
+            return "Invalid local model response. No actions were executed."
         tool_calls_raw = self._extract_tool_calls(response)
         tool_calls_json = None
-
-        # If LLM returned a malformed tool call (e.g. params:"" instead of {}), recover it
-        if not tool_calls_raw and _looks_like_tool_call(response):
-            logger.warning("LLM returned malformed/bare tool call, attempting recovery: %r", response[:120])
-            tool_name_match = re.search(r'"tool"\s*:\s*"([^"]+)"', response)
-            if tool_name_match:
-                tool_name = tool_name_match.group(1)
-                if self.tools._tools.get(tool_name):
-                    tool_calls_raw = [{"tool": tool_name, "params": {}}]
-                else:
-                    response = "I'm not sure how to help with that. Could you rephrase your question?"
-            else:
-                response = "I'm not sure how to help with that. Could you rephrase your question?"
-
         if tool_calls_raw:
-            # Check if any tool call needs confirmation
-            needs_confirm = self._check_destructive(tool_calls_raw, user_input)
-            if needs_confirm:
-                self._store_turn(user_input, needs_confirm)
-                return needs_confirm
-
-            tool_results = self._execute_tools_with_interrupt(tool_calls_raw)
-            tool_calls_json = json.dumps([c["tool"] for c in tool_calls_raw])
-
-            # Build tool result message
-            result_lines = []
-            for call, result in zip(tool_calls_raw, tool_results):
-                result_lines.append(
-                    f"Tool `{call['tool']}` \u2192 "
-                    f"{'success' if result.success else 'error'}: "
-                    f"{json.dumps(result.result) if result.success else result.error}"
-                )
-            tool_result_msg = "\n".join(result_lines)
-
-            # Check if interrupted
-            if self._cancelled():
-                return f"Task interrupted. Partial results:\n{tool_result_msg}"
-
-            # Store intermediate assistant + tool_result in conversation store
-            self.conv_store.add(self.session_id, "assistant", response, tool_calls=tool_calls_json)
-            self.conv_store.add(self.session_id, "tool_result", tool_result_msg)
-
-            # Rebuild messages with tool results included and call LLM again
-            if not self._cancelled():
-                messages = self.ctx_manager.get_messages_for_llm(
-                    self.session_id, system_msg, f"[Tool results]\n{tool_result_msg}", self.llm,
-                )
-                if self._cancelled():
-                    return "Stopped."
-                try:
-                    response = self.llm.chat(messages)
-                except Exception as e:
-                    logger.error("LLM follow-up call failed: %s", e)
-                    response = f"[Tool results]\n{tool_result_msg}"
+            tools = {tool["name"]: tool["description"] for tool in self.tools.list_tools()}
+            offered = set(relevant_names(user_input, tools))
+            if any(call["tool"] not in offered for call in tool_calls_raw):
+                response = "The model proposed a tool outside the offered list. No actions were executed."
+            else:
+                response = self._dispatch_proposals(tool_calls_raw)
+            tool_calls_json = json.dumps([call["tool"] for call in tool_calls_raw])
+        elif _looks_like_tool_call(response) or response.lstrip().startswith(("{", "[", "```")):
+            response = "Invalid tool proposal. No actions were executed."
 
         if self._cancelled():
             return "Stopped."
@@ -3243,53 +3408,51 @@ class EmberAgent:
                          tool_calls_json=tool_calls_json, timestamp=timestamp)
         return response
 
-    def _check_destructive(self, tool_calls: list[dict], user_input: str) -> Optional[str]:
-        """Check if tool calls require confirmation. Returns confirmation message or None."""
-        if not self.config.confirm_destructive:
-            return None
+    def _dispatch_proposals(self, calls):
+        """Validate a complete proposal before any action takes effect."""
+        registry = self._registry()
+        if not isinstance(calls, list) or not 1 <= len(calls) <= MAX_CALLS:
+            return "Invalid proposal list."
+        prepared = []
+        decisions = []
+        try:
+            for call in calls:
+                args, _, decision = registry.decision(
+                    call["tool"], call["params"], self._identity(), "proposal")
+                if decision == "deny":
+                    raise PolicyError("The policy denied a tool proposal.")
+                prepared.append({"tool": call["tool"], "params": args})
+                decisions.append(decision)
+        except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+            return f"Invalid tool proposal. {exc}"
 
-        for call in tool_calls:
-            tool_name = call.get("tool", "")
-            params = call.get("params", {})
-
-            if tool_name == "run_shell":
-                cmd = params.get("cmd", "").lower()
-                if any(d in cmd for d in _DESTRUCTIVE_SHELL):
-                    self.pending_confirmation = {
-                        "action": "run_shell",
-                        "params": params,
-                        "description": f"Run command: {params.get('cmd', '')}",
-                    }
-                    return f"This command may be destructive: `{params.get('cmd', '')}`\nProceed? (yes/no)"
-
-            elif tool_name == "delete_file":
-                path = params.get("path", "")
-                self.pending_confirmation = {
-                    "action": "delete_file",
-                    "params": params,
-                    "description": f"Delete: {path}",
-                }
-                return f"About to delete: `{path}`\nProceed? (yes/no)"
-
-            elif tool_name == "organize_folder":
-                if not params.get("preview_only", True):
-                    folder = params.get("folder", "")
-                    if not folder or not os.path.isdir(folder):
-                        return "Please specify an existing folder to organize."
-                    return self._preview_organize(folder, by_type=True)
-
-        return None
-
-    def _execute_tools_with_interrupt(self, calls: list[dict]) -> list[ToolResult]:
-        """Execute tool calls, checking interrupt flag between calls."""
+        removals = [call for call in prepared
+                    if call["tool"] in ("remove_task", "clear_completed_tasks")]
+        if removals:
+            if len(prepared) != 1:
+                return "Request task removal as a separate action."
+            call = removals[0]
+            tasks = (self._task_mgr.select_ids([call["params"]["task_id"]])
+                     if call["tool"] == "remove_task" else self._task_mgr.removal_candidates())
+            return self._preview_task_removal(tasks)
+        organize = [call for call in prepared if call["tool"] == "organize_folder"
+                    and not call["params"]["preview_only"]]
+        if organize:
+            if len(prepared) != 1:
+                return "Request file organization as a separate action."
+            return self._preview_organize(organize[0]["params"]["folder"], by_type=True)
+        if "preview" in decisions:
+            return self._preview_tools(prepared, "proposal")
         results = []
-        for call in calls:
+        for call in prepared:
             if self._cancelled():
-                results.append(ToolResult(success=False, error="Interrupted"))
+                return "Stopped."
+            result = registry.execute_tool(call["tool"], call["params"],
+                                           identity=self._identity(), cancelled=self._cancelled)
+            results.append(str(result.result) if result.success else f"Error: {result.error}")
+            if not result.success:
                 break
-            result = self.tools.execute_tool(call["tool"], call.get("params", {}))
-            results.append(result)
-        return results
+        return "\n".join(results)
 
     def _store_turn(self, user_input: str, response: str,
                     context_str: str = "", tool_calls_json: str = None,
@@ -3316,53 +3479,32 @@ class EmberAgent:
                 {"session_id": self.session_id, "role": "assistant", "timestamp": timestamp},
             )
         self.conv_store.enforce_max(self.config.max_total_conversations)
-        threading.Thread(
-            target=self.ctx_manager.maybe_trigger_summarization,
-            args=(self.session_id, self.llm),
-            daemon=True,
-        ).start()
+        if self.llm is not None:
+            threading.Thread(
+                target=self.ctx_manager.maybe_trigger_summarization,
+                args=(self.session_id, self.llm),
+                daemon=True,
+            ).start()
 
     def _extract_tool_calls(self, text: str) -> list[dict]:
-        """Extract tool call JSON from LLM response text."""
-        calls = []
-
-        # Try to find JSON array of tool calls
-        array_pattern = r'\[\s*\{[^[\]]*"tool"\s*:.*?\}\s*\]'
-        array_match = re.search(array_pattern, text, re.DOTALL)
-        if array_match:
-            try:
-                parsed = json.loads(array_match.group())
-                if isinstance(parsed, list):
-                    for item in parsed:
-                        if "tool" in item:
-                            calls.append({
-                                "tool": item["tool"],
-                                "params": item.get("params", {}),
-                            })
-                    return calls
-            except json.JSONDecodeError:
-                pass
-
-        # Try to find single tool call JSON objects
-        obj_pattern = r'\{[^{}]*"tool"\s*:\s*"[^"]+"\s*,\s*"params"\s*:\s*\{[^{}]*\}[^{}]*\}'
-        for match in re.finditer(obj_pattern, text, re.DOTALL):
-            try:
-                parsed = json.loads(match.group())
-                if "tool" in parsed:
-                    calls.append({
-                        "tool": parsed["tool"],
-                        "params": parsed.get("params", {}),
-                    })
-            except json.JSONDecodeError:
-                continue
-
+        """Parse one complete JSON proposal or an array of proposals."""
+        if not isinstance(text, str) or len(text) > 131072:
+            return []
+        value = text.strip()
+        if value.startswith("```json\n") and value.endswith("\n```"):
+            value = value[8:-4]
+        try:
+            parsed = parse_json(value)
+        except (ValueError, RecursionError):
+            return []
+        calls = parsed if isinstance(parsed, list) else [parsed]
+        if not 1 <= len(calls) <= MAX_CALLS:
+            return []
+        if any(not isinstance(call, dict) or set(call) != {"tool", "params"}
+               or not isinstance(call["tool"], str) or not isinstance(call["params"], dict)
+               for call in calls):
+            return []
         return calls
-
-    def _execute_tools(self, calls: list[dict]) -> list[ToolResult]:
-        """Execute tool calls — parallel if multiple."""
-        if len(calls) == 1:
-            return [self.tools.execute_tool(calls[0]["tool"], calls[0]["params"])]
-        return self.tools.execute_parallel(calls)
 
     def run_interactive_loop(self) -> None:
         """Run an interactive REPL."""

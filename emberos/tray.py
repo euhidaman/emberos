@@ -1,37 +1,26 @@
 """System tray icon and mini-GUI for EmberOS-Windows."""
 
-import json
 import logging
 import os
 import threading
 from pathlib import Path
+import requests
+from emberos.local_access import api_base, api_get, api_post
+from emberos.platform_runtime import runtime_python, background_process_flags
 
 logger = logging.getLogger("emberos.tray")
 ROOT_DIR = Path(__file__).resolve().parent.parent
-API_BASE = "http://127.0.0.1:8766"
 
 
 def _load_api_base() -> str:
-    """Load the agent API base URL from config."""
-    try:
-        cfg_path = ROOT_DIR / "config" / "default.json"
-        if cfg_path.exists():
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            port = data.get("agent_api_port", 8766)
-            host = data.get("server_host", "127.0.0.1")
-            return f"http://{host}:{port}"
-    except Exception:
-        pass
-    return API_BASE
+    return api_base()
 
 
 def _query_agent(text: str) -> str:
     """Send a query to the agent service via HTTP."""
-    import requests
     base = _load_api_base()
     try:
-        resp = requests.post(
+        resp = api_post(
             f"{base}/query",
             json={"input": text},
             timeout=120,
@@ -47,10 +36,9 @@ def _query_agent(text: str) -> str:
 
 def _get_status() -> dict:
     """Get service status."""
-    import requests
     base = _load_api_base()
     try:
-        resp = requests.get(f"{base}/status", timeout=10)
+        resp = api_get(f"{base}/status", timeout=10)
         if resp.status_code == 200:
             return resp.json()
     except Exception:
@@ -60,10 +48,9 @@ def _get_status() -> dict:
 
 def _restart_agent() -> str:
     """Ask the service to restart."""
-    import requests
     base = _load_api_base()
     try:
-        resp = requests.post(f"{base}/restart", timeout=30)
+        resp = api_post(f"{base}/restart", timeout=30)
         if resp.status_code == 200:
             return "Agent restarted successfully"
         return f"Restart failed: {resp.text}"
@@ -74,14 +61,14 @@ def _restart_agent() -> str:
 def _open_chat_dialog():
     """Launch the full EmberOS GUI window as a subprocess."""
     import subprocess
-    import sys
-    venv_py = ROOT_DIR / "env" / "venv" / "Scripts" / "python.exe"
-    py = str(venv_py) if venv_py.exists() else sys.executable
+    # Tk may be available in the Windows venv even if the embedded runtime lacks it.
+    tk_python = ROOT_DIR / "env" / "venv" / "Scripts" / "python.exe"
+    py = str(tk_python if os.name == "nt" and tk_python.is_file() else runtime_python(ROOT_DIR))
     try:
         subprocess.Popen(
             [py, "-m", "emberos.gui"],
             cwd=str(ROOT_DIR),
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=background_process_flags(),
         )
     except Exception as e:
         logger.error("Failed to launch GUI: %s", e)
