@@ -404,3 +404,168 @@ The check compared six copied project files with their original bytes after exac
 | Copied project and runtime files | 1,109,076 bytes |
 
 The disk value excludes installed dependencies and model packs. The two-core and 4 GiB limits remain engineering targets. Pillow was present. The PDF and DOCX libraries were absent. Native Windows and macOS behavior, ARM64, live models, GPU fallback, desktop permissions, acoustic latency, and native PDF, DOCX, and FFmpeg output remain unverified.
+
+## Offline model packs
+
+Use the same model runtime contract on Windows, macOS, and Linux. The service uses no model during startup. The CPU path requires no accelerator library or detector. No model adapter downloads weights.
+
+### Install from local files
+
+Use a user-owned, disposable project copy for the initial checks. Use Python 3.11 and local CPU wheels for the correct OS and architecture. Install Tk from a local OS package or a Python distribution with Tk for the portable desktop.
+
+On Windows, use an installed Python 3.11 interpreter or the existing EmberOS Python interpreter.
+
+```powershell
+py -3.11 -m venv env/venv
+env\venv\Scripts\python.exe -m pip install --no-index --find-links "$env:EMBER_WHEELS" requests click rich prompt-toolkit psutil pywin32
+```
+
+On macOS and Linux, use a native Python 3.11 interpreter.
+
+```sh
+python3.11 -m venv env/venv
+env/venv/bin/python -m pip install --no-index --find-links "$EMBER_WHEELS" requests click rich prompt-toolkit psutil
+```
+
+Use the local wheel directory supplied for the test system. The native Windows and macOS process checks require `psutil`. The Windows runtime key directory also requires `pywin32`. Linux uses its own process interfaces for the model checks.
+
+1. Obtain the local model, its compatible native CPU runtime, and the required native libraries from an authorized source.
+2. Obtain trusted SHA-256 digests for the files.
+3. Put the files and `pack.json` in a directory below `models/packs`.
+4. Use the pack verifier with the actual pack directory.
+5. Start the service after the verifier succeeds.
+
+Use `EMBER_MODEL_PACK` for the path to the actual local pack directory.
+
+```powershell
+env\venv\Scripts\python.exe -B -m emberos.model_packs "$env:EMBER_MODEL_PACK"
+```
+
+```sh
+env/venv/bin/python -B -m emberos.model_packs "$EMBER_MODEL_PACK"
+```
+
+The verifier checks the manifest, local paths, OS, architecture, GGUF header, and file digests. The manifest must come from a trusted source. The native runtime checks the tensor format and chat template when it opens the model. A successful file check alone cannot certify live model compatibility.
+
+### Pack contract
+
+Each manifest uses the following fields. The pack provider supplies the actual file names, digests, capabilities, and memory requirements.
+
+| Field | Required value |
+|---|---|
+| `version` | Integer `1` |
+| `family` | `needle-3`, `bonsai-1.7b`, `bonsai-2-2b`, or `bitnet` |
+| `runtime` | `bitnet` for BitNet or `llama.cpp` for a compatible native build for the other families |
+| `os` | `windows`, `macos`, or `linux` |
+| `arch` | `x86_64` or `arm64` |
+| `model` | Relative path to a GGUF version 2 or 3 file |
+| `cpu_binary` | Relative path to the native CPU server executable |
+| `memory_mib` | Measured or documented upper estimate for CPU runtime memory in MiB |
+| `capabilities` | Array with `proposals`, `text`, or both |
+| `files` | Object that maps each model and CPU runtime file path to its trusted lowercase SHA-256 digest |
+| `accelerator` | Optional object with `backend` set to `cuda`, a separate `binary`, `memory_mib`, and `files` with digests |
+
+The CPU executable must support the model architecture and quantization. Use a CPU-only build for the target OS and CPU instruction set. Do not assume AVX2. The native runtime must accept the service's model, loopback, context, thread, batch, slot, GPU layer, and API key file arguments.
+
+The runtime must provide `/health` and `/v1/chat/completions`. It must reject unauthenticated completion requests. EmberOS verifies the connected socket against its own child process before it sends a key or task data.
+
+The service accepts complete assistant text replies with a `stop` finish reason. The policy validates tool proposals before it permits effects. Invalid or incomplete replies cannot dispatch a tool.
+
+The service also accepts the existing configured BitNet model path. It searches for a native executable in `bitnet/cpu` before the legacy BitNet directories. For new installations, use the verified manifest procedure. Use trusted files for an existing legacy installation.
+
+### Configuration and resource limits
+
+Set these fields in `config/default.json` or the `[llm]` section of `config/emberos.toml`.
+
+| Field | Default and purpose |
+|---|---|
+| `model_family` | `auto` selects the smallest compatible pack by actual weight file size |
+| `model_pack_dir` | `models/packs` |
+| `model_timeout_seconds` | 120 seconds for file checks, startup, and inference |
+| `model_memory_mib` | 3,072 MiB for the model process |
+| `context_size` | 4,096 tokens |
+| `max_tokens` | 512 tokens for each reply |
+| `threads` | Automatic. Use at most two available cores by default |
+| `gpu_mode` and `gpu_layers` | `cpu` and `0` |
+
+The service selects packs with the capability for the request. It also checks the available memory. An explicit family restricts the selection. An existing custom BitNet path has priority in automatic mode if the pack fits.
+
+Each inference request has a single native process with one inference slot. Linux also applies an address-space limit to CPU execution. Windows uses a job object with a process memory limit. The service checks resident memory during inference on all three systems. A resident memory check cannot prevent every transient allocation.
+
+The service releases the model on completion, Stop, or failure. Pause suspends the owned native process. The request deadline continues during Pause. If the deadline expires, the service releases the model and reports the failure after Resume.
+
+The CPU build remains separate from any optional CUDA build. To opt in, set `EMBEROS_ENABLE_CUDA=1`, `gpu_mode="cuda"`, and a positive `gpu_layers`. Verify the optional accelerator files with the pack verifier and `--cuda`. The service checks the native device report and available device memory before it uses CUDA.
+
+The optional accelerator gets at most half the time that remains for the request. If the accelerator probe or runtime fails, the service can retry inference on the CPU within the same deadline. The service retains the same task and approval state. No action occurs from a partial model reply.
+
+The existing optional embedding configuration uses `EMBEROS_EMBEDDING_PATH`. It opens a local embedding pack only for a recall request. The embedding store uses CPU and offline options. SQLite remains the default memory store. Embedding memory after recall and live embedding behavior require native checks.
+
+### Native smoke procedure for models
+
+Run these checks on each OS with its native Python and local dependencies. Use copies of actual project files. Keep the model packs absent for the initial checks.
+
+**Windows**
+
+```powershell
+env\venv\Scripts\python.exe -B -m unittest discover -s tests -p test_local_models.py -v
+env\venv\Scripts\python.exe -B -m unittest discover -s tests -v
+env\venv\Scripts\python.exe -B -m emberos.service
+```
+
+**macOS and Linux**
+
+```sh
+env/venv/bin/python -B -m unittest discover -s tests -p test_local_models.py -v
+env/venv/bin/python -B -m unittest discover -s tests -v
+env/venv/bin/python -B -m emberos.service
+```
+
+1. Use the same interpreter in a second terminal to run `-B -m emberos.cli status`.
+2. Query a directory with copies of project files.
+3. Check that the service reports an unloaded model after the request.
+4. Request text inference with no pack.
+5. Check that the service reports the unavailable model.
+6. Repeat with an authorized, verified CPU pack on a machine permitted to run models.
+7. Check the actual reply, model child process, resource use, and task state.
+8. Request Pause and Resume during a long inference request.
+9. Request Stop during inference.
+10. Check that the process exits and the service accepts another direct command.
+11. Repeat the checks for each installed family and architecture.
+12. Test optional acceleration only with authorized accelerator hardware.
+
+Record startup, idle CPU, peak resident memory, disk use, inference latency, and the model process state. Record actual CPU and GPU backends. Check that the same approval cannot cause a repeated effect after a runtime failure.
+
+### Phase 06 Linux observations
+
+The test system ran Python 3.11.4 on Linux x86-64 with kernel `5.14.0-741.37.1.el9_9.0.1.x86_64`. The temporary project used overlayfs. The process had two allowed CPU cores and a 4 GiB address-space limit. This limit does not establish a verified system RAM minimum.
+
+The real service and CLI used copies of two project files. Both files retained their original bytes. No model packs, GPU runtime, microphone, or desktop device were in use. The service used two inference threads in its configuration and zero GPU layers.
+
+| Measurement | Result |
+|---|---:|
+| Startup to authenticated status | 194.57 ms |
+| Idle CPU over 2 seconds | 0 ticks at 100 ticks/s |
+| Peak resident memory | 45,088 KiB |
+| Direct directory CLI request | 251.87 ms |
+| Unavailable model API request | 3.60 ms |
+| Model child processes at idle and after both requests | 0 |
+| Copy size with source, test data, and logs | 1,083,515 bytes |
+
+The process exited with code 0. The service removed its API credential. Its memory maps contained no CUDA, Vulkan, Torch, or ONNX Runtime library from the check list. The disk value excludes installed dependencies and model packs.
+
+The final suite has 142 tests, with zero skips. Fourteen new tests use actual project files and local process state. Python syntax passed for 53 sources. The XML parser passed for four desktop files. PowerShell was unavailable on the test system.
+
+The model-free native tests use real loopback file servers. They check connected socket ownership, file digests, memory limits, pause, resume, cancellation, and time limits. These tests do not exercise a model server. The prior fixture-based model tests remain part of the regression suite.
+
+| Capability | Windows | macOS | Linux |
+|---|---|---|---|
+| CPU configuration and model-free startup | Native check pending | Native check pending | Real service and CLI passed on x86-64 |
+| Local file checks and native process controls | Native check pending | Native check pending | Real file and loopback process checks passed |
+| BitNet inference | Unverified | Unverified | No pack or runtime in the test copy |
+| Needle 3 inference | Unverified | Unverified | No pack or runtime in the test copy |
+| Bonsai 1.7B and Bonsai 2 2B inference | Unverified | Unverified | No pack or runtime in the test copy |
+| CUDA probe, offload, and CPU retry | Unverified | Unverified | No accelerator use authorized |
+| ARM64 CPU execution | Unverified | Unverified | No native ARM64 check |
+| Model inference latency and peak memory | Unverified | Unverified | No live model execution authorized |
+
+Native Windows key ACLs, native macOS listener permissions, model format compatibility, live generation cancellation, and abrupt service exit with a loaded model remain unverified. Acoustic latency and native desktop behavior remain unverified.

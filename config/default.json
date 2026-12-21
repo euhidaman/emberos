@@ -1,5 +1,9 @@
 {
     "model_path":  "models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf",
+    "model_family": "auto",
+    "model_pack_dir": "models/packs",
+    "model_timeout_seconds": 120,
+    "model_memory_mib": 3072,
     "server_host":  "127.0.0.1",
     "server_port":  8765,
     "context_size":  4096,

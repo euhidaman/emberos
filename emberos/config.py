@@ -24,6 +24,10 @@ ROOT_DIR = _get_root()
 @dataclass
 class Config:
     model_path: str = "models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf"
+    model_family: str = "auto"
+    model_pack_dir: str = "models/packs"
+    model_timeout_seconds: int = 120
+    model_memory_mib: int = 3072
     server_host: str = "127.0.0.1"
     server_port: int = 8765
     context_size: int = 4096
@@ -144,7 +148,7 @@ def load_config() -> Config:
     cfg.cpu_arch = platform.machine().lower()
     cfg.cpu_threads = cpu_count
     if not isinstance(cfg.threads, int) or cfg.threads < 1:
-        cfg.threads = max(1, cpu_count - 1)
+        cfg.threads = min(2, cpu_count)
     cfg.threads = min(cfg.threads, cpu_count)
     # Legacy installers selected CUDA automatically. Require explicit runtime
     # opt-in to use a CUDA build; ordinary startup needs no GPU driver.

@@ -1,5 +1,5 @@
 import unittest
-from scripts.patch_bitnet import configure
+from scripts.patch_bitnet import CPU_OPTIONS, configure
 
 
 class StaticBuild(unittest.TestCase):
@@ -10,9 +10,12 @@ class StaticBuild(unittest.TestCase):
         updated = configure(source)
         self.assertIn('"build", "-DBUILD_SHARED_LIBS=OFF", *FLAGS', updated)
         self.assertEqual(updated.count("-DBUILD_SHARED_LIBS=OFF"), 1)
+        for option in CPU_OPTIONS:
+            self.assertEqual(updated.count(f"-D{option}=OFF"), 1)
         self.assertEqual(configure(updated), updated)
 
     def test_unknown_or_conflicting_upstream_stops_build(self):
-        for source in ['pass', 'run_command(["cmake", "-B", "build", "-DBUILD_SHARED_LIBS=ON"])']:
+        for source in ['pass', 'run_command(["cmake", "-B", "build", "-DBUILD_SHARED_LIBS=ON"])',
+                       'run_command(["cmake", "-B", "build", "-DGGML_CUDA=ON"])']:
             with self.assertRaises(ValueError):
                 configure(source)

@@ -15,6 +15,16 @@ Windows, macOS, and Linux are product targets. The assistant must work on a CPU-
 
 The optional voice process has push-to-talk, speech-onset pause, local speech output, and an echo cancellation adapter. The desktop clients show the microphone state and recognized speech. See the [desktop guide](desktop/README.md#optional-local-voice) for local voice packs, portable entry points, native smoke tests, and current evidence. The native desktop and audio checks remain incomplete.
 
+## Offline inference
+
+The service starts with no model process. Direct file and task commands use no weights. A request that needs inference selects a compatible local pack. The runtime releases the model after each completion.
+
+CPU execution is the default. The default limit is two inference threads, a context of 4,096 tokens, and 512 output tokens. The model process has a 3,072 MiB memory limit and a 120-second request limit. The service checks available memory before it starts a model.
+
+Use a verified local CPU pack for BitNet, Needle 3, Bonsai 1.7B, or Bonsai 2 2B. Each pack requires a compatible GGUF file and native runtime. Live compatibility for these families remains unverified in phase 06. See the pack instructions and the native smoke procedure. [Offline model packs](desktop/README.md#offline-model-packs)
+
+The Windows setup installs the basic dependencies by default. The optional legacy online BitNet build requires the explicit `-InstallBitNet` switch. The offline procedure uses local files and wheels on all three platforms.
+
 ## Local access and approvals
 
 Start the service under your user account. The loopback health check returns a fixed liveness response. All other API routes require the current user's credential. The clients verify the local listener before they send a credential or a query.

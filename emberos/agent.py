@@ -16,7 +16,7 @@ from emberos.file_intent import (organize_request, looks_like_file_action, HELP 
 from emberos.bitnet_manager import BitNetManager
 from emberos.config import Config, load_config
 from emberos.context import SystemContextMonitor
-from emberos.llm_client import LLMClient
+from emberos.model_packs import ModelError
 from emberos.memory import ConversationStore, VectorStore, ContextWindowManager
 from emberos.snapshot import SnapshotManager
 from emberos.tools import ToolRegistry, RECOVERABLE_OUTPUTS
@@ -426,27 +426,12 @@ class EmberAgent:
 
         # Components
         self.bitnet = BitNetManager(self.config)
-        self.llm = LLMClient(
-            host=self.config.server_host,
-            port=self.config.server_port,
-            temperature=self.config.temperature,
-            max_tokens=self.config.max_tokens,
-        )
+        self.connect_runtime()
         self.tools = ToolRegistry(task_manager=lambda: self._task_mgr)
         self.session_id = str(uuid.uuid4())
         self.conv_store = ConversationStore(str(self.config.abs_memory_db_path))
         self.vector_store = None
-        embedding_path = os.environ.get("EMBEROS_EMBEDDING_PATH")
-        if embedding_path and os.path.isdir(embedding_path):
-            try:
-                self.vector_store = VectorStore(
-                    str(self.config.abs_vector_store_path),
-                    cache_dir=str(self.config.abs_sentence_transformer_cache),
-                    model_path=os.path.abspath(embedding_path),
-                )
-            except Exception as error:
-                logger.warning("Local embeddings unavailable (%s). SQLite remains active.",
-                               type(error).__name__)
+        self._embedding_path = os.environ.get("EMBEROS_EMBEDDING_PATH")
         self.ctx_manager = ContextWindowManager(self.config)
         self.ctx_manager.bind_stores(self.conv_store, self.vector_store)
         self.context_monitor = SystemContextMonitor()
@@ -471,8 +456,6 @@ class EmberAgent:
             "last_summary": "",
             "last_output_path": None,
         }
-
-        self._server_started = False
 
     @staticmethod
     def _truncate_text(text: str, limit: int) -> str:
@@ -503,6 +486,8 @@ class EmberAgent:
             + ", ".join(tool_signatures)
         )
 
+        if any(kw in user_input.lower() for kw in _RECALL_KEYWORDS):
+            self._load_embeddings()
         if self.vector_store is not None and any(kw in user_input.lower() for kw in _RECALL_KEYWORDS):
             try:
                 past_hits = self.vector_store.search(user_input, top_k=2)
@@ -517,6 +502,24 @@ class EmberAgent:
                 logger.debug("Vector recall failed", exc_info=True)
 
         return system_msg
+
+    def _load_embeddings(self):
+        """Open an optional pack only for a recall request."""
+        if self.vector_store is not None or not self._embedding_path:
+            return
+        if not os.path.isdir(self._embedding_path):
+            logger.warning("The local embedding pack is unavailable.")
+            return
+        try:
+            self.vector_store = VectorStore(
+                str(self.config.abs_vector_store_path),
+                cache_dir=str(self.config.abs_sentence_transformer_cache),
+                model_path=os.path.abspath(self._embedding_path),
+            )
+            self.ctx_manager.bind_stores(self.conv_store, self.vector_store)
+        except Exception as error:
+            logger.warning("Local embeddings unavailable (%s). SQLite remains active.",
+                           type(error).__name__)
 
     @property
     def notes_mgr(self):
@@ -543,63 +546,37 @@ class EmberAgent:
         except Exception:
             pass
 
-        # A model-free service must not query an unrelated runtime.
-        self.disconnect_runtime()
-        # Start BitNet server
-        try:
-            self.bitnet.start_server()
-            if self.bitnet.wait_for_server(timeout=120):
-                self.connect_runtime()
-                self._warmup_llm()
-                logger.info("Agent fully started")
-            else:
-                logger.error("BitNet server failed to start")
-        except OSError as e:
-            logger.warning("Local inference unavailable. Direct commands remain active: %s", e)
+        # No model executable, embedding library or weights are opened here.
+        self.connect_runtime()
+        logger.info("Agent ready. The local model runtime is idle.")
 
     def disconnect_runtime(self):
         self.llm = None
-        self._server_started = False
 
     def connect_runtime(self):
-        """Connect to the local runtime after a successful startup or restart."""
-        self.llm = LLMClient(host=self.config.server_host, port=self.bitnet.server_port,
-                             temperature=self.config.temperature, max_tokens=self.config.max_tokens)
-        self.llm.cancelled = self._cancelled
-        self._server_started = True
+        """Expose the lazy local client after startup or reset."""
+        self.llm = self.bitnet
+        self.bitnet.cancelled = self._model_cancelled
+        self.bitnet.paused = self._model_paused
+        self.bitnet.wait_at_pause = self._model_pause_checkpoint
 
-    def _warmup_llm(self) -> None:
-        """Send a trivial request to prime the model's KV cache.
+    def _model_cancelled(self):
+        """Check Stop without blocking a native process at a pause boundary."""
+        job = getattr(self, "job_token", None)
+        return job.cancelled.is_set() if job is not None else self.interrupt_flag
 
-        The first inference after a cold model load is error-prone on some
-        hardware (ConnectionResetError / OOM).  Warming up here means the
-        first real user request hits an already-initialised model.
-        If the warmup itself crashes BitNet, the server is restarted once
-        and a second warmup is attempted.
-        """
-        for attempt in range(2):
-            try:
-                self.llm.chat(
-                    [{"role": "user", "content": "hi"}],
-                    max_tokens=3,
-                )
-                logger.info("LLM warmup OK")
-                return
-            except Exception as exc:
-                logger.warning("LLM warmup failed (attempt %d): %s", attempt + 1, exc)
-                if attempt == 0:
-                    logger.info("Restarting BitNet after warmup failure...")
-                    if self.bitnet.restart_server():
-                        self.llm = LLMClient(
-                            host=self.config.server_host,
-                            port=self.bitnet.server_port,
-                            temperature=self.config.temperature,
-                            max_tokens=self.config.max_tokens,
-                        )
-                    else:
-                        logger.error("BitNet restart failed — LLM unavailable")
-                        return
-        logger.warning("LLM warmup could not complete — first user request may be slow")
+    def _model_paused(self):
+        job = getattr(self, "job_token", None)
+        return job is not None and job.state in ("pausing", "paused")
+
+    def _model_pause_checkpoint(self, timeout):
+        job = getattr(self, "job_token", None)
+        if job is not None:
+            job.checkpoint(timeout=timeout)
+
+    def _inference_available(self, purpose="text"):
+        return self.llm is not None and (
+            not isinstance(self.llm, BitNetManager) or self.llm.available(purpose))
 
     def stop(self) -> None:
         """Stop all agent components."""
@@ -621,6 +598,8 @@ class EmberAgent:
                 return self._process(user_input)
             except InterruptedError:
                 return "Stopped."
+            except ModelError as exc:
+                return str(exc)
             except (PolicyError, OSError, ValueError) as exc:
                 self.pending_confirmation = None
                 return f"The policy stopped the action. {exc}"
@@ -639,7 +618,7 @@ class EmberAgent:
                 args = self._read_scope("analyze_files", {"file_paths": paths,
                                         "user_message": user_input or "Analyze the attached files"})
                 result = analyze_attached_files(
-                    **args, llm_client=self.llm if self._server_started else None)
+                    **args, llm_client=self.llm if self._inference_available() else None)
             except (PolicyError, ValueError, OSError) as exc:
                 return f"Cannot read the attached files. {exc}"
             return "Stopped." if self._cancelled() else result
@@ -980,7 +959,8 @@ class EmberAgent:
         For chained tools the handlers are called in sequence; context (_ctx)
         flows naturally between them since each handler reads/writes self._ctx.
         """
-        if not self.llm:
+        if not self.llm or (isinstance(self.llm, BitNetManager)
+                            and not self.llm.available("proposals")):
             return None
 
         from emberos.router import route
@@ -1375,7 +1355,7 @@ class EmberAgent:
 
         def summarize_checked(path):
             args = self._read_scope("summarize_file", {"path": path})
-            return summarize_file(**args, llm_client=self.llm)
+            return summarize_file(**args, llm_client=self.llm if self._inference_available() else None)
 
         # --- Vague/no-extension reference: "summarize the proposal", "read that PDF" ---
         if not filename:
@@ -1671,19 +1651,6 @@ class EmberAgent:
         # Use first line or first 50 chars as title
         title = content.split("\n")[0][:50]
 
-        # If no explicit tags, try LLM-suggested tags
-        if not tags:
-            try:
-                tag_prompt = (f"Suggest 2-3 short tags (single words) for this note, "
-                              f"comma-separated, no other text: {content[:200]}")
-                tag_resp = self.llm.chat([
-                    {"role": "system", "content": "Reply with only comma-separated tags."},
-                    {"role": "user", "content": tag_prompt},
-                ])
-                tags = [t.strip().lower().strip("#")[:50] for t in tag_resp.split(",") if t.strip()][:3]
-            except Exception:
-                pass
-
         if self._cancelled():
             return "Stopped."
         args = {"title": title, "content": content, "tags": tags}
@@ -1931,7 +1898,9 @@ class EmberAgent:
         if by_type:
             result = organize_folder_by_type(folder)
         else:
-            result = smart_organize_folder(folder, llm_client=self.llm, preview_only=True)
+            result = smart_organize_folder(
+                folder, llm_client=self.llm if self._inference_available("proposals") else None,
+                preview_only=True)
         if "error" in result:
             return result["error"]
 
@@ -1940,6 +1909,8 @@ class EmberAgent:
             return f"No files to organize in {folder}."
 
         lines = [f"Organization preview ({len(moves)} files):"]
+        if result.get("document_type_groups"):
+            lines.append("Local content analysis unavailable. Documents use file type groups.")
         for move in moves:
             lines.append(f"  {move['source']} → {move['destination']}")
         lines.append("Type 'yes' to proceed, or 'no' to cancel.")
@@ -2768,68 +2739,6 @@ class EmberAgent:
             return self._execute_create_doc(params)
         return f"[Unknown clarification intent: {intent}]"
 
-    def _offline_doc_template(self, topic: str, reference_text: str = "") -> str:
-        """Generate a basic document template without the LLM.
-
-        Parses names, amounts, and key actions from the topic text and produces
-        a short professional email or a plain structured document as appropriate.
-        """
-        import re as _re
-        lower = topic.lower()
-
-        is_email = any(w in lower for w in ("email", "e-mail", "follow-up", "follow up", "letter", "memo"))
-
-        # Extract recipient name: "to <Name>" where Name starts with a capital
-        name_m = _re.search(r'\bto\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b', topic)
-        recipient = name_m.group(1) if name_m else ""
-
-        # Extract dollar amounts from topic + snippet of reference
-        combined = topic + " " + reference_text[:600]
-        amounts = _re.findall(r'\$[\d,]+(?:\.\d{2})?(?:/\w+)?', combined)
-        amounts = list(dict.fromkeys(amounts))  # deduplicate, preserve order
-
-        # Strip the leading verb-phrase to get the body of the request
-        body = _re.sub(
-            r'^(?:please\s+)?(?:can you\s+)?(?:write|draft|create|compose|send)\s+(?:a\s+|an\s+)?'
-            r'(?:short\s+|brief\s+|quick\s+)?(?:follow-?up\s+)?(?:email|letter|memo|message|document|report)\s+',
-            '', topic, flags=_re.IGNORECASE,
-        ).strip()
-        # Drop "to <Name>" now that recipient is captured separately
-        body = _re.sub(r'^to\s+[A-Z][a-z]+\s+', '', body).strip()
-        # Drop save-path directive at the end
-        body = _re.sub(r'[.,]?\s+(?:save|store)\s+it\s+to\b.*', '', body, flags=_re.IGNORECASE).strip()
-
-        # Split composite actions on "and" for bullet points
-        action_parts = [p.strip() for p in _re.split(r'\s+and\s+', body, flags=_re.IGNORECASE) if p.strip()]
-
-        if is_email:
-            subject_amount = amounts[0] if amounts else ""
-            subject = f"Follow-up{' — ' + subject_amount if subject_amount else ''}"
-            greeting = f"Dear {recipient}," if recipient else "Hello,"
-
-            if len(action_parts) > 1:
-                bullet_lines = ["I wanted to reach out to:"]
-                for part in action_parts:
-                    bullet_lines.append(f"  - {part.capitalize()}")
-                body_text = "\n".join(bullet_lines)
-            else:
-                body_text = f"I wanted to {body}."
-
-            return "\n".join([
-                f"Subject: {subject}",
-                "",
-                greeting,
-                "",
-                body_text,
-                "",
-                "Please let me know if you have any questions.",
-                "",
-                "Best regards",
-            ])
-
-        # Generic document
-        return f"# Document\n\n{body or topic}"
-
     def _execute_create_doc(self, params: dict) -> str:
         """Generate document content (if needed) and write the file."""
         from use_cases.doc_gen import write_document
@@ -2879,11 +2788,12 @@ class EmberAgent:
                          "content": "You are a professional writer. Write well-structured documents."},
                         {"role": "user", "content": prompt},
                     ])
+                except InterruptedError:
+                    return "Stopped."
                 except Exception as e:
-                    logger.warning("LLM content generation failed: %s", e)
-            # Offline fallback: generate a basic template when LLM is unavailable or failed
+                    return f"Cannot generate the document. {e}"
             if not content and topic:
-                content = self._offline_doc_template(topic, reference_text)
+                return "The local model is unavailable. Supply the document content."
             if not content:
                 return "No content to write — please provide a topic or run a folder summary first."
 
@@ -3003,17 +2913,17 @@ class EmberAgent:
             names += f", and {len(files) - 5} more"
         header = f"Read {len(files)} document(s) from {folder_name}: {names}"
 
-        # No LLM — return text previews
-        if not self.llm:
+        # A model-free request can still return the actual text previews.
+        if not self._inference_available():
             preview = "\n\n".join(
                 f"{f['name']}:\n" + "\n".join(f["text"].split("\n")[:8])
                 for f in files[:3]
             )
-            return f"{header}\n\n{preview}"
+            return f"{header}\n\nLocal model unavailable. Text previews:\n{preview}"
 
         # ── Pass 1: per-document summaries ─────────────────────────
-        # Each call: ~12,000 chars text (~3000 tokens) + 150 token instruction
-        # + 500 token output  ≈ 3650 total — safely within BitNet's 4096 ctx.
+        # Keep the requested output within the configured native reply cap.
+        words = max(1, min(200, self.config.max_tokens // 2))
         per_doc_summaries = []
         for f in files:
             if self._cancelled():
@@ -3024,7 +2934,7 @@ class EmberAgent:
                 per_doc_prompt = (
                     f"Document: {doc_name}\n\n"
                     f"{doc_text}\n\n"
-                    "Write a thorough summary (~300 words) covering: "
+                    f"Write a summary of at most {words} words covering: "
                     "main topic/research question, methodology or approach, "
                     "key findings or content, and conclusions."
                 )
@@ -3042,6 +2952,10 @@ class EmberAgent:
                 per_doc_summaries.append(
                     f"=== {doc_name} ===\n{doc_summary.strip()}"
                 )
+            except InterruptedError:
+                return "Stopped."
+            except ModelError as e:
+                return f"{header}\n\nCannot complete the local summaries. {e}"
             except Exception as e:
                 per_doc_summaries.append(
                     f"=== {doc_name} ===\n[Could not summarise: {e}]"
@@ -3053,16 +2967,14 @@ class EmberAgent:
         self._ctx["last_doc_text"] = all_summaries_text
 
         # ── Pass 2: synthesis ───────────────────────────────────────
-        # Input: per-doc summaries capped at 8,000 chars (~2000 tokens)
-        # + ~200 token instruction = ~2200 input.
-        # max_tokens=1500 → ~1100 words — fits within BitNet's 4096 ctx.
+        # The native runtime enforces the context and output limits.
         try:
             synth_prompt = (
                 f"Below are individual summaries of {len(files)} document(s) "
                 f"from the '{folder_name}' collection.\n\n"
                 f"{all_summaries_text[:8000]}\n\n"
-                "Write a comprehensive, well-structured overview of at least "
-                "1000 words. Cover the main themes, methodologies, findings, "
+                f"Write a concise overview of at most {words} words. "
+                "Cover the main themes, methodologies, findings, "
                 "and conclusions across all documents. Identify common threads, "
                 "contrasts, and the overall significance of this collection."
             )
@@ -3070,8 +2982,7 @@ class EmberAgent:
                 [
                     {"role": "system",
                      "content": (
-                         "You are a scientific analyst writing thorough research "
-                         "overviews. Be detailed and write at least 1000 words."
+                         "You are a scientific analyst. Write a concise research overview."
                      )},
                     {"role": "user", "content": synth_prompt},
                 ],
@@ -3081,6 +2992,8 @@ class EmberAgent:
                 return "Stopped."
             self._ctx["last_summary"] = synthesis.strip()
             return f"{header}\n\n{synthesis.strip()}"
+        except InterruptedError:
+            return "Stopped."
         except Exception as e:
             # Synthesis failed — return individual summaries as fallback
             self._ctx["last_summary"] = all_summaries_text
@@ -3300,7 +3213,7 @@ class EmberAgent:
         # Use raw content for LLM (more material) but cap to keep prompt in context window
         llm_content = (doc_full or doc_text)[:8000]
 
-        if self.llm:
+        if self._inference_available():
             try:
                 prompt = (
                     f"User question: {user_input}\n\n"
@@ -3313,6 +3226,8 @@ class EmberAgent:
                     {"role": "user", "content": prompt},
                 ])
                 return answer.strip()
+            except InterruptedError:
+                raise
             except Exception:
                 pass  # fall through to text search
 
@@ -3348,7 +3263,7 @@ class EmberAgent:
         if not matches:
             return None
 
-        return "Based on the document:\n\n" + "\n".join(matches[:5])
+        return "Local model unavailable. Related document sentences:\n\n" + "\n".join(matches[:5])
 
     # ── Main Processing ──────────────────────────────────────────
 
@@ -3401,11 +3316,23 @@ class EmberAgent:
         # Call LLM
         if self._cancelled():
             return "Stopped."
+        purpose = "proposals"
         try:
-            response = self.llm.complete(messages)
-        except Exception as e:
-            logger.error("LLM call failed: %s", e)
-            return f"[Error communicating with LLM: {e}]"
+            offered = relevant_names(user_input, {
+                tool["name"]: tool["description"] for tool in self.tools.list_tools()})
+            if isinstance(self.llm, BitNetManager) and (
+                    not offered or not self.llm.available("proposals")):
+                purpose = "text"
+                response = self.llm.complete(messages, purpose=purpose)
+            else:
+                response = self.llm.complete(messages)
+        except InterruptedError:
+            return "Stopped."
+        except ModelError as e:
+            return str(e)
+        except Exception:
+            logger.error("Local model request failed.")
+            return "The local model request failed."
 
         if self._cancelled():
             return "Stopped."
@@ -3417,7 +3344,7 @@ class EmberAgent:
         if tool_calls_raw:
             tools = {tool["name"]: tool["description"] for tool in self.tools.list_tools()}
             offered = set(relevant_names(user_input, tools))
-            if any(call["tool"] not in offered for call in tool_calls_raw):
+            if purpose != "proposals" or any(call["tool"] not in offered for call in tool_calls_raw):
                 response = "The model proposed a tool outside the offered list. No actions were executed."
             else:
                 response = self._dispatch_proposals(tool_calls_raw)
@@ -3504,12 +3431,6 @@ class EmberAgent:
                 {"session_id": self.session_id, "role": "assistant", "timestamp": timestamp},
             )
         self.conv_store.enforce_max(self.config.max_total_conversations)
-        if self.llm is not None:
-            threading.Thread(
-                target=self.ctx_manager.maybe_trigger_summarization,
-                args=(self.session_id, self.llm),
-                daemon=True,
-            ).start()
 
     def _extract_tool_calls(self, text: str) -> list[dict]:
         """Parse one complete JSON proposal or an array of proposals."""

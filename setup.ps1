@@ -3,11 +3,11 @@
 .SYNOPSIS
     EmberOS-Windows Master Setup Script.
     Run once to set up the entire environment: embedded Python, dependencies,
-    BitNet build, model download, and configuration.
+    Optional BitNet build and model download. Use -InstallBitNet to permit these steps.
 #>
 
 [CmdletBinding()]
-param([switch]$RebuildBitNet, [switch]$CpuOnly, [switch]$SkipShortcuts)
+param([switch]$RebuildBitNet, [switch]$CpuOnly, [switch]$SkipShortcuts, [switch]$InstallBitNet)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $ROOT = $PSScriptRoot
@@ -22,9 +22,11 @@ function Install-EmberUserShortcuts {
     finally { Pop-Location }
 }
 try {
+if ($RebuildBitNet) { $InstallBitNet = $true }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
+if ($InstallBitNet -and -not $isAdmin) {
     $options = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath
+    if ($InstallBitNet) { $options += ' -InstallBitNet' }
     if ($RebuildBitNet) { $options += ' -RebuildBitNet' }
     if ($CpuOnly) { $options += ' -CpuOnly' }
     $options += ' -SkipShortcuts'
@@ -87,32 +89,8 @@ $gpuName    = ""
 $gpuVram    = 0
 $cudaVersion = ""
 
-if (-not $CpuOnly -and $env:EMBEROS_ENABLE_CUDA -eq "1") {
-    try {
-        $nvsmiOut = & nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null
-        if ($LASTEXITCODE -eq 0 -and $nvsmiOut) {
-            $parts   = $nvsmiOut.Split(",")
-            $gpuName = $parts[0].Trim()
-            $gpuVram = [int]($parts[1].Trim())
-            Write-Host "  GPU: $gpuName, $gpuVram MB VRAM"
-
-            $nvsmiAll = (& nvidia-smi 2>$null) -join " "
-            if ($nvsmiAll -match "CUDA Version:\s*([\d.]+)") {
-                $cudaVersion = $Matches[1]
-                $cudaParts   = $cudaVersion.Split(".")
-                $cudaMajMin  = [double]($cudaParts[0] + "." + $cudaParts[1])
-                if ($cudaMajMin -ge 11.8) { $gpuMode = "cuda" }
-            }
-            Write-Host "  CUDA: $cudaVersion, mode: $gpuMode"
-        }
-    } catch {
-        Write-Host "  No NVIDIA GPU detected - CPU mode"
-    }
-
-}
-
+# The runtime probes an explicitly selected accelerator build. Setup uses CPU.
 $gpuLayersVal = 0
-if ($gpuMode -eq "cuda" -and $env:EMBEROS_GPU_LAYERS) { $gpuLayersVal = [Math]::Max(0, [int]$env:EMBEROS_GPU_LAYERS) }
 
 $ramObj = Get-CimInstance Win32_ComputerSystem
 $ramGb  = [math]::Round($ramObj.TotalPhysicalMemory / 1GB, 1)
@@ -138,21 +116,24 @@ $hardwareData = [ordered]@{
 Write-Host ""
 Write-Host "[2/7] Checking prerequisites..." -ForegroundColor Yellow
 
-$gitCmd = Get-Command git -ErrorAction SilentlyContinue
-if (-not $gitCmd) {
-    Write-Host "  ERROR: Git not found in PATH." -ForegroundColor Red
-    Write-Host "  Install from https://git-scm.com/download/win then re-run."
-    exit 1
+if ($InstallBitNet) {
+    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+    if (-not $gitCmd) {
+        Write-Host "  ERROR: Git not found in PATH." -ForegroundColor Red
+        Write-Host "  Install from https://git-scm.com/download/win then re-run."
+        exit 1
+    }
+    $gitVerRaw = & git --version
+    if ($LASTEXITCODE -ne 0) { throw "git --version failed." }
+    $gitVer    = $gitVerRaw -replace "git version ", ""
+    Write-Host "  Git OK: $gitVer"
 }
-$gitVerRaw = & git --version
-if ($LASTEXITCODE -ne 0) { throw "git --version failed." }
-$gitVer    = $gitVerRaw -replace "git version ", ""
-Write-Host "  Git OK: $gitVer"
 
 $vsWherePath = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
 $components = @('Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
     'Microsoft.VisualStudio.Component.VC.Llvm.Clang','Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset',
     'Microsoft.VisualStudio.Component.VC.CMake.Project','Microsoft.VisualStudio.Component.Windows11SDK.22621')
+if ($cpuArch -eq "arm64") { $components += 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' }
 function Get-EmberVS([switch]$Partial) {
     if (-not (Test-Path $vsWherePath)) { return }
     $options = @('-products','*','-version','[17.0,18.0)','-format','json')
@@ -174,7 +155,7 @@ function Assert-EmberInstallerIdle {
     if ($busy) { throw 'Another Visual Studio Installer is running. Close it or wait for it to finish, then rerun setup.' }
 }
 $vsPath = $null
-if ($RebuildBitNet -or -not (Test-Path "$ROOT\bitnet\llama-server.exe" -PathType Leaf)) {
+if ($InstallBitNet -and ($RebuildBitNet -or -not (Test-Path "$ROOT\bitnet\cpu\llama-server.exe" -PathType Leaf))) {
     $vsPath = Get-EmberVS
     if (-not $vsPath) {
         Assert-EmberInstallerIdle
@@ -196,7 +177,8 @@ if ($RebuildBitNet -or -not (Test-Path "$ROOT\bitnet\llama-server.exe" -PathType
     }
     $env:CMAKE_GENERATOR = 'Visual Studio 17 2022'
     $env:CMAKE_GENERATOR_INSTANCE = $vsPath
-    Invoke-CmdScript (Join-Path $vsPath 'Common7\Tools\VsDevCmd.bat') '-arch=x64'
+    $buildArch = if ($cpuArch -eq "arm64") { "arm64" } else { "x64" }
+    Invoke-CmdScript (Join-Path $vsPath 'Common7\Tools\VsDevCmd.bat') "-arch=$buildArch"
     Invoke-EmberNative cmake @('--version')
 }
 
@@ -215,7 +197,8 @@ $venvPip    = "$embedDir\Scripts\pip.exe"
 
 New-Item -ItemType Directory -Force -Path $embedDir | Out-Null
 
-$pyZipUrl  = "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip"
+$pythonArch = if ($cpuArch -eq "arm64") { "arm64" } else { "amd64" }
+$pyZipUrl  = "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-$pythonArch.zip"
 $pyZipFile = "$envDir\python-embed.zip"
 
 if (Test-Path $venvPython) {
@@ -263,11 +246,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host '[4/7] Installing Python dependencies...'
 Invoke-EmberNative $venvPython @('-m','pip','install','--upgrade','pip')
-$index = 'https://download.pytorch.org/whl/cpu'
-if ($gpuMode -eq 'cuda') { $index = 'https://download.pytorch.org/whl/cu121' }
-Invoke-EmberNative $venvPython @('-m','pip','install','torch','--index-url',$index)
-$packages = @('pywin32','pystray','Pillow','requests','psutil','pyperclip','pygetwindow','huggingface_hub',
-    'transformers','numpy','pydantic','rich','click','chromadb','sentence-transformers','poetry-core','setuptools','pybase64')
+$packages = @('pywin32','pystray','Pillow','requests','psutil','pyperclip','pygetwindow',
+    'pydantic','rich','click','prompt-toolkit','setuptools')
+if ($InstallBitNet) { $packages += 'huggingface_hub' }
 Invoke-EmberNative $venvPython (@('-m','pip','install') + $packages)
 
 # Write a .pth file into embedded Python site-packages so 'import emberos' works
@@ -286,105 +267,110 @@ if (Test-Path $sitePkgsDir) {
 # STEP 5: Model Download
 # ==============================================================================
 Write-Host ""
-Write-Host "[5/7] Downloading BitNet model..." -ForegroundColor Yellow
+if ($InstallBitNet) {
+    Write-Host "[5/7] Downloading BitNet model..." -ForegroundColor Yellow
 
-$modelsDir = "$ROOT\models\BitNet-b1.58-2B-4T"
-$modelFile = "$modelsDir\ggml-model-$quantType.gguf"
-if (-not (Test-Path $modelFile -PathType Leaf) -or (Get-Item $modelFile).Length -eq 0) {
-    Invoke-EmberNative $venvPython @("$ROOT\scripts\download_model.py")
-}
-if (-not (Test-Path $modelFile -PathType Leaf) -or (Get-Item $modelFile).Length -eq 0) {
-    throw "Missing or empty model after download: $modelFile"
-}
-
-# ==============================================================================
-# STEP 6: BitNet Build
-# ==============================================================================
-Write-Host ""
-Write-Host "[6/7] Building BitNet inference server..." -ForegroundColor Yellow
-
-$bitnetDir   = "$ROOT\bitnet"
-$bitnetSrc   = "$bitnetDir\src"
-$llamaServer = "$bitnetDir\llama-server.exe"
-
-if ((Test-Path $llamaServer -PathType Leaf) -and -not $RebuildBitNet) {
-    if (Test-Path "$bitnetSrc\setup_env.py") { Invoke-EmberNative $venvPython @("$ROOT\scripts\patch_bitnet.py","$bitnetSrc\setup_env.py") }
-    Write-Host "  Binary already exists - skipping build."
-} else {
-    New-Item -ItemType Directory -Force -Path $bitnetDir | Out-Null
-
-    if (-not (Test-Path "$bitnetSrc\.git")) {
-        Write-Host "  Cloning BitNet..."
-        & git clone --recursive https://github.com/microsoft/BitNet.git $bitnetSrc
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "  ERROR: Failed to clone BitNet." -ForegroundColor Red
-            exit 1
-        }
-    } else {
-        Write-Host "  BitNet already cloned."
+    $modelsDir = "$ROOT\models\BitNet-b1.58-2B-4T"
+    $modelFile = "$modelsDir\ggml-model-$quantType.gguf"
+    if (-not (Test-Path $modelFile -PathType Leaf) -or (Get-Item $modelFile).Length -eq 0) {
+        Invoke-EmberNative $venvPython @("$ROOT\scripts\download_model.py","--quant-type",$quantType)
+    }
+    if (-not (Test-Path $modelFile -PathType Leaf) -or (Get-Item $modelFile).Length -eq 0) {
+        throw "Missing or empty model after download: $modelFile"
     }
 
-    Invoke-EmberNative git @('-C',$bitnetSrc,'submodule','update','--init','--recursive')
-    Invoke-EmberNative $venvPython @("$ROOT\scripts\patch_bitnet.py","$bitnetSrc\setup_env.py")
-    $bitnetReqs = "$bitnetSrc\requirements.txt"
-    if (Test-Path $bitnetReqs) {
-        Write-Host "  Installing BitNet Python requirements..."
+    # ==============================================================================
+    # STEP 6: BitNet Build
+    # ==============================================================================
+    Write-Host ""
+    Write-Host "[6/7] Building BitNet inference server..." -ForegroundColor Yellow
+
+    $bitnetDir   = "$ROOT\bitnet"
+    $bitnetSrc   = "$bitnetDir\src"
+    $cpuBinDir = "$bitnetDir\cpu"
+    $llamaServer = "$cpuBinDir\llama-server.exe"
+
+    if ((Test-Path $llamaServer -PathType Leaf) -and -not $RebuildBitNet) {
+        if (Test-Path "$bitnetSrc\setup_env.py") { Invoke-EmberNative $venvPython @("$ROOT\scripts\patch_bitnet.py","$bitnetSrc\setup_env.py") }
+        Write-Host "  Binary already exists - skipping build."
+    } else {
+        New-Item -ItemType Directory -Force -Path $cpuBinDir | Out-Null
+
+        if (-not (Test-Path "$bitnetSrc\.git")) {
+            Write-Host "  Cloning BitNet..."
+            & git clone --recursive https://github.com/microsoft/BitNet.git $bitnetSrc
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "  ERROR: Failed to clone BitNet." -ForegroundColor Red
+                exit 1
+            }
+        } else {
+            Write-Host "  BitNet already cloned."
+        }
+
+        Invoke-EmberNative git @('-C',$bitnetSrc,'submodule','update','--init','--recursive')
+        Invoke-EmberNative $venvPython @("$ROOT\scripts\patch_bitnet.py","$bitnetSrc\setup_env.py")
+        $bitnetReqs = "$bitnetSrc\requirements.txt"
+        if (Test-Path $bitnetReqs) {
+            Write-Host "  Installing BitNet Python requirements..."
+            Push-Location $bitnetSrc
+            try { Invoke-EmberNative $venvPython @('-m','pip','install','-r',$bitnetReqs) }
+            finally { Pop-Location }
+        }
+
+        Write-Host "  Running BitNet setup_env.py (downloads pre-built binaries or builds from source)..."
+        # setup_env.py accepted flags: --model-dir, --quant-type (no --use-cuda flag exists)
+        $setupArgs = @("$bitnetSrc\setup_env.py", "--model-dir", $modelsDir, "--quant-type", $quantType)
+
         Push-Location $bitnetSrc
-        try { Invoke-EmberNative $venvPython @('-m','pip','install','-r',$bitnetReqs) }
-        finally { Pop-Location }
-    }
-
-    Write-Host "  Running BitNet setup_env.py (downloads pre-built binaries or builds from source)..."
-    # setup_env.py accepted flags: --model-dir, --quant-type (no --use-cuda flag exists)
-    $setupArgs = @("$bitnetSrc\setup_env.py", "--model-dir", $modelsDir, "--quant-type", $quantType)
-
-    Push-Location $bitnetSrc
-    try {
-        Invoke-EmberNative $venvPython $setupArgs
-    } finally {
-        Pop-Location
-    }
-
-    $searchPaths = @(
-        "$bitnetSrc\build\bin\Release",
-        "$bitnetSrc\build\bin",
-        "$bitnetSrc\build\Release\bin"
-    )
-    $buildBinDir = $null
-    foreach ($sp in $searchPaths) {
-        if (Test-Path "$sp\llama-server.exe") { $buildBinDir = $sp; break }
-    }
-    if (-not $buildBinDir) {
-        $found = Get-ChildItem "$bitnetSrc\build" -Recurse -Filter "llama-server.exe" -ErrorAction SilentlyContinue |
-                 Select-Object -First 1
-        if ($found) { $buildBinDir = $found.DirectoryName }
-    }
-
-    if ($buildBinDir -and (Test-Path "$buildBinDir\llama-server.exe")) {
-        Copy-Item "$buildBinDir\llama-server.exe" $llamaServer -Force
-        # Copy required DLLs (ggml.dll, llama.dll) alongside the exe
-        Get-ChildItem "$buildBinDir\*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
-            Copy-Item $_.FullName "$bitnetDir\$($_.Name)" -Force
+        try {
+            Invoke-EmberNative $venvPython $setupArgs
+        } finally {
+            Pop-Location
         }
-        Write-Host "  Copied llama-server.exe + DLLs" -ForegroundColor Green
-        if (Test-Path "$buildBinDir\llama-cli.exe") {
-            Copy-Item "$buildBinDir\llama-cli.exe" "$bitnetDir\llama-cli.exe" -Force
-        }
-        if (Test-Path "$buildBinDir\llama-quantize.exe") {
-            Copy-Item "$buildBinDir\llama-quantize.exe" "$bitnetDir\llama-quantize.exe" -Force
-        }
-    } else {
-        throw "Build produced no llama-server.exe under $bitnetSrc\\build."
 
+        $searchPaths = @(
+            "$bitnetSrc\build\bin\Release",
+            "$bitnetSrc\build\bin",
+            "$bitnetSrc\build\Release\bin"
+        )
+        $buildBinDir = $null
+        foreach ($sp in $searchPaths) {
+            if (Test-Path "$sp\llama-server.exe") { $buildBinDir = $sp; break }
+        }
+        if (-not $buildBinDir) {
+            $found = Get-ChildItem "$bitnetSrc\build" -Recurse -Filter "llama-server.exe" -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+            if ($found) { $buildBinDir = $found.DirectoryName }
+        }
+
+        if ($buildBinDir -and (Test-Path "$buildBinDir\llama-server.exe")) {
+            Copy-Item "$buildBinDir\llama-server.exe" $llamaServer -Force
+            # Copy required DLLs (ggml.dll, llama.dll) alongside the exe
+            Get-ChildItem "$buildBinDir\*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+                Copy-Item $_.FullName "$cpuBinDir\$($_.Name)" -Force
+            }
+            Write-Host "  Copied llama-server.exe + DLLs" -ForegroundColor Green
+            if (Test-Path "$buildBinDir\llama-cli.exe") {
+                Copy-Item "$buildBinDir\llama-cli.exe" "$cpuBinDir\llama-cli.exe" -Force
+            }
+            if (Test-Path "$buildBinDir\llama-quantize.exe") {
+                Copy-Item "$buildBinDir\llama-quantize.exe" "$cpuBinDir\llama-quantize.exe" -Force
+            }
+        } else {
+            throw "Build produced no llama-server.exe under $bitnetSrc\\build."
+
+        }
     }
+
+    if (-not (Test-Path $llamaServer -PathType Leaf) -or (Get-Item $llamaServer).Length -eq 0) { throw "Missing or empty server: $llamaServer" }
+    Invoke-EmberNative $llamaServer @('--version')
+} else {
+    Write-Host "[5-6/7] Local model installation is optional. No model files downloaded."
 }
-
-if (-not (Test-Path $llamaServer -PathType Leaf) -or (Get-Item $llamaServer).Length -eq 0) { throw "Missing or empty server: $llamaServer" }
-Invoke-EmberNative $llamaServer @('--version')
 Invoke-EmberNative $venvPython @('-m','pip','--version')
 Invoke-EmberNative $venvPython @('-m','pip','check')
-Invoke-EmberNative $venvPython @('-c','import setuptools, poetry.core, pybase64, psutil, pydantic, rich, sentence_transformers, chromadb, torch, win32serviceutil, win32api, pystray, PIL, pyperclip, pygetwindow, requests, transformers, numpy, click, huggingface_hub, emberos.service; assert emberos.service._HAS_WIN32')
-$hardwareData['bitnet_binary'] = 'bitnet/llama-server.exe'
+Invoke-EmberNative $venvPython @('-c','import setuptools, psutil, pydantic, rich, win32serviceutil, win32api, pystray, PIL, pyperclip, pygetwindow, requests, click, prompt_toolkit, emberos.service; assert emberos.service._HAS_WIN32')
+if ($InstallBitNet) { $hardwareData['bitnet_binary'] = $llamaServer }
 Write-NoBom -Path "$ROOT\config\hardware.json" -Content ($hardwareData | ConvertTo-Json -Depth 5)
 
 # ==============================================================================
@@ -395,14 +381,19 @@ Write-Host "[7/7] Finalizing configuration..." -ForegroundColor Yellow
 
 $cfgPath = "$ROOT\config\default.json"
 $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
-$cfg.model_path = "models/BitNet-b1.58-2B-4T/ggml-model-$quantType.gguf"
-$cfg.threads    = 'auto'
-$cfg.gpu_mode   = $gpuMode
-$cfg.quant_type = $quantType
-$cfg.gpu_layers = $gpuLayersVal
-$cfgFinal = $cfg | ConvertTo-Json -Depth 5
-Write-NoBom -Path $cfgPath -Content $cfgFinal
-Write-Host "  Config updated."
+# Keep the user's settings. An explicit CPU-only setup disables acceleration.
+if ($InstallBitNet -and $cfg.model_path -eq "models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf") {
+    $cfg.model_path = "models/BitNet-b1.58-2B-4T/ggml-model-$quantType.gguf"
+    $cfg.quant_type = $quantType
+}
+if ($CpuOnly) {
+    $cfg.gpu_mode = "cpu"
+    $cfg.gpu_layers = 0
+}
+if ($CpuOnly -or $InstallBitNet) {
+    $cfgFinal = $cfg | ConvertTo-Json -Depth 5
+    Write-NoBom -Path $cfgPath -Content $cfgFinal
+}
 
 New-Item -ItemType Directory -Force -Path "$ROOT\logs" | Out-Null
 New-Item -ItemType Directory -Force -Path "$ROOT\data"  | Out-Null

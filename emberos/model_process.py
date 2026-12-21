@@ -1,0 +1,249 @@
+"""Native process inspection for CPU resource and listener ownership checks."""
+import os
+import queue
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from emberos.model_packs import ModelError
+
+
+class ProcessMonitor:
+    """Inspect only the native child that the service owns."""
+
+    def __init__(self, process):
+        self.process = process
+        self.pid = process.pid
+        if not sys.platform.startswith("linux"):
+            try:
+                import psutil
+            except ImportError as exc:
+                raise ModelError("Native model inspection requires the local psutil package.") from exc
+            self._native = None
+            if self.is_running():
+                try:
+                    self._native = psutil.Process(self.pid)
+                except psutil.Error as exc:
+                    if self.is_running():
+                        raise ModelError("Cannot inspect the native model process.") from exc
+
+    def is_running(self):
+        return self.process.poll() is None
+
+    def resident_bytes(self):
+        if sys.platform.startswith("linux"):
+            with open(f"/proc/{self.pid}/status", encoding="ascii") as stream:
+                for line in stream:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) * 1024
+            raise ModelError("Cannot inspect the local model memory.")
+        try:
+            return self._native.memory_info().rss
+        except Exception as exc:
+            raise ModelError("Cannot inspect the local model memory.") from exc
+
+    def owns_connection(self, local, remote):
+        """Match both connected endpoints to an accepted socket of this child."""
+        if not self.is_running():
+            return False
+        if sys.platform.startswith("linux"):
+            return self._linux_connection(local, remote)
+        try:
+            import psutil
+            return any(c.status == psutil.CONN_ESTABLISHED and c.laddr == remote
+                       and c.raddr == local for c in self._native.net_connections(kind="tcp"))
+        except psutil.Error as exc:
+            raise ModelError("Cannot verify the local model listener identity.") from exc
+
+    def pause(self):
+        if self.is_running():
+            if os.name == "nt":
+                self._native.suspend()
+            else:
+                os.kill(self.pid, signal.SIGSTOP)
+                deadline = time.monotonic() + 1
+                while self.is_running() and time.monotonic() < deadline:
+                    if sys.platform.startswith("linux"):
+                        status = Path(f"/proc/{self.pid}/status").read_text(encoding="ascii")
+                        state = next(line.split()[1] for line in status.splitlines()
+                                     if line.startswith("State:"))
+                        if state in ("T", "t"):
+                            return
+                    else:
+                        import psutil
+                        if self._native.status() == psutil.STATUS_STOPPED:
+                            return
+                    time.sleep(0.005)
+                if self.is_running():
+                    raise ModelError("Cannot pause the native model process.")
+
+    def resume(self):
+        if self.is_running():
+            if os.name == "nt":
+                self._native.resume()
+            else:
+                os.kill(self.pid, signal.SIGCONT)
+
+    def _linux_connection(self, local, remote):
+        def endpoint(value):
+            address, port = value.split(":")
+            return socket.inet_ntoa(int(address, 16).to_bytes(4, sys.byteorder)), int(port, 16)
+
+        # The TCP table supplies the socket inode. The child's file descriptors
+        # prove ownership of that exact connected socket, rather than its port.
+        proc = Path(f"/proc/{self.pid}")
+        inodes = set()
+        with (proc / "net" / "tcp").open(encoding="ascii") as table:
+            next(table)
+            for line in table:
+                fields = line.split()
+                if (fields[3] == "01" and endpoint(fields[1]) == remote
+                        and endpoint(fields[2]) == local):
+                    inodes.add(f"socket:[{fields[9]}]")
+        if not inodes:
+            return False
+        for descriptor in (proc / "fd").iterdir():
+            try:
+                if str(descriptor.readlink()) in inodes:
+                    return self.is_running()
+            except FileNotFoundError:
+                continue
+        return False
+
+
+def bounded_command(command, capacity_mib):
+    """Apply the Linux parent lifetime and CPU address-space cap before exec."""
+    if not sys.platform.startswith("linux"):
+        return command
+    code = (
+        "import ctypes, os, resource, signal, sys\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]\n"
+        "if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:\n"
+        "    raise OSError(ctypes.get_errno(), 'Cannot set model parent lifetime')\n"
+        "if os.getppid() != int(sys.argv[1]):\n"
+        "    sys.exit(1)\n"
+        "if sys.argv[2]:\n"
+        "    limit = int(sys.argv[2]) * 1024 * 1024\n"
+        "    soft, hard = resource.getrlimit(resource.RLIMIT_AS)\n"
+        "    for existing in (soft, hard):\n"
+        "        if existing != resource.RLIM_INFINITY:\n"
+        "            limit = min(limit, existing)\n"
+        "    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))\n"
+        "os.execv(sys.argv[3], sys.argv[3:])\n"
+    )
+    capacity = "" if capacity_mib is None else str(capacity_mib)
+    return [sys.executable, "-B", "-c", code, str(os.getpid()), capacity, *command]
+
+
+
+def release_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+
+
+def check_resident(monitor, capacity_bytes):
+    from emberos.model_http import RuntimeFailure
+    if not monitor.is_running():
+        return
+    try:
+        resident = monitor.resident_bytes()
+    except (OSError, ModelError):
+        if monitor.is_running():
+            raise
+        return
+    if resident > capacity_bytes:
+        raise RuntimeFailure("The local model exceeded its resident memory limit.")
+
+
+def windows_job(process, capacity_bytes):
+    """Bind the native child to a Windows job with a memory limit."""
+    if os.name != "nt":
+        return None
+    try:
+        import pywintypes
+        import win32api
+        import win32con
+        import win32job
+    except ImportError as exc:
+        raise ModelError("The Windows model runtime requires the local pywin32 package.") from exc
+
+    handle = None
+    try:
+        handle = win32job.CreateJobObject(None, None)
+        limits = win32job.QueryInformationJobObject(
+            handle, win32job.JobObjectExtendedLimitInformation)
+        limits["BasicLimitInformation"]["LimitFlags"] |= (
+            win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | win32job.JOB_OBJECT_LIMIT_PROCESS_MEMORY)
+        limits["ProcessMemoryLimit"] = capacity_bytes
+        win32job.SetInformationJobObject(handle, win32job.JobObjectExtendedLimitInformation, limits)
+        child = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE,
+                                     False, process.pid)
+        try:
+            win32job.AssignProcessToJobObject(handle, child)
+        finally:
+            child.Close()
+        return handle
+    except pywintypes.error as exc:
+        if handle is not None:
+            handle.Close()
+        if process.poll() is not None:
+            return None
+        raise ModelError("Cannot apply the Windows model process limits.") from exc
+
+
+def supervise(process, operation, checkpoint, capacity_bytes, *, pause=None, wait=None):
+    """Wait for real child I/O while the caller checks Stop and memory."""
+    results = queue.Queue(maxsize=1)
+    worker = None
+    job_handle = None
+    try:
+        monitor = ProcessMonitor(process)
+        check_resident(monitor, capacity_bytes)
+        if monitor.is_running():
+            job_handle = windows_job(process, capacity_bytes)
+
+        def request():
+            try:
+                results.put((True, operation(monitor)))
+            except Exception as exc:
+                results.put((False, exc))
+
+        worker = threading.Thread(target=request, daemon=True)
+        worker.start()
+        while True:
+            checkpoint()
+            if pause is not None and wait is not None and pause():
+                monitor.pause()
+                try:
+                    wait()
+                finally:
+                    monitor.resume()
+                checkpoint()
+            try:
+                success, result = results.get(timeout=0.05)
+            except queue.Empty:
+                check_resident(monitor, capacity_bytes)
+                continue
+            checkpoint()
+            check_resident(monitor, capacity_bytes)
+            if not success:
+                raise result
+            return result
+    finally:
+        try:
+            release_process(process)
+        finally:
+            if job_handle is not None:
+                job_handle.Close()
+            if worker is not None:
+                worker.join(timeout=2)

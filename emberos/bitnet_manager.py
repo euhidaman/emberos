@@ -1,208 +1,347 @@
-"""BitNet server lifecycle manager for EmberOS-Windows."""
-
+"""Own the native loopback runtime for one local completion at a time."""
 import logging
 import os
+import re
+import secrets
 import socket
 import subprocess
+import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
 
-from emberos.config import Config, ROOT_DIR
-from emberos.platform_runtime import native_executable, background_process_flags
+from emberos.config import Config, ROOT_DIR, available_cpus
+from emberos.local_access import _private_directory
+from emberos.model_http import (RuntimeFailure, completion_payload, completion_text,
+                                owned_request)
+from emberos.model_packs import (ModelError, ModelTimeout, MIB,
+                                 discover_packs, memory_capacity_mib)
+from emberos.model_process import bounded_command, release_process, supervise
+from emberos.platform_runtime import (native_executable, background_process_flags,
+                                     protect_runtime_directory)
 
 logger = logging.getLogger("emberos.bitnet_manager")
 
 
-def _find_free_port(host: str, start_port: int, max_attempts: int = 5, exclude_ports: tuple = ()) -> int:
-    """Find a free port starting from start_port, skipping excluded ports."""
-    checked = 0
-    port = start_port
-    while checked < max_attempts + len(exclude_ports):
+def _find_free_port(host, start_port, max_attempts=5, exclude_ports=()):
+    """Use an unused local port. Verify the accepted socket after launch."""
+    for port in range(start_port, min(65536, start_port + max_attempts + len(exclude_ports))):
         if port in exclude_ports:
-            port += 1
             continue
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            result = sock.connect_ex((host, port))
-            if result != 0:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                if os.name == "nt":
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                sock.bind((host, port))
                 return port
-        finally:
-            sock.close()
-        port += 1
-        checked += 1
-    raise RuntimeError(f"No free port found starting from {start_port}")
+            except OSError:
+                continue
+    # A recently unloaded server can leave established sockets in TIME_WAIT.
+    # Let the OS choose a port when the configured range has no free port.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        port = sock.getsockname()[1]
+        if port not in exclude_ports:
+            return port
+    raise ModelError("No free local inference port is available.")
 
 
 class BitNetManager:
-    """Manages the BitNet llama-server process."""
+    """Retain the BitNet entry point and select a compatible CPU model on demand."""
 
     def __init__(self, config: Config):
         if config.server_host not in ("127.0.0.1", "localhost"):
             raise ValueError("Local inference requires the IPv4 loopback address.")
         self.config = config
-        self._proc: Optional[subprocess.Popen] = None
-        self._server_port: int = config.server_port
+        self._proc = None
+        self._server_port = config.server_port
+        self._lock = threading.Lock()
+        self._closing = threading.Event()
+        self.cancelled = None
+        self.paused = None
+        self.wait_at_pause = None
+        self.active_family = None
+        self.active_backend = None
 
     @property
     def server_binary(self) -> Path:
         name = native_executable("llama-server")
         local = ROOT_DIR / "bitnet"
         build = local / "src" / "build" / "bin"
-        for directory in (local, build / "Release", build):
+        for directory in (local / "cpu", local, build / "Release", build):
             binary = directory / name
             if binary.is_file() and os.access(binary, os.X_OK):
                 return binary
         return local / name
 
     @property
-    def server_port(self) -> int:
+    def server_port(self):
         return self._server_port
 
-    def _use_cpu(self) -> None:
-        self.config.gpu_mode = "cpu"
-        self.config.gpu_layers = 0
-        logger.warning("The optional accelerator failed. Retry the model on the CPU.")
+    def get_server_status(self):
+        process = self._proc
+        return "running" if process is not None and process.poll() is None else "stopped"
 
-    def start_server(self) -> Optional[subprocess.Popen]:
+    def _checkpoint(self, deadline):
+        if self._closing.is_set() or (self.cancelled and self.cancelled()):
+            raise InterruptedError("Task stopped.")
+        if time.monotonic() >= deadline:
+            raise ModelTimeout("The local model request reached its time limit.")
+
+    def _wait_paused(self, deadline):
+        while self.paused and self.wait_at_pause and self.paused():
+            self._checkpoint(deadline)
+            self.wait_at_pause(min(0.1, max(0, deadline - time.monotonic())))
+        self._checkpoint(deadline)
+
+    @contextmanager
+    def _request_lock(self, deadline):
+        while not self._lock.acquire(timeout=0.05):
+            self._wait_paused(deadline)
         try:
-            return self._launch()
-        except OSError:
-            if self.config.gpu_mode != "cuda":
-                raise
-            self._use_cpu()
-            return self._launch()
-
-    def _launch(self) -> Optional[subprocess.Popen]:
-        """Start the BitNet inference server as a subprocess."""
-        binary = self.server_binary
-        if not binary.is_file() or not os.access(binary, os.X_OK):
-            raise FileNotFoundError(f"BitNet server binary not found at {binary}")
-        model_path = self.config.abs_model_path
-        if not model_path.exists():
-            raise FileNotFoundError(f"Model not found at {model_path}")
-
-        # Do not send private requests to a runtime owned by another process.
-        # Find a free port, never use the agent API port
-        try:
-            self._server_port = _find_free_port(
-                "127.0.0.1",
-                self.config.server_port,
-                exclude_ports=(self.config.agent_api_port,),
-            )
-        except RuntimeError:
-            logger.error("No free port available for BitNet server")
-            raise
-
-        log_dir = ROOT_DIR / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_file = log_dir / "bitnet_server.log"
-
-        cmd = [
-            str(binary),
-            "--model", str(model_path),
-            "--host", "127.0.0.1",
-            "--port", str(self._server_port),
-            "--ctx-size", str(self.config.context_size),
-            "--threads", str(self.config.threads),
-            "--n-gpu-layers", str(self.config.gpu_layers if self.config.gpu_mode == "cuda" else 0),
-        ]
-
-        logger.info("Starting BitNet server: %s", " ".join(cmd))
-        logger.info("GPU mode: %s, port: %d", self.config.gpu_mode, self._server_port)
-
-        with open(log_file, "a", encoding="utf-8") as lf:
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=lf,
-                stderr=subprocess.STDOUT,
-                cwd=str(ROOT_DIR),
-                creationflags=background_process_flags(),
-            )
-
-        logger.info("BitNet server started with PID %d", self._proc.pid)
-        return self._proc
-
-    def wait_for_server(self, timeout: int = 60) -> bool:
-        """Try the CPU once if the optional accelerated server cannot start."""
-        if self._wait(timeout):
-            return True
-        if self.config.gpu_mode != "cuda" or self._proc is None:
-            return False
-        self.stop_server()
-        self._use_cpu()
-        try:
-            self._launch()
-        except OSError:
-            logger.exception("CPU model startup failed.")
-            return False
-        return self._wait(timeout)
-
-    def _wait(self, timeout: int) -> bool:
-        import requests
-
-        url = f"http://127.0.0.1:{self._server_port}/health"
-        deadline = time.time() + timeout
-        delay = 2.0
-
-        while time.time() < deadline:
-            # Check if process died
-            if self._proc and self._proc.poll() is not None:
-                logger.error("BitNet server process died with code %d", self._proc.returncode)
-                return False
-
-            try:
-                with requests.Session() as session:
-                    session.trust_env = False
-                    resp = session.get(url, timeout=5, allow_redirects=False)
-                if resp.status_code == 200:
-                    logger.info("BitNet server is ready on port %d", self._server_port)
-                    return True
-            except requests.ConnectionError:
-                pass
-            except Exception as e:
-                logger.warning("Health check error: %s", e)
-
-            time.sleep(delay)
-            delay = min(delay * 1.5, 10.0)
-
-        logger.error("BitNet server did not become ready within %ds", timeout)
-        return False
-
-    def stop_server(self) -> None:
-        """Gracefully stop the BitNet server."""
-        if self._proc is None:
-            return
-
-        logger.info("Stopping BitNet server (PID %d)...", self._proc.pid)
-        try:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                logger.warning("Server did not stop gracefully, killing...")
-                self._proc.kill()
-                self._proc.wait(timeout=5)
-        except Exception as e:
-            logger.error("Error stopping server: %s", e)
+            self._wait_paused(deadline)
+            yield
         finally:
+            self._lock.release()
+
+    def _limits(self):
+        config = self.config
+        for value, minimum, maximum, label in (
+            (config.context_size, 512, 8192, "context"),
+            (config.max_tokens, 1, 2048, "output"),
+            (config.model_timeout_seconds, 1, 600, "time"),
+            (config.model_memory_mib, 128, 32768, "memory"),
+            (config.server_port, 1, 65535, "port"),
+        ):
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ModelError(f"Invalid local model {label} limit.")
+        for value in (config.model_path, config.model_pack_dir):
+            if not isinstance(value, str):
+                raise ModelError("Invalid local model path configuration.")
+        if not config.model_path or not config.model_pack_dir:
+            raise ModelError("Invalid local model path configuration.")
+        if config.max_tokens >= config.context_size:
+            raise ModelError("The model output limit must fit inside its context.")
+
+    def _command(self, model_path, binary, key_file, layers, device=None):
+        requested = self.config.threads
+        threads = requested if type(requested) is int and requested > 0 else 2
+        command = [
+            str(binary), "--model", str(model_path),
+            "--host", "127.0.0.1", "--port", str(self._server_port),
+            "--ctx-size", str(self.config.context_size),
+            "--threads", str(min(threads, available_cpus())),
+            "--threads-batch", str(min(threads, available_cpus())),
+            "--batch-size", "256", "--parallel", "1", "--n-gpu-layers", str(layers),
+            "--api-key-file", str(key_file),
+        ]
+        if device is not None:
+            command.extend(("--device", device))
+        return command
+
+    def _runtime_env(self):
+        env = os.environ.copy()
+        # A local path is mandatory. Prevent inherited remote model settings
+        # from changing the request. Do not inherit common proxy settings.
+        for name in tuple(env):
+            if name.startswith(("LLAMA_ARG_", "LLAMA_API_")) or name.lower().endswith("_proxy"):
+                env.pop(name)
+        env["HF_HUB_OFFLINE"] = "1"
+        env["TRANSFORMERS_OFFLINE"] = "1"
+        env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        requested = self.config.threads
+        threads = requested if type(requested) is int and requested > 0 else 2
+        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+            env[name] = str(min(threads, available_cpus()))
+        return env
+
+    def _accelerator(self, pack, deadline):
+        """Use an explicitly configured CUDA build only after its native probe."""
+        config = self.config
+        if (os.environ.get("EMBEROS_ENABLE_CUDA") != "1" or config.gpu_mode != "cuda"
+                or type(config.gpu_layers) is not int or config.gpu_layers < 1):
+            return None
+        try:
+            build = pack.cuda_build(lambda: self._wait_paused(deadline))
+            if build is None:
+                return None
+            binary, required = build
+            if binary.resolve() == pack.cpu_binary.resolve() or not binary.is_file():
+                return None
+            probe_deadline = min(deadline, time.monotonic() + 5)
+
+            def probe_checkpoint():
+                self._checkpoint(deadline)
+                if time.monotonic() >= probe_deadline:
+                    raise RuntimeFailure("The accelerator probe exceeded its time limit.")
+
+            command = bounded_command([str(binary), "--list-devices"], None)
+            with subprocess.Popen(command,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, env=self._runtime_env(),
+                                  cwd=binary.parent, creationflags=background_process_flags()) as process:
+                def read_probe(_monitor):
+                    data = process.stdout.read(65537)
+                    if len(data) > 65536 or process.wait(timeout=1) != 0:
+                        raise RuntimeFailure("The accelerator probe failed.")
+                    return data.decode("utf-8", errors="replace")
+
+                text = supervise(process, read_probe, probe_checkpoint,
+                                 self.config.model_memory_mib * MIB,
+                                 pause=self.paused, wait=lambda: self._wait_paused(probe_deadline))
+        except InterruptedError:
+            raise
+        except (OSError, ModelError, subprocess.TimeoutExpired):
+            self._checkpoint(deadline)
+            return None
+        # An unknown device report or missing memory information selects CPU.
+        for device, free in re.findall(r"(CUDA\d+):[^\n]*?(\d+)\s+MiB free", text):
+            if int(free) >= required:
+                return binary, config.gpu_layers, device
+        return None
+
+    def _ready_and_complete(self, process, port, token, payload, deadline):
+        # Each request uses a fresh socket. Health checks do not send private
+        # task data and the owner check precedes every HTTP request.
+        while time.monotonic() < deadline:
+            try:
+                status, _ = owned_request(process, port, "GET", "/health", token=token,
+                                          deadline=min(deadline, time.monotonic() + 1))
+                if status == 200:
+                    break
+            except RuntimeFailure:
+                if not process.is_running():
+                    raise
+            time.sleep(0.1)
+        else:
+            raise RuntimeFailure("The local runtime did not become ready.")
+
+        # Check that an unauthenticated client cannot submit a completion.
+        status, _ = owned_request(process, port, "POST", "/v1/chat/completions",
+                                  deadline=deadline, payload={})
+        if status not in (401, 403):
+            raise RuntimeFailure("The local runtime does not enforce API authentication.")
+        status, body = owned_request(process, port, "POST", "/v1/chat/completions",
+                                     deadline=deadline, token=token, payload=payload)
+        if status != 200:
+            raise RuntimeFailure("The local runtime rejected inference.")
+        return completion_text(body)
+
+    def _run(self, pack, binary, layers, device, payload, deadline, capacity):
+        self._checkpoint(deadline)
+        self._server_port = _find_free_port("127.0.0.1", self.config.server_port,
+                                            exclude_ports=(self.config.agent_api_port,))
+        port = self._server_port
+        token = secrets.token_hex(32)
+        # The file is private to the current account, and the command line
+        # contains only its path. The native server reads the file at startup.
+        with tempfile.TemporaryDirectory(prefix="model-", dir=_private_directory()) as directory:
+            protect_runtime_directory(directory)
+            key_file = Path(directory) / "key"
+            with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                           "w", encoding="ascii") as stream:
+                stream.write(token + "\n")
+            command = self._command(pack.model, binary, key_file, layers, device)
+            command = bounded_command(command, capacity if layers == 0 else None)
+            try:
+                self._proc = subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, cwd=binary.parent,
+                    env=self._runtime_env(), creationflags=background_process_flags(),
+                )
+                self.active_family = pack.family
+                self.active_backend = "cuda" if layers else "cpu"
+                return supervise(
+                    self._proc,
+                    lambda process: self._ready_and_complete(process, port, token, payload, deadline),
+                    lambda: self._checkpoint(deadline), capacity * MIB,
+                    pause=self.paused, wait=lambda: self._wait_paused(deadline),
+                )
+            except InterruptedError:
+                raise
+            except OSError as exc:
+                raise RuntimeFailure("Cannot start or inspect the native model process.") from exc
+            finally:
+                self._release_process()
+                self.active_family = self.active_backend = None
+
+    def _release_process(self):
+        process = self._proc
+        if process is not None:
+            release_process(process)
             self._proc = None
 
-    def get_server_status(self) -> str:
-        """Return current server status: running, stopped, or error."""
-        if self._proc is None:
-            return "stopped"
-        ret = self._proc.poll()
-        if ret is None:
-            return "running"
-        elif ret == 0:
-            return "stopped"
-        else:
-            return "error"
+    def available(self, purpose="text"):
+        """Check pack availability without starting or hashing a model."""
+        try:
+            self._limits()
+            deadline = time.monotonic() + min(5, self.config.model_timeout_seconds)
+            discover_packs(self.config, self.server_binary,
+                           lambda: self._wait_paused(deadline), purpose)
+            return True
+        except InterruptedError:
+            raise
+        except (ModelError, OSError):
+            return False
 
-    def restart_server(self) -> bool:
-        """Restart the server."""
-        self.stop_server()
-        time.sleep(1)
-        self.start_server()
-        return self.wait_for_server()
+    def complete(self, messages, *, temperature=None, max_tokens=None, purpose="proposals"):
+        self._limits()
+        config = self.config
+        limit = config.max_tokens if max_tokens is None else max_tokens
+        if type(limit) is not int or limit < 1:
+            raise ModelError("Invalid local model output limit.")
+        payload = completion_payload(messages,
+                                     config.temperature if temperature is None else temperature,
+                                     min(limit, config.max_tokens), config.context_size)
+        deadline = time.monotonic() + config.model_timeout_seconds
+        with self._request_lock(deadline):
+            packs = discover_packs(config, self.server_binary,
+                                   lambda: self._wait_paused(deadline), purpose)
+            last_failure = None
+            for pack in packs:
+                try:
+                    pack.verify(lambda: self._wait_paused(deadline))
+                except InterruptedError:
+                    raise
+                except (OSError, ModelError):
+                    self._checkpoint(deadline)
+                    last_failure = ModelError("A local model pack failed its file checks.")
+                    continue
+
+                capacity = min(config.model_memory_mib, memory_capacity_mib())
+                if pack.memory_mib > capacity:
+                    last_failure = ModelError("Available memory changed before model startup.")
+                    continue
+
+                # Reserve time for CPU retry even if the accelerator stalls.
+                accelerator_deadline = time.monotonic() + max(
+                    0, (deadline - time.monotonic()) / 2)
+                try:
+                    accelerated = self._accelerator(pack, accelerator_deadline)
+                    if accelerated is not None:
+                        return self._run(pack, *accelerated, payload, accelerator_deadline, capacity)
+                except (RuntimeFailure, ModelTimeout):
+                    self._checkpoint(deadline)
+                    logger.warning("The optional accelerator failed. Retry inference on the CPU.")
+                try:
+                    return self._run(pack, pack.cpu_binary, 0, None, payload, deadline, capacity)
+                except RuntimeFailure as exc:
+                    self._checkpoint(deadline)
+                    last_failure = exc
+            raise ModelError(f"The local model is unavailable. {last_failure}")
+
+    def chat(self, messages, **kwargs):
+        return self.complete(messages, purpose="text", **kwargs)
+
+    def stop_server(self):
+        self._closing.set()
+        with self._lock:
+            self._release_process()
+
+    def restart_server(self):
+        """Reset the lazy runtime. Do not load weights during a restart."""
+        with self._lock:
+            self._release_process()
+            self._closing.clear()
+            return True

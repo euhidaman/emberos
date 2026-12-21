@@ -357,7 +357,7 @@ def _group_docs_by_llm(doc_files: list, llm_client) -> dict | None:
     )
 
     try:
-        response = llm_client.chat(
+        response = llm_client.complete(
             [
                 {"role": "system",
                  "content": (
@@ -370,6 +370,8 @@ def _group_docs_by_llm(doc_files: list, llm_client) -> dict | None:
             ],
             max_tokens=300,
         )
+    except InterruptedError:
+        raise
     except Exception:
         return None
 
@@ -377,30 +379,32 @@ def _group_docs_by_llm(doc_files: list, llm_client) -> dict | None:
     groups_raw: dict = {}
     for line in response.strip().splitlines():
         if ":" not in line:
-            continue
+            return None
         folder_part, files_part = line.split(":", 1)
         folder_name = folder_part.strip().strip(" -\"'").title()
         if not folder_name:
-            continue
+            return None
         names = [n.strip().strip("\"'") for n in files_part.split(",") if n.strip()]
-        if names:
-            groups_raw.setdefault(folder_name, []).extend(names)
+        if not names:
+            return None
+        groups_raw.setdefault(folder_name, []).extend(names)
 
     if not groups_raw:
         return None
 
-    # Resolve LLM-returned names back to actual Path objects (case-insensitive)
-    lookup = {f.name.lower(): f for f in doc_files}
+    # Resolve the names against only the actual files in the offered list.
+    lookup = {f.name: f for f in doc_files[:25]}
     groups: dict = {}
     assigned: set = set()
 
     for folder_name, names in groups_raw.items():
         resolved = []
         for name in names:
-            match = lookup.get(name.lower())
-            if match and match not in assigned:
-                resolved.append(match)
-                assigned.add(match)
+            match = lookup.get(name)
+            if match is None or match in assigned:
+                return None
+            resolved.append(match)
+            assigned.add(match)
         if resolved:
             groups[folder_name] = resolved
 
@@ -451,6 +455,7 @@ def smart_organize_folder(folder: str, llm_client=None,
     groups: dict = {}   # folder_name -> [Path]
 
     # 1. Documents — LLM content clustering with type-based fallback
+    doc_groups = None
     if doc_files:
         doc_groups = _group_docs_by_llm(doc_files, llm_client) if llm_client else None
         if doc_groups:
@@ -480,6 +485,8 @@ def smart_organize_folder(folder: str, llm_client=None,
         groups.setdefault(cat, []).append(f)
 
     result = _plan_groups(root, groups)
+    if doc_files and not doc_groups and "error" not in result:
+        result["document_type_groups"] = True
     if preview_only or "error" in result:
         return result
     return execute_move_plan(str(root), result["move_plan"], snapshot_mgr)

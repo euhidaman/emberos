@@ -137,12 +137,20 @@ class VectorStore:
         cache = Path(cache_dir)
         cache.mkdir(parents=True, exist_ok=True)
 
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        os.environ["ANONYMIZED_TELEMETRY"] = "False"
+        os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", str(cache))
+
         import chromadb
+        from chromadb.config import Settings
         from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
 
-        os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", str(cache))
-        self._ef = SentenceTransformerEmbeddingFunction(model_name=model_path, device="cpu")
-        self._client = chromadb.PersistentClient(path=str(path))
+        self._ef = SentenceTransformerEmbeddingFunction(
+            model_name=model_path, device="cpu", local_files_only=True, trust_remote_code=False)
+        self._client = chromadb.PersistentClient(
+            path=str(path), settings=Settings(anonymized_telemetry=False))
         self._collection = self._client.get_or_create_collection(
             name="ember_conversations",
             embedding_function=self._ef,
@@ -276,10 +284,9 @@ class ContextWindowManager:
                 {"role": "system", "content": "You are a helpful summarizer."},
                 {"role": "user", "content": prompt},
             ])
-        except Exception as e:
-            logger.error("Summarization LLM call failed: %s", e)
-            # Fallback: just take last portion of transcript
-            summary_text = transcript[-500:]
+        except Exception:
+            logger.warning("The local summary request failed. Keep the original turns.")
+            raise
 
         tagged = "[CONVERSATION SUMMARY] " + summary_text
         row_ids = [t["id"] for t in turns if "id" in t]

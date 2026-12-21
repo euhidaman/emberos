@@ -283,6 +283,11 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                 "server_port": self.agent.bitnet.server_port if self.agent else 0,
                 "has_snapshots": self.agent.snapshot_mgr.available() if self.agent and not task["busy"] else False,
             }
+            from emberos.bitnet_manager import BitNetManager
+            runtime = self.agent.bitnet if self.agent else None
+            if isinstance(runtime, BitNetManager):
+                status["active_model_family"] = runtime.active_family
+                status["requested_model_backend"] = runtime.active_backend
             self._send_json(200, status)
         except Exception as e:
             self._send_json(500, {"error": str(e)})

@@ -36,7 +36,7 @@ dark_mode: Enable or disable dark mode
 brightness_up: Make the screen brighter
 brightness_down: Make the screen dimmer
 battery: Show the battery level and charge status
-lock: Lock the Windows screen
+lock: Lock the screen
 sleep: Put the computer to sleep
 shutdown: Shut down the computer
 restart: Restart the computer
@@ -68,14 +68,6 @@ _PROMPT = """\
 Tools:
 {manifest}
 
-Examples:
-"show me my tasks" -> list_tasks
-"find files with invoice in Documents then delete them" -> grep_folder -> batch_delete
-"summarize all PDFs in Downloads" -> folder_summarize
-"take a screenshot" -> screenshot
-"what is my battery level" -> battery
-"delete report.pdf" -> file_delete
-
 Query: "{query}"
 Answer:\
 """
@@ -101,6 +93,7 @@ def route(query: str, llm_client) -> dict:
     """
     import os
     from emberos.policy import relevant_names
+    from emberos.model_packs import ModelError
     descriptions = dict(line.split(":", 1) for line in TOOL_MANIFEST.splitlines())
     if os.name != "nt":
         for name in ("volume_up", "volume_down", "mute", "dark_mode", "brightness_up",
@@ -120,6 +113,8 @@ def route(query: str, llm_client) -> dict:
             ],
             max_tokens=24,
         ).strip()
+    except (ModelError, InterruptedError):
+        raise
     except Exception:
         return {"tool": None, "chain": None}
 

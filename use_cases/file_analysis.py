@@ -322,7 +322,7 @@ def _chunked_summarize(content: str, filename: str, word_count: int,
 
     Pass 1: summarize each ~10 000-char chunk in 3-5 sentences.
     Pass 2: synthesize all section summaries into a coherent overview.
-    Always returns a non-empty string — uses extractive fallback if LLM fails.
+    The caller can use an extractive summary if a model request fails.
     """
     # Build non-overlapping chunks with a small overlap for continuity
     step = _CHUNK_SIZE - _CHUNK_OVERLAP
@@ -339,25 +339,20 @@ def _chunked_summarize(content: str, filename: str, word_count: int,
     # --- Pass 1: per-chunk section summaries ---
     section_summaries: list[str] = []
     for idx, chunk in enumerate(chunks):
-        try:
-            raw = llm_client.chat(
-                [
-                    {"role": "system",
-                     "content": "You are a document summarizer. Reply with a concise summary of the passage only — no preamble."},
-                    {"role": "user",
-                     "content": (
-                         f"Document: {filename}  (section {idx + 1} of {total})\n\n"
-                         f"{chunk}\n\n"
-                         "Summarize this section in 3-5 clear sentences."
-                     )},
-                ],
-                max_tokens=_CHUNK_SUMMARY_TOKENS,
-            )
-            section_summaries.append(raw.strip())
-        except Exception:
-            # Fallback: pull the first two meaningful sentences from the chunk
-            lines = [l.strip() for l in chunk.splitlines() if len(l.strip()) > 40]
-            section_summaries.append(" ".join(lines[:2]))
+        raw = llm_client.chat(
+            [
+                {"role": "system",
+                 "content": "You are a document summarizer. Reply with a concise summary of the passage only — no preamble."},
+                {"role": "user",
+                 "content": (
+                     f"Document: {filename}  (section {idx + 1} of {total})\n\n"
+                     f"{chunk}\n\n"
+                     "Summarize this section in 3-5 clear sentences."
+                 )},
+            ],
+            max_tokens=_CHUNK_SUMMARY_TOKENS,
+        )
+        section_summaries.append(raw.strip())
 
     if not section_summaries:
         return _extractive_summary(content)
@@ -382,16 +377,17 @@ def _chunked_summarize(content: str, filename: str, word_count: int,
                  "content": (
                      f"The document '{filename}' (~{word_count:,} words) was split into "
                      f"{total} sections. Section summaries:\n\n{numbered}\n\n"
-                     "Write a comprehensive overview of the full document in 500-800 words. "
+                     "Write a concise overview of the full document in at most 200 words. "
                      "Cover the main topic, methodology, key findings, and conclusions."
                  )},
             ],
             max_tokens=_SYNTHESIS_TOKENS,
         )
         return synthesis.strip()
+    except InterruptedError:
+        raise
     except Exception:
-        # Synthesis failed — return joined section summaries as fallback
-        return "\n\n".join(
+        return "Local model synthesis failed. Section summaries:\n" + "\n\n".join(
             f"Section {i + 1}: {s}" for i, s in enumerate(section_summaries)
         )
 
@@ -577,12 +573,15 @@ def summarize_file(path: str, llm_client=None) -> str:
 
             if summary and summary.strip():
                 return f"{header}\n\n{summary.strip()}"
+        except InterruptedError:
+            raise
         except Exception:
             pass
 
-    # Fallback: structure-aware extractive summary (no LLM or LLM failed)
+    # The extractive summary uses actual document text and requires no model.
     extract = _extractive_summary(content)
-    return f"{header}\n\n{extract}"
+    reason = "Local model request failed." if llm_client else "Local model unavailable."
+    return f"{header}\n\n{reason} Extracted summary:\n{extract}"
 
 
 def find_similar_files(filename: str, search_roots: list = None) -> list:
@@ -650,10 +649,12 @@ def analyze_attached_files(file_paths: list[str], user_message: str,
                 {"role": "user", "content": prompt},
             ])
             return response
+        except InterruptedError:
+            raise
         except Exception as e:
             return f"Analysis error: {e}\n\nRaw file contents:\n{combined}"
 
-    return combined
+    return f"Local model unavailable. Text from the attachments:\n{combined}"
 
 
 # ---------------------------------------------------------------------------

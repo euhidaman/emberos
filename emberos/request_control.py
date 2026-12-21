@@ -19,13 +19,17 @@ class Job:
         self.voice_id = None
         self.voice_ids = set()
 
-    def checkpoint(self):
+    def checkpoint(self, timeout=None):
         """Wait at a pause boundary. Return True if Stop was requested."""
+        deadline = None if timeout is None else time.monotonic() + timeout
         with self.condition:
             while self.state in ("pausing", "paused"):
                 self.state = "paused"
                 self.condition.notify_all()
-                self.condition.wait()
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    break
+                self.condition.wait(remaining)
             return self.cancelled.is_set()
 
     def control(self, action, voice_id=None):
