@@ -625,7 +625,12 @@ class EmberAgent:
                     params["folder"], params["move_plan"],
                     snapshot_mgr=self.snapshot_mgr,
                     operation="organize" if act == "organize_folder" else act,
+                    cancelled=lambda: getattr(self, "interrupt_flag", False),
                 )
+                if result.get("interrupted"):
+                    self.interrupt_flag = False
+                    return (f"Stopped after {result['total_moved']} moves. "
+                            f"{result['remaining']} moves remain. Request a new preview to continue.")
                 if "error" in result:
                     return result["error"]
                 moved = result.get("moved", {})

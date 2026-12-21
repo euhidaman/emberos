@@ -479,17 +479,28 @@ def _validate_move(root: Path, move: dict) -> None:
         raise FileExistsError(f"Destination already exists: {destination}")
 
 
-def execute_move_plan(folder: str, moves: list[dict], snapshot_mgr=None, operation="smart_organize") -> dict:
+def execute_move_plan(folder: str, moves: list[dict], snapshot_mgr=None, operation="smart_organize",
+                      *, cancelled=None) -> dict:
     """Preflight the whole approved list, then move only its entries."""
     root = Path(folder)
     job = snapshot_mgr.new_job() if snapshot_mgr else None
     moved = {}
     created_dirs = {}
+    def stopped():
+        count = sum(moved.values())
+        return {"interrupted": True, "moved": moved, "total_moved": count,
+                "remaining": len(moves) - count, "job_id": job}
+
     try:
         for move in moves:
+            if cancelled is not None and cancelled():
+                return stopped()
             _validate_move(root, move)
 
         for move in moves:
+            # Finish each journal transaction before the next cancellation check.
+            if cancelled is not None and cancelled():
+                return stopped()
             source = Path(move["source"])
             destination = Path(move["destination"])
             _validate_move(root, move)
