@@ -52,10 +52,17 @@
           <Button Name="Memory" Content="Check RAM"/>
           <Button Name="Undo" Content="Undo…" AutomationProperties.Name="Preview file recovery"/>
           <Button Name="VoiceTalk" Content="Talk" AutomationProperties.Name="Push to talk"/>
+          <Button Name="VoiceListen" Content="Listen" AutomationProperties.Name="Listen for one request"
+                  ToolTip="Request pause when speech starts."/>
           <Button Name="VoiceRead" Content="Read reply" IsEnabled="False"/>
+          <Button Name="VoiceDuplex" Content="Read &amp; listen" IsEnabled="False"
+                  ToolTip="Read the reply with optional echo cancellation."/>
         </WrapPanel>
-        <TextBlock Name="VoiceStatus" Text="Microphone muted. Echo cancellation unavailable. Push-to-talk only."
+        <TextBlock Name="VoiceStatus" Text="Microphone muted."
                    Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="6,0,0,8"/>
+        <TextBox Name="VoiceTranscript" AutomationProperties.Name="Recognized speech"
+                 IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                 MaxHeight="64" Visibility="Collapsed" Margin="6,0,6,8"/>
         <Border Style="{StaticResource Card}" Padding="10" BorderThickness="1" BorderBrush="{StaticResource Outline}">
           <DockPanel>
             <Button Name="Send" Style="{StaticResource Primary}" DockPanel.Dock="Right" Content="Send" Margin="8,0,0,0" MinWidth="84"/>

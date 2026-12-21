@@ -1,20 +1,19 @@
-# EmberOS (Windows Edition)
+# EmberOS
 
 <p align="left">
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?style=flat-square&logo=windows" alt="Platform: Windows">
   <img src="https://img.shields.io/badge/AI-Local%20First-4caf50?style=flat-square" alt="Local AI">
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License: MIT">
 </p>
 
 **A Local Agentic Intelligence Layer for your Operating System**
 
-EmberOS is an open-source, local-first AI desktop assistant specifically built for Windows. It acts as an integration layer between advanced local LLMs (Large Language Models) and your desktop environment. By allowing you to manage files, launch applications, query system data, and automate repetitive workflows via natural language—without any cloud API dependency—EmberOS ensures your workflow stays fast, robust, and completely private.
+EmberOS is a local-first desktop assistant for Windows, macOS, and Linux. The current branch extends the Windows prototype. The assistant uses local models and deterministic tools for file tasks, system queries, and desktop actions. See the capability table in the desktop guide for verified features and gaps.
 
 ## Platform targets
 
 Windows, macOS, and Linux are product targets. The assistant must work on a CPU-only computer without model packs for its deterministic tasks. The Python service, CLI, and task controls have a shared runtime. WPF remains a Windows option.
 
-See the [desktop guide](desktop/README.md#optional-local-voice) for local voice packs, portable entry points, native smoke tests, and current evidence. The native desktop and audio checks remain incomplete.
+The optional voice process has push-to-talk, speech-onset pause, local speech output, and an echo cancellation adapter. The desktop clients show the microphone state and recognized speech. See the [desktop guide](desktop/README.md#optional-local-voice) for local voice packs, portable entry points, native smoke tests, and current evidence. The native desktop and audio checks remain incomplete.
 
 ## ✨ Key Features
 

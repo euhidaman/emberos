@@ -25,13 +25,15 @@ internal sealed class EmberChat
     bool busy;
     string activeRequest;
     string approvalId;
+    string approvalRequest;
     bool paused;
     System.Diagnostics.Process voiceProcess;
     long voiceGeneration;
     long queryRevision;
-    bool voiceCapture, voiceSpeech;
+    bool voiceCapture, voiceSpeech, voiceReleaseFailed;
     string lastReply;
     string voiceCanceledRequest;
+    string voiceTaskAtStart;
     string pendingVoiceCommand;
     bool voiceWriteActive;
     readonly System.Diagnostics.Stopwatch escape = new System.Diagnostics.Stopwatch();
@@ -78,6 +80,8 @@ internal sealed class EmberChat
             if (voiceCapture) MuteVoice();
             else VoiceCommand("listen");
         };
+        Find<Button>("VoiceListen").Click += (s,e) => VoiceCommand("listen_onset");
+        Find<Button>("VoiceDuplex").Click += (s,e) => VoiceCommand("read_listen", lastReply);
         Find<Button>("VoiceRead").Click += (s,e) => {
             if (voiceSpeech) MuteVoice();
             else if (!voiceCapture && lastReply != null) VoiceCommand("speak", lastReply);
@@ -216,23 +220,32 @@ internal sealed class EmberChat
         if (SystemParameters.ClientAreaAnimation) bubble.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(180)));
         Find<ScrollViewer>("History").ScrollToEnd();
     }
-    void SetVoiceState(string mode, string message) {
+    void ShowTranscript(string text) {
+        var transcript = Find<TextBox>("VoiceTranscript");
+        transcript.Text = String.IsNullOrEmpty(text) ? "" : "Recognized speech: " + text;
+        transcript.Visibility = String.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+    }
+    void SetVoiceState(string mode, string message, bool microphoneOpen=false) {
         voiceCapture = mode == "capture" || mode == "muting";
         voiceSpeech = mode == "speech";
         var talk = Find<Button>("VoiceTalk");
-        talk.Content = mode == "muting" ? "Mute requested" : (voiceCapture ? "Mute microphone" : "Talk");
+        talk.Content = mode == "muting" ? "Mute requested" :
+            (microphoneOpen ? "Mute microphone" : (voiceCapture ? "Cancel voice request" : "Talk"));
         talk.IsEnabled = mode != "muting";
         System.Windows.Automation.AutomationProperties.SetName(talk,
-            voiceCapture ? "Mute microphone" : "Push to talk");
+            voiceCapture ? (string)talk.Content : "Push to talk");
         foreach (string name in new[]{"Send","Memory","Organize","Undo"})
             Find<Button>(name).IsEnabled = !voiceCapture && !busy;
         if (approval != null) approval.IsEnabled = !voiceCapture && !busy;
+        Find<Button>("VoiceListen").IsEnabled = mode == "idle";
         Find<Button>("VoiceRead").Content = voiceSpeech ? "Silence" : "Read reply";
-        Find<Button>("VoiceRead").IsEnabled = voiceSpeech || (!voiceCapture && lastReply != null);
+        Find<Button>("VoiceRead").IsEnabled = voiceSpeech || (mode == "idle" && lastReply != null);
+        Find<Button>("VoiceDuplex").IsEnabled = mode == "idle" && lastReply != null;
         Find<TextBlock>("VoiceStatus").Text = message;
     }
     void ClearApproval() {
         approvalId = null;
+        approvalRequest = null;
         if (approval != null) { approval.Visibility = Visibility.Collapsed; approval = null; }
     }
     async void VoiceEvent(System.Diagnostics.Process process, string line) {
@@ -240,11 +253,31 @@ internal sealed class EmberChat
         try {
             var data = json.Deserialize<Dictionary<string,object>>(line);
             if (Convert.ToInt64(data["generation"]) != voiceGeneration) return;
-            SetVoiceState((string)data["mode"], (string)data["message"]);
+            if (Object.Equals(data["event"], "fatal")) {
+                voiceReleaseFailed = true;
+                SetVoiceState("muting", (string)data["message"]);
+                return;
+            }
+            string mode = data["mode"] as string;
+            if (mode != "idle" && mode != "capture" && mode != "speech") return;
+            object mic;
+            SetVoiceState(mode, (string)data["message"],
+                data.TryGetValue("microphone_open", out mic) && Object.Equals(mic, true));
             if (Object.Equals(data["event"], "result")) {
+                object spoken;
+                ShowTranscript(data.TryGetValue("transcript", out spoken) ? spoken as string : null);
                 if (Object.Equals(data["invalidate_preview"], true)) {
-                    voiceCanceledRequest = data["request_id"] as string;
-                    ClearApproval();
+                    string canceled = data["request_id"] as string;
+                    if (canceled != null && (canceled == activeRequest || canceled == approvalRequest)) {
+                        voiceCanceledRequest = canceled;
+                        ClearApproval();
+                    }
+                }
+                if (!Object.Equals(data["intent"], "silence") &&
+                    (voiceTaskAtStart == null || voiceTaskAtStart == activeRequest)) {
+                    lastReply = (string)data["message"];
+                    Find<Button>("VoiceRead").IsEnabled = !voiceCapture;
+                    Find<Button>("VoiceDuplex").IsEnabled = !voiceCapture;
                 }
                 string draft = data["draft"] as string;
                 if (!String.IsNullOrEmpty(draft)) {
@@ -255,10 +288,6 @@ internal sealed class EmberChat
                     } else {
                         Find<TextBlock>("VoiceStatus").Text = "The message box has text. Clear it before you dictate again.";
                     }
-                }
-                if (!Object.Equals(data["intent"], "silence")) {
-                    lastReply = (string)data["message"];
-                    Find<Button>("VoiceRead").IsEnabled = !voiceCapture;
                 }
             }
             string target = activeRequest;
@@ -272,13 +301,15 @@ internal sealed class EmberChat
                 if (state == "stopping") Find<Button>("PauseTask").IsEnabled = false;
                 paused = state == "pausing" || state == "paused";
                 Find<Button>("PauseTask").Content = paused ? "Resume" : "Pause";
-                Find<TextBlock>("Status").Text = paused ? "Pause requested" :
-                    (state == "stopping" ? "Stop requested" : "Task active");
+                Find<TextBlock>("Status").Text = state == "paused" ? "Paused" :
+                    (state == "pausing" ? "Pause requested" :
+                    (state == "stopping" ? "Stop requested" : "Task active"));
             }
         } catch (Exception) { /* Ignore invalid or obsolete process output. */ }
     }
     void StartVoice() {
         if (voiceProcess != null && !voiceProcess.HasExited) return;
+        voiceReleaseFailed = false;
         string python = new[]{@"env\python-embed\python.exe", @"env\venv\Scripts\python.exe"}
             .Select(Path.GetFullPath).FirstOrDefault(File.Exists);
         if (python == null) throw new FileNotFoundException("Local Python runtime unavailable.");
@@ -299,7 +330,10 @@ internal sealed class EmberChat
         process.Exited += (s,e) => window.Dispatcher.BeginInvoke(new Action(() => {
             if (voiceProcess == process) {
                 voiceProcess = null;
-                SetVoiceState("idle", "Voice unavailable. Check the local voice pack.");
+                SetVoiceState("idle", voiceReleaseFailed
+                    ? "Audio process closed after a device release failure."
+                    : "Voice unavailable. Check the local voice pack and audio device.");
+                voiceReleaseFailed = false;
             }
             process.Dispose();
         }));
@@ -309,15 +343,20 @@ internal sealed class EmberChat
         process.BeginErrorReadLine();
     }
     void VoiceCommand(string action, string message=null) {
+        ShowTranscript(null);
         try {
             if (action != "mute") StartVoice();
             if (voiceProcess == null) return;
             voiceGeneration++;
+            voiceTaskAtStart = activeRequest;
             pendingVoiceCommand = json.Serialize(new {
-                action=action, generation=voiceGeneration, request_id=activeRequest,
+                action=action, generation=voiceGeneration, request_id=activeRequest ?? approvalRequest,
                 text=message == null ? null : message.Substring(0, Math.Min(400, message.Length))
             });
-            if (action == "listen") SetVoiceState("capture", "Prepare microphone. Wait for the prompt.");
+            if (action == "listen" || action == "listen_onset")
+                SetVoiceState("capture", "Prepare microphone. Wait for the prompt.");
+            else if (action == "read_listen")
+                SetVoiceState("capture", "Prepare echo cancellation. Wait for the prompt.");
             else if (action == "speak") SetVoiceState("speech", "Microphone muted. Prepare local speech.");
             else SetVoiceState("muting", "Mute requested.");
             WriteVoiceCommands();
@@ -483,11 +522,14 @@ internal sealed class EmberChat
         voiceCanceledRequest=null;
         MuteVoice();
         lastReply=null;
+        ShowTranscript(null);
         Find<Button>("VoiceRead").IsEnabled=false;
+        Find<Button>("VoiceDuplex").IsEnabled=false;
         busy=true;
         activeRequest=Guid.NewGuid().ToString("N");
         string target = activeRequest;
         approvalId=null;
+        approvalRequest=null;
         paused=false;
         Find<Button>("PauseTask").Content="Pause";
         Find<Button>("PauseTask").IsEnabled=true;
@@ -521,8 +563,10 @@ internal sealed class EmberChat
                 bool needsApproval = data.TryGetValue("pending_confirmation",out pending) && Object.Equals(pending,true);
                 bool canceledPreview = needsApproval && voiceCanceledRequest == target;
                 approvalId = needsApproval && !canceledPreview && data.TryGetValue("approval_id",out token) ? token as string : null;
+                approvalRequest = approvalId != null ? target : null;
                 lastReply=canceledPreview ? "Preview canceled." : (string)data["response"];
-                Find<Button>("VoiceRead").IsEnabled=!voiceCapture;
+                Find<Button>("VoiceRead").IsEnabled=!voiceCapture && !voiceSpeech;
+                Find<Button>("VoiceDuplex").IsEnabled=!voiceCapture && !voiceSpeech;
                 Bubble(lastReply,false,approvalId != null);
                 status.Text=Object.Equals(data["task_state"],"stopped") ? "Stopped" :
                     (approvalId != null ? "Approval required" : "Ready");

@@ -1,8 +1,8 @@
 # EmberOS desktop chat
 
-The desktop client is a native WPF window. It calls the existing local agent on the port in the repository configuration. Keep one client open while confirming an action because the agent holds one pending confirmation.
+EmberOS has a WPF client for Windows and a portable Tk client for Windows, macOS, and Linux. Both clients use the shared local agent API. The agent holds one pending confirmation. Keep one client open for approval.
 
-## Open from Desktop or Start
+## Windows shortcuts
 
 In an existing working installation, double-click **desktop\install-shortcuts.cmd** once as the intended Windows user. Then double-click **EmberOS** on the Desktop or select it from Start. No PowerShell, SDK, or administrator access is required for these shortcuts. The project directory must be writable to build the two executables. New full setups also run the installer unless given -SkipShortcuts. Double-click **desktop\remove-shortcuts.cmd** to remove this installation's two links without removing files or stopping processes. Shortcut creation and removal run in the compiled C# host using Windows Shell; they do not import pywin32 into the embedded Python.
 
@@ -18,7 +18,7 @@ For the original client-only path, start the backend yourself and run **desktop\
 
 ## What to check on screen
 
-1. Open the client. Check rounded edges, readable text, and the dark background on your Windows theme. The client requests Mica when DWM supports it and otherwise uses a warm gradient. Drag the title bar, resize, maximize, restore, minimize, restore from the taskbar, then close and reopen. Check at your usual display scaling.
+1. Open the client. Check rounded edges, readable text, and the dark background on your Windows theme. The client requests Mica when DWM supports it and otherwise uses a soft-blue gradient. Drag the title bar, resize, maximize, restore, minimize, restore from the taskbar, then close and reopen. Check at your usual display scaling.
 2. Choose **Check RAM**. The status should pulse while waiting and return to **Ready** after a reply. Check the color and wrapping of both chat bubbles.
 3. Choose **Choose folder…**. Test Up, double-check the selected path, enter a path with spaces, and try an unavailable path. Cancel should close the picker without sending a request. **Use this folder** should request a preview.
 4. In the preview, check every source and destination, type icons, long path wrapping, and the two buttons. Confirm and Cancel must only act on the current preview. Scroll up to check older previews have no active buttons.
@@ -29,13 +29,17 @@ For the original client-only path, start the backend yourself and run **desktop\
 
 Windows, macOS, and Linux are product targets. The WPF client remains a Windows option. The portable Tk client uses the same local audio process and task controls.
 
-Voice has a CPU path. The service starts without speech packs, audio packages, or a GPU. The audio process starts when you select **Talk** or **Read reply**. The service does not open audio devices.
+Voice has a CPU path. The service starts without speech packs, audio packages, or a GPU. The audio process starts when you select a voice control. The service does not open audio devices.
 
-Acoustic echo cancellation is unavailable. Use push-to-talk. The audio process cancels its PCM output and requests a task pause before it opens the microphone. It also uses the output device clock and the last ten PCM blocks as an echo reference. It waits for the last output block and a 200 ms quiet period.
+Select **Talk** for push-to-talk. The audio process aborts its output and requests a task pause before it opens the microphone. It uses the device clock to allow a 200 ms quiet period after output.
 
-The echo guard requires a native audio test. The detector uses 20 ms frames and two consecutive frames above its energy threshold. Its threshold and quiet period require tests with authorized recordings. The maximum capture time is 10 seconds. The detector ends a request after 500 ms of quiet.
+Select **Listen** for one voice request with no reply output. The process binds the request to the current task. It requests pause when it detects speech. The process does not request pause if the capture ends with no speech.
 
-The process uses the default PortAudio device unless you select a device. It checks the sample rate and converts supported native rates to 16 kHz for recognition. It also converts the speech output rate if the output device requires a different rate.
+Select **Read & listen** to permit one voice request during local reply output. This optional mode requires SpeexDSP, PortAudio, and both local packs. The process uses separate native input and output streams. It sends actual render samples to a CPU echo filter. It uses the device timestamps to align the render and capture frames. The process cancels new render blocks at speech onset. It requests a task pause and aborts the output queue before recognition. The microphone stays open until the request ends.
+
+Use Talk if the echo filter, device clock, or simultaneous streams are unavailable. The echo filter and energy detector require tests with authorized recordings. The detector uses 20 ms frames and two consecutive frames above its energy threshold. The capture limit is 10 seconds. The detector ends a request after 500 ms of quiet. The optional reply output can end early at the capture limit. Use Read reply to hear the complete reply.
+
+The process uses the default PortAudio devices unless you select devices. It checks the sample rates. It converts capture samples to 16 kHz for recognition. Read & listen requires a common mono rate of 8 to 48 kHz. The echo reference retains a maximum of 32 render blocks. Capture and output buffers have fixed limits. The filter uses a 300 ms tail.
 
 ### Local packs
 
@@ -83,40 +87,43 @@ models/voice/tts/voice.onnx.json
 
 Set `voice_asr_path` and `voice_tts_path` to use different local directories. Use `config/default.json` or the `[voice]` section of `config/emberos.toml`. Use absolute paths or paths relative to the project. Set `voice_input_device` and `voice_output_device` to the PortAudio device names if necessary. Leave these values empty to use the default devices. Run the local Python interpreter with `-m sounddevice` to list devices on the target computer.
 
+For Read & listen, install a compatible CPU build of SpeexDSP from an authorized local package. The process searches for the native SpeexDSP library. Set `voice_echo_library` to the path of the DLL, dylib, or shared library if the system search fails. Leave this value empty for automatic search. Match the architecture of the Python interpreter. No SpeexDSP library is necessary for Talk, Listen, or Read reply.
+
 Text commands remain available if a voice pack is absent. The client reports an unavailable voice capability if a required package, pack, or device fails.
 
 ### Voice controls
 
-1. Select **Talk**.
+1. Select **Talk**, **Listen**, or **Read & listen**.
 2. Wait until the microphone status says **Microphone on**.
 3. Speak one request.
 4. Select **Mute microphone** to cancel the request if necessary.
-5. Review the result.
+5. Review the recognized speech and result.
 
-The microphone closes before recognition starts. The recognizer receives PCM in 100 ms blocks through the streaming API. Audio data and transcripts stay in memory. If you send a text draft, the standard chat history rules apply.
+Select **Cancel voice request** during setup or recognition. The microphone closes before recognition starts. The recognizer receives PCM in 100 ms blocks through the streaming API. The read-only transcript appears in the WPF and portable clients. A new voice request or text query clears this view. Audio data and transcripts stay in memory. If you send a text draft, the standard chat history rules apply.
 
 Use these local phrases.
 
 | Phrase | Effect |
 | --- | --- |
-| Stop, cancel task | Cancel the active task or the current preview. |
+| Stop, cancel task, cancel preview | Cancel the active task or the current preview. |
 | Pause, wait | Keep the task paused at an action boundary. |
-| Continue, resume | Request resume for the same task. |
+| Continue, resume | Request resume for the same task. Use Talk or Resume if the concurrent reply contains either command. |
 | Stop talking, silence | Flush speech output and release the pause that this voice request owns. |
 | Explain, status | Show the current task state. |
 | Correct, exclude PDFs, prioritize documents | Cancel the old task or preview and ask for the full revised request. |
 | Give me control | Stop the task and release input at the action boundary. |
 | Undo | Put the undo request in the message box for review. |
 
-Select **Read reply** for local speech output of up to 400 characters. Select **Silence** to stop that output. Select **Talk** to interrupt speech output and start a voice request. Press Escape twice to mute audio and request Stop. The Stop button remains visible.
+Select **Read reply** for local speech output of up to 400 characters. Select **Silence** to stop that output. Select **Talk** to interrupt speech output and start a voice request. Press Escape twice to mute audio and request Stop. The Stop button remains visible. The audio process exits if it cannot release a native device.
 
 Review dictated text before you send it. Use the approval controls for file effects. Empty speech and spoken approval phrases do not authorize effects. Send the full revised request to get a new preview after a correction.
 
-Use the CLI for one push-to-talk request. Press Ctrl+C to mute. Review the text draft before you use the query command.
+Use the CLI for one push-to-talk request. Add `--listen` to request pause at speech onset. Press Ctrl+C to mute. Review the text draft before you use the query command.
 
 ```sh
 python -m emberos.cli talk
 python -m emberos.cli talk --request-id TASK_ID
+python -m emberos.cli talk --listen --request-id TASK_ID
 ```
 
 ### Native smoke tests
@@ -161,7 +168,24 @@ Repeat these checks on each OS.
 15. Select Mute during capture and during recognition.
 16. Check that no late recognition result changes the task.
 17. Deny microphone permission and check the unavailable state.
-18. Check the CLI Talk and task-control commands.
+18. Check the CLI Talk and Listen commands.
+19. Select Listen during an active task.
+20. Check that the task stays active before speech.
+21. Speak a pause command.
+22. Check that the task pauses before recognition.
+23. Select Listen with a preview open.
+24. Speak an ambiguous correction.
+25. Check that the old preview cannot receive approval.
+26. Enter the full revised request.
+27. Check the exact revised preview before approval.
+28. Check the read-only transcript.
+29. Select Read & listen without SpeexDSP.
+30. Check the unavailable state and use Talk.
+31. Select Read & listen with a compatible SpeexDSP library.
+32. Interrupt the reply with Stop.
+33. Check that playback stops and capture stays open until the request ends.
+34. Check that reply echo cannot resume a paused task.
+35. Mute during reply output and check that both devices release.
 
 Use actual monotonic timestamps and authorized audio for latency measurements. Report the speech onset to pause time, detection to silence time, and spoken Stop to acknowledgement time separately. The initial goals are 150 ms to pause and 30 ms to silence.
 
@@ -175,25 +199,32 @@ Use actual monotonic timestamps and authorized audio for latency measurements. R
 | Desktop voice controls | XAML resource check passed. WPF runtime unverified. | Tk runtime unverified | Tk runtime unverified |
 | CPU capture, output, and rate conversion | Unverified | Unverified | Unverified |
 | CPU Sherpa-ONNX and Piper packs | Unverified | Unverified | Unverified |
-| Acoustic echo cancellation | Unavailable | Unavailable | Unavailable |
+| Acoustic echo cancellation | Native audio unverified | Native audio unverified | Native filter lifecycle passed. Acoustic effect unverified. |
 | ARM64 execution | Unverified | Unverified | Unverified |
 | Native permission checks | Unverified | Unverified | Unverified |
 | Tray or menu access | Native test pending | Planned | Planned |
 
-The Linux integration checks use Python 3.11.4 on x86-64. The kernel is `5.14.0-741.37.1.el9_9.0.1.x86_64`. This interpreter has no sounddevice, Sherpa-ONNX, Piper, or Tk packages. No test opened an audio device or started a model. Device enumeration and permission tests remain pending.
+The phase 03 Linux integration checks use Python 3.11.4 on x86-64. The kernel is `5.14.0-741.37.1.el9_9.0.1.x86_64`. This interpreter has no sounddevice, Sherpa-ONNX, Piper, or Tk packages. The installed SpeexDSP library initialized and released a 16 kHz filter. No test supplied audio to the filter or opened a device. No test started a model or the desktop monitor.
 
-All 64 regression tests passed. A second run used 2 CPU cores, a 4 GiB limit, and a different test order. A separate process check used the same CPU and address-space limits. The temporary copy contained only the Python voice program.
+All 76 regression tests passed in each of three runs. The suite includes 26 voice checks and 50 other regression checks. The older fixture-based tests remain in the suite. The real loopback tests used disposable copies of project files. They checked speech onset at the control boundary, mute, Continue, correction, new approval, and byte recovery. A text check rejected a resume command from reply text. The acoustic echo path remains unverified.
+
+The second run used 2 CPU cores, a 4 GiB address-space limit, hash seed 17, and UTC. The third run used the same limits, hash seed 31, the America/Toronto time zone, and reverse test order. Its Python thread switch interval was 1 ms. The Python syntax and XAML resource checks passed. No WPF compiler was available.
+
+A separate process check used the same CPU and address-space limits. The process used no model packs. The source size includes the configuration, platform module, CLI, and three voice modules, plus the package initializer.
 
 | Measurement | Observation |
 | --- | --- |
-| Startup to Mute acknowledgement | 95.26 ms |
+| Startup to Mute acknowledgement | 115.12 ms |
 | Idle interval | 2.0 s |
-| Idle CPU | 0 CPU ticks in the interval |
-| Idle resident memory | 21,388 KiB |
-| Peak resident memory of the process | 21,388 KiB |
-| Size of the copied Python program | 41,303 bytes |
-| Optional audio and inference libraries | No mapped libraries from the checked list |
+| Idle CPU | 0 ticks at 100 ticks/s |
+| Idle resident memory | 21,992 KiB |
+| Peak resident memory of the process | 21,992 KiB |
+| Size of the copied voice program source | 89,635 bytes |
+| Mapped audio, inference, and accelerator libraries | None from the checked list |
+| Text Stop acknowledgement, standard run | 0.72 ms |
+| Text Stop acknowledgement, constrained run | 0.39 ms |
+| Text Stop acknowledgement, reverse run | 0.37 ms |
 
-These observations cover startup without models. Full installation size, model memory, native audio latency, and device behavior remain unverified. The 2-core and 4 GiB limits are engineering targets for the complete assistant.
+Speech onset to pause, detection to acoustic silence, and spoken Stop acknowledgement have no measurements. The source size excludes installed Python and native libraries. Full installation size, model memory, and native device behavior remain unverified. The 2-core and 4 GiB limits are engineering targets for the complete assistant.
 
-The CLI uses the current Python interpreter on macOS and Linux. The service has a foreground entry point on all three systems. The inference manager selects the native server executable for the current OS. Windows service registration requires Windows and pywin32. Per-user API access checks, broader platform actions, and complete native packaging remain dependencies for later phases.
+The shared platform module selects the current Python interpreter on macOS and Linux. It selects an installed Windows runtime when available. The audio process uses the interpreter of its Python client. The service has a foreground entry point on all three systems. The inference manager selects the native server executable for the current OS. Windows service registration requires Windows and pywin32. The service imports those native APIs only on Windows. The task engine uses cooperative action boundaries. Atomic effect admission across all platform actions and native input release require later verification. Per-user API access checks, broader platform actions, and complete native packaging remain dependencies for later phases.

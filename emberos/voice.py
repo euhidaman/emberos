@@ -77,7 +77,7 @@ def voice_intent(text):
     phrase = " ".join(text.casefold().split()).rstrip(".!?")
     commands = {
         "stop": "stop", "stop now": "stop", "cancel": "cancel",
-        "cancel task": "cancel", "pause": "pause", "wait": "pause",
+        "cancel task": "cancel", "cancel preview": "cancel", "pause": "pause", "wait": "pause",
         "continue": "continue", "resume": "continue",
         "be quiet": "silence", "silence": "silence", "stop talking": "silence",
         "explain": "explain", "what are you doing": "explain", "status": "explain",
@@ -139,7 +139,7 @@ class VoiceControlError(RuntimeError):
 
 
 class VoiceTurn:
-    """Bind one utterance to the task present at push-to-talk."""
+    """Bind one utterance to the task present at opt-in."""
 
     def __init__(self, client, flush, current):
         self.client = client
@@ -154,46 +154,63 @@ class VoiceTurn:
         self.closed = False
         self.lock = threading.Lock()
 
-    def begin(self, expected_id=None):
+    def begin(self, expected_id=None, *, pause=True):
         with self.lock:
             if self.closed:
                 return False
-            return self._begin(expected_id)
+            return self._begin(expected_id, pause)
 
-    def _begin(self, expected_id):
-        self.flush()
+    def _begin(self, expected_id, pause):
         if not self.current():
             return False
+        self.flush()
         task = self.client.status()
         self.active = bool(task["busy"])
         self.has_preview = bool(task["has_preview"])
         self.target = task if self.active else task["last_task"]
         if expected_id is not None and (
                 self.target is None or self.target["request_id"] != expected_id):
-            raise VoiceControlError("Task state changed. Select Talk again.")
-        if self.active:
-            # Pause before the microphone opens. This also excludes local
-            # speaker output from recognition when echo cancellation is absent.
-            self.held = self._control("voice_pause")
-            if not self.held:
-                raise VoiceControlError("The active task cannot pause. Try again after it ends.")
+            raise VoiceControlError("Task state changed. Select Talk or Listen again.")
+        if pause:
+            self._hold()
         return self.current()
 
-    def on_speech(self):
-        # The PTT gate already requested the pause before capture.
-        self.flush()
+    def _hold(self):
+        if self.active and not self.held:
+            self.held = self._control("voice_pause")
+            if not self.held:
+                raise VoiceControlError("The active task cannot pause. Check task status.")
+
+    def on_speech(self, notify=None):
+        # The render callback has its own cancellation gate. Request the task
+        # hold independently of a driver abort, then flush the device queue.
+        with self.lock:
+            if self.closed or not self.current():
+                return
+            try:
+                if not self.active:
+                    task = self.client.status()
+                    if (task["busy"] or task["last_task"] != self.target
+                            or bool(task["has_preview"]) != self.has_preview):
+                        raise VoiceControlError("Task state changed. Select Talk or Listen again.")
+                self._hold()
+                if notify is not None and self.current():
+                    notify()
+            finally:
+                if self.current():
+                    self.flush()
 
     def _control(self, action):
         return bool(self.target and self.current()
                     and self.client.control(action, self.target, self.voice_id))
 
-    def finish(self, text):
+    def finish(self, text, *, reply=None):
         with self.lock:
             if self.closed or not self.current():
                 return None
-            return self._finish(text)
+            return self._finish(text, reply)
 
-    def _finish(self, text):
+    def _finish(self, text, reply):
         if not self.current():
             return None
         intent = voice_intent(text)
@@ -205,9 +222,12 @@ class VoiceTurn:
                     return VoiceResult(intent, "Speech is silent. Check the task pause state.", silent=True)
             return VoiceResult(intent, "Speech is silent.", silent=True)
         if intent in ("stop", "cancel", "surrender", "correct", "prioritize"):
+            revision = ("What must change? Enter the full revised request for a new preview."
+                        if intent == "correct" else
+                        "Which items have priority? Enter the full revised request for a new preview.")
             if not self.active and not self.has_preview:
                 if intent in ("correct", "prioritize"):
-                    return VoiceResult(intent, "Enter the full revised request for a new preview.")
+                    return VoiceResult(intent, revision)
                 return VoiceResult(intent, "No active task.")
             action = "interrupt" if self.active else "discard_preview"
             accepted = self._control(action)
@@ -215,8 +235,8 @@ class VoiceTurn:
                 return VoiceResult(intent, "The service did not confirm the control.")
             self.released = True
             if intent in ("correct", "prioritize"):
-                message = ("Stop requested. Enter the full revised request after the task stops."
-                           if self.active else "Enter the full revised request for a new preview.")
+                message = ("Stop requested. Wait for the task to stop. " + revision
+                           if self.active else revision)
                 return VoiceResult(intent, message, invalidate_preview=True)
             message = "Stop requested." if self.active else "No active task. Preview canceled."
             if intent == "surrender":
@@ -224,7 +244,11 @@ class VoiceTurn:
                            if self.active else "No active task.")
             return VoiceResult(intent, message, invalidate_preview=True)
         if intent == "continue":
-            if self.active and self._control("resume"):
+            # Residual echo must not resume a task when the reply itself
+            # contains a resume command. The user can use Talk or Resume.
+            if reply and re.search(r"\b(?:continue|resume)\b", reply, re.IGNORECASE):
+                return VoiceResult(intent, "The reply contains a resume command. Select Talk or Resume.")
+            if self.active and self.held and self._control("resume"):
                 self.released = True
                 return VoiceResult(intent, "Resume requested.")
             return VoiceResult(intent, "No matching task to resume.")

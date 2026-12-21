@@ -121,6 +121,9 @@ class EmberGUI:
         self.voice_events = queue.SimpleQueue()
         self.voice_generation = 0
         self.voice_mode = "idle"
+        self.voice_microphone_open = False
+        self.voice_release_failed = False
+        self.voice_task_at_start = None
         self.last_reply = None
         self.has_snapshots = False
         self.memory_count = "?"
@@ -326,12 +329,22 @@ class EmberGUI:
         voice_row.grid(row=4, column=0, sticky="ew", pady=(4, 0))
         self.voice_talk = tk.Button(voice_row, text="Talk", bd=0, command=self._talk)
         self.voice_talk.pack(side=tk.LEFT, padx=2)
+        self.voice_listen = tk.Button(voice_row, text="Listen", bd=0,
+                                      command=lambda: self._voice_command("listen_onset"))
+        self.voice_listen.pack(side=tk.LEFT, padx=2)
         self.voice_read = tk.Button(voice_row, text="Read reply", bd=0,
                                     state=tk.DISABLED, command=self._read_reply)
         self.voice_read.pack(side=tk.LEFT, padx=2)
-        self.voice_status = tk.Label(voice_row, anchor="w", justify="left",
-                                     text="Microphone muted. Push-to-talk only.", wraplength=320)
-        self.voice_status.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        self.voice_duplex = tk.Button(voice_row, text="Read & listen", bd=0, state=tk.DISABLED,
+                                     command=lambda: self._voice_command("read_listen", self.last_reply))
+        self.voice_duplex.pack(side=tk.LEFT, padx=2)
+        self.voice_status = tk.Label(input_container, anchor="w", justify="left",
+                                     text="Microphone muted.", wraplength=460)
+        self.voice_status.grid(row=5, column=0, sticky="ew", padx=6)
+        self.voice_transcript = tk.Text(input_container, height=2, width=1, wrap=tk.WORD,
+                                        state=tk.DISABLED, bd=0)
+        self.voice_transcript.grid(row=6, column=0, sticky="ew", padx=6)
+        self.voice_transcript.grid_remove()
 
     def _build_status_bar(self):
         self.status_bar = tk.Frame(self.root, height=22)
@@ -407,13 +420,14 @@ class EmberGUI:
         # Buttons
         for btn in (self.pause_btn, self.rollback_btn, self.cancel_btn,
                      self.execute_btn, self.send_btn, self.voice_talk, self.voice_read,
-                     self.confirm_btn, self.reject_btn):
+                     self.voice_listen, self.voice_duplex, self.confirm_btn, self.reject_btn):
             btn.configure(bg=t["btn_bg"], fg=t["btn_text"],
                          activebackground=t["accent"],
                          disabledforeground="#666666")
 
         self.interrupt_btn.configure(bg="#ff8ca3", fg="#0b1933", activebackground="#ffbed0")
         self.voice_status.configure(bg=t["bg"], fg=t["text"])
+        self.voice_transcript.configure(bg=t["bg"], fg=t["text"])
 
         # Status bar
         self.status_bar.configure(bg=t["status_bg"])
@@ -572,6 +586,7 @@ class EmberGUI:
         if self.voice_mode == "speech":
             self._voice_command("mute")
         self.last_reply = None
+        self._show_transcript("")
         payload.setdefault("approval_id", self.approval_id)
         self.approval_id = None
         self.approval_request = None
@@ -708,6 +723,8 @@ class EmberGUI:
         self.input_box.configure(fg=self.theme["placeholder"])
 
     def _invalidate_preview(self, target):
+        if target is None or target not in (self.active_request, self.approval_request):
+            return
         self.canceled_preview = target
         if self.approval_request == target:
             self.approval_id = None
@@ -736,15 +753,30 @@ class EmberGUI:
         if not busy:
             self.pause_btn.configure(text="Pause")
         self.voice_talk.configure(
-            text="Mute microphone" if self.voice_mode == "capture" else "Talk",
+            text=("Mute microphone" if self.voice_microphone_open else
+                  "Cancel voice request" if self.voice_mode == "capture" else "Talk"),
             state=tk.DISABLED if self.voice_mode == "muting" else tk.NORMAL)
+        self.voice_listen.configure(state=tk.NORMAL if self.voice_mode == "idle" else tk.DISABLED)
+        self.voice_duplex.configure(state=tk.NORMAL if self.voice_mode == "idle" and self.last_reply else tk.DISABLED)
         self.voice_read.configure(
             text="Silence" if self.voice_mode == "speech" else "Read reply",
             state=tk.NORMAL if self.voice_mode == "speech" or
             (self.voice_mode == "idle" and self.last_reply) else tk.DISABLED)
 
-    def _set_voice_state(self, mode, message):
+    def _show_transcript(self, text):
+        self.voice_transcript.configure(state=tk.NORMAL)
+        self.voice_transcript.delete("1.0", tk.END)
+        if text:
+            self.voice_transcript.insert("1.0", "Recognized speech: " + text)
+        self.voice_transcript.configure(state=tk.DISABLED)
+        if text:
+            self.voice_transcript.grid()
+        else:
+            self.voice_transcript.grid_remove()
+
+    def _set_voice_state(self, mode, message, microphone_open=False):
         self.voice_mode = mode
+        self.voice_microphone_open = microphone_open
         self.voice_status.configure(text=message)
         self._update_action_buttons()
 
@@ -758,21 +790,27 @@ class EmberGUI:
         if self.voice_process is not None and self.voice_process.process.poll() is None:
             return
         self._close_voice()
+        self.voice_release_failed = False
         port = self._task_client().port
         self.voice_process = VoiceProcess(
             port, lambda process, event: self.voice_events.put((process, event)))
 
     def _voice_command(self, action, message=None):
+        self._show_transcript("")
         try:
             if action != "mute":
                 self._start_voice()
             if self.voice_process is None:
                 return
             self.voice_generation += 1
+            self.voice_task_at_start = self.active_request
             command = {"action": action, "generation": self.voice_generation,
-                       "request_id": self.active_request, "text": message[:400] if message else None}
+                       "request_id": self.active_request or self.approval_request,
+                       "text": message[:400] if message else None}
             mode, status = {
                 "listen": ("capture", "Prepare microphone. Wait for the prompt."),
+                "listen_onset": ("capture", "Prepare microphone. Wait for the prompt."),
+                "read_listen": ("capture", "Prepare echo cancellation. Wait for the prompt."),
                 "speak": ("speech", "Microphone muted. Prepare local speech."),
                 "mute": ("muting", "Mute requested."),
             }[action]
@@ -802,17 +840,27 @@ class EmberGUI:
                 continue
             if event is None:
                 self._close_voice()
-                self._set_voice_state("idle", "Voice unavailable. Check the local installation.")
+                message = ("Audio process closed after a device release failure." if self.voice_release_failed
+                           else "Voice unavailable. Check the local installation and audio device.")
+                self._set_voice_state("idle", message)
+                self.voice_release_failed = False
                 continue
             if (event.get("generation") != self.voice_generation
                     or event.get("mode") not in ("idle", "capture", "speech")
                     or not isinstance(event.get("message"), str)):
                 continue
-            self._set_voice_state(event["mode"], event["message"])
+            if event.get("event") == "fatal":
+                self.voice_release_failed = True
+                self._set_voice_state("muting", event["message"])
+                continue
+            self._set_voice_state(event["mode"], event["message"],
+                                  event.get("microphone_open") is True)
             if event.get("event") == "result":
+                self._show_transcript(event.get("transcript") or "")
                 if event.get("invalidate_preview"):
                     self._invalidate_preview(event.get("request_id"))
-                if event.get("intent") != "silence":
+                if (event.get("intent") != "silence" and
+                        (self.voice_task_at_start is None or self.voice_task_at_start == self.active_request)):
                     self.last_reply = event["message"]
                 draft = event.get("draft")
                 if draft:

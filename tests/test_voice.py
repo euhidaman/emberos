@@ -20,14 +20,16 @@ from emberos.agent import EmberAgent
 from emberos.config import Config, ROOT_DIR
 from emberos.request_control import AgentServer
 from emberos.service import AgentAPIHandler
-from emberos.voice import LocalTaskClient, Utterance, VoiceControlError, VoiceTurn, voice_intent
+from emberos.voice import (LocalTaskClient, SAMPLE_RATE, Utterance, VoiceControlError,
+                           VoiceTurn, voice_intent)
+from emberos.voice_audio import SpeexEcho, VoiceUnavailable, echo_library
 from emberos.voice_client import VoiceClient, VoiceProcess
 
 
 class VoiceIntentTests(unittest.TestCase):
     def test_exact_controls_and_reviewed_drafts(self):
         commands = {
-            "STOP!": "stop", "cancel task": "cancel", "pause": "pause",
+            "STOP!": "stop", "cancel task": "cancel", "cancel preview": "cancel", "pause": "pause",
             "continue": "continue", "stop talking": "silence",
             "what are you doing": "explain", "give me control": "surrender",
             "undo that": "undo", "correct": "correct", "exclude PDFs": "correct",
@@ -44,6 +46,36 @@ class VoiceIntentTests(unittest.TestCase):
         self.assertIn(r'@"env\python-embed\python.exe"', source)
         self.assertIn(r'@"env\venv\Scripts\python.exe"', source)
         self.assertFalse(any(ord(char) < 32 and char not in "\t\n\r" for char in source))
+
+    def test_native_echo_filter_lifecycle(self):
+        # This opens the actual installed CPU library. No audio is supplied.
+        try:
+            library = echo_library()
+            echo = SpeexEcho(SAMPLE_RATE, library)
+        except VoiceUnavailable as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(echo.close)
+        self.assertTrue(echo.state)
+        with self.assertRaises(ValueError):
+            echo.cancel(b"", b"")
+        echo.close()
+        echo.close()
+        self.assertIsNone(echo.state)
+
+    def test_missing_echo_library_reports_push_to_talk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(VoiceUnavailable, "Select Talk"):
+                SpeexEcho(SAMPLE_RATE, Path(directory) / "absent-library")
+
+    def test_transcript_and_controls_are_present_in_wpf(self):
+        # Static XAML check only; no WPF runtime is available here.
+        from xml.etree import ElementTree
+        root = ElementTree.parse(ROOT_DIR / "desktop" / "Chat.xaml").getroot()
+        elements = {element.get("Name"): element for element in root.iter() if element.get("Name")}
+        self.assertEqual(elements["VoiceTranscript"].get("IsReadOnly"), "True")
+        self.assertEqual(elements["VoiceTranscript"].get("Visibility"), "Collapsed")
+        for name in ("VoiceTalk", "VoiceListen", "VoiceRead", "VoiceDuplex", "StopTask"):
+            self.assertIn(name, elements)
 
     def test_clear_and_invalid_pcm(self):
         # No recording is available. Check input validation and buffer disposal.
@@ -106,8 +138,9 @@ class VoiceServiceTests(unittest.TestCase):
         finally:
             client.close()
 
-    def preview(self):
-        code, preview = self.post("/query", input=f'organize files by type in "{self.folder}"')
+    def preview(self, folder=None):
+        source = self.folder if folder is None else folder
+        code, preview = self.post("/query", input=f'organize files by type in "{source}"')
         self.assertEqual(code, 200)
         self.assertTrue(preview["pending_confirmation"])
         return preview
@@ -129,7 +162,7 @@ class VoiceServiceTests(unittest.TestCase):
                           if path.is_file()}, self.originals)
 
     @contextmanager
-    def paused_move(self):
+    def paused_move(self, *, pause=True):
         preview = self.preview()
         ident = uuid4().hex
         task = None
@@ -149,8 +182,15 @@ class VoiceServiceTests(unittest.TestCase):
                         time.sleep(0.005)
                     self.assertIsNotNone(task)
                     turn = self.new_turn()
-                    self.assertTrue(turn.begin(ident))
+                    self.assertTrue(turn.begin(ident, pause=pause))
                     job = self.agent.job_token
+                    if not pause:
+                        self.assertEqual(self.tasks.status()["task_state"], "running")
+                        self.assert_originals()
+                        # Invoke the real control boundary directly. No audio is supplied.
+                        notifications = []
+                        turn.on_speech(lambda: notifications.append(self.tasks.status()["task_state"]))
+                        self.assertEqual(notifications, ["pausing"])
                     self.assertEqual(self.tasks.status()["task_state"], "pausing")
                 with job.condition:
                     self.assertTrue(job.condition.wait_for(lambda: job.state == "paused", timeout=5))
@@ -184,12 +224,74 @@ class VoiceServiceTests(unittest.TestCase):
         self.assertEqual({path for path in self.folder.rglob("*") if path.is_file()},
                          {self.folder / name for name in self.originals})
 
+    def test_speech_onset_pauses_real_job_before_recognition(self):
+        with self.paused_move(pause=False) as (turn, task, answer):
+            self.assertTrue(turn.held)
+            self.assertEqual(self.tasks.status()["task_state"], "paused")
+            self.assertTrue(turn.finish("stop").invalidate_preview)
+            self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
+            self.assertFalse(self.tasks.control("resume", task, None))
+        self.assert_originals()
+
+    def test_mute_before_onset_does_not_pause_running_job(self):
+        preview = self.preview()
+        ident = uuid4().hex
+        task = None
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with self.agent._lock:
+                    answer = pool.submit(self.post, "/query", input="yes",
+                                         approval_id=preview["approval_id"], request_id=ident)
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        observed = self.tasks.status()
+                        if observed["request_id"] == ident:
+                            task = observed
+                            break
+                        time.sleep(0.005)
+                    self.assertIsNotNone(task)
+                    turn = self.new_turn()
+                    self.assertTrue(turn.begin(ident, pause=False))
+                    self.voice.command({"action": "mute", "generation": 1})
+                    turn.on_speech()
+                    self.assertIsNone(turn.finish("stop"))
+                    self.assertEqual(self.tasks.status()["task_state"], "running")
+                    self.assert_originals()
+                self.assertEqual(answer.result(timeout=5)[1]["task_state"], "completed")
+            finally:
+                if task is None:
+                    self.server.stop_for_shutdown()
+                else:
+                    self.tasks.control("interrupt", task, None)
+        self.assert_moved()
+
     def test_silence_releases_voice_pause(self):
         with self.paused_move() as (turn, task, answer):
             self.assertTrue(turn.finish("stop talking").silent)
             turn.close()
             self.assertEqual(answer.result(timeout=5)[1]["task_state"], "completed")
         self.assert_moved()
+
+    def test_continue_after_speech_onset_resumes_real_job(self):
+        with self.paused_move(pause=False) as (turn, task, answer):
+            self.assertEqual(turn.finish("continue").message, "Resume requested.")
+            turn.close()
+            self.assertEqual(answer.result(timeout=5)[1]["task_state"], "completed")
+        self.assert_moved()
+
+    def test_reply_text_cannot_resume_held_job(self):
+        # Use the actual documented reply text. This is a control policy
+        # check, and does not provide acoustic echo evidence.
+        reply = next(line for line in (ROOT_DIR / "desktop" / "README.md").read_text(
+            encoding="utf-8").splitlines() if line.startswith("| Continue, resume"))
+        with self.paused_move(pause=False) as (turn, task, answer):
+            result = turn.finish("resume", reply=reply)
+            self.assertEqual(result.intent, "continue")
+            self.assertIn("Select Talk or Resume", result.message)
+            turn.close()
+            self.assertEqual(self.tasks.status()["task_state"], "paused")
+            self.assertFalse(answer.done())
+            self.assert_originals()
 
     def test_manual_pause_survives_silence_and_old_voice_id(self):
         with self.paused_move() as (turn, task, answer):
@@ -248,12 +350,74 @@ class VoiceServiceTests(unittest.TestCase):
         self.assertEqual(self.server.approval_id, revised["approval_id"])
         self.assert_originals()
 
+    def test_correction_requires_new_target_preview_and_approval(self):
+        old = self.preview()
+        turn = self.new_turn()
+        self.assertTrue(turn.begin(old["request_id"], pause=False))
+        turn.on_speech()
+        result = turn.finish("change that")
+        self.assertTrue(result.invalidate_preview)
+        self.assertIn("What must change?", result.message)
+        self.assertFalse(result.draft)
+        turn.close()
+
+        target = self.root / "revised"
+        target.mkdir()
+        source = ROOT_DIR / "desktop" / "Chat.xaml"
+        copied = target / source.name
+        shutil.copy2(source, copied)
+        revised = self.preview(target)
+        self.assertIn(str(copied), revised["response"])
+        self.assertNotEqual(old["approval_id"], revised["approval_id"])
+        self.assertEqual(self.post("/query", input="yes", approval_id=old["approval_id"])[0], 409)
+        self.assertTrue(copied.is_file())
+        self.assertEqual(self.post("/query", input="yes", approval_id=revised["approval_id"])[0], 200)
+        self.assertFalse(copied.exists())
+        self.assertEqual([path.read_bytes() for path in target.rglob("*") if path.is_file()],
+                         [source.read_bytes()])
+        self.assert_originals()
+
+    def test_no_speech_onset_preserves_preview(self):
+        preview = self.preview()
+        turn = self.new_turn()
+        self.assertTrue(turn.begin(preview["request_id"], pause=False))
+        self.assertEqual(turn.finish("").intent, "empty")
+        turn.close()
+        self.assertEqual(self.server.approval_id, preview["approval_id"])
+        self.assert_originals()
+
+    def test_onset_rejects_replaced_preview(self):
+        old = self.preview()
+        turn = self.new_turn()
+        self.assertTrue(turn.begin(old["request_id"], pause=False))
+        revised = self.preview()
+        with self.assertRaisesRegex(VoiceControlError, "Task state changed"):
+            turn.on_speech()
+        turn.close()
+        self.assertIsNone(turn.finish("stop"))
+        self.assertEqual(self.server.approval_id, revised["approval_id"])
+        self.assert_originals()
+
+    def test_mute_rejects_late_speech_onset(self):
+        preview = self.preview()
+        turn = self.new_turn()
+        self.assertTrue(turn.begin(preview["request_id"], pause=False))
+        self.voice.command({"action": "mute", "generation": 1})
+        turn.on_speech()
+        self.assertIsNone(turn.finish("correct"))
+        self.assertFalse(self.events[-1]["microphone_open"])
+        self.assertEqual(self.server.approval_id, preview["approval_id"])
+        self.assert_originals()
+
     def test_missing_packs_do_not_open_audio_or_change_task(self):
         preview = self.preview()
         self.voice.command({"action": "listen", "generation": 1})
         self.voice.command({"action": "speak", "generation": 2, "text": "Read reply"})
+        self.voice.command({"action": "listen_onset", "generation": 3})
+        self.voice.command({"action": "read_listen", "generation": 4, "text": "Read reply"})
         self.assertIsNone(self.voice.device)
-        self.assertEqual([event["mode"] for event in self.events], ["idle", "idle"])
+        self.assertEqual([event["mode"] for event in self.events], ["idle"] * 4)
+        self.assertTrue(all(not event["microphone_open"] for event in self.events))
         self.assertTrue(all("pack is incomplete" in event["message"] for event in self.events))
         self.assertEqual(self.server.approval_id, preview["approval_id"])
         self.assert_originals()
@@ -262,7 +426,7 @@ class VoiceServiceTests(unittest.TestCase):
         package = self.root / "emberos"
         package.mkdir()
         for name in ("__init__.py", "config.py", "voice.py", "voice_audio.py",
-                     "voice_client.py", "cli.py"):
+                     "voice_client.py", "platform_runtime.py", "cli.py"):
             shutil.copy2(ROOT_DIR / "emberos" / name, package)
 
     def test_real_audio_process_protocol_with_absent_packs(self):
@@ -273,6 +437,8 @@ class VoiceServiceTests(unittest.TestCase):
             {"action": "mute", "generation": 2},
             {"action": "listen", "generation": 1},
             {"action": "speak", "generation": 3, "text": "Read reply"},
+            {"action": "listen_onset", "generation": 4},
+            {"action": "read_listen", "generation": 5, "text": "Read reply"},
         ]
         start = time.monotonic_ns()
         process = subprocess.run(
@@ -282,14 +448,15 @@ class VoiceServiceTests(unittest.TestCase):
             text=True, capture_output=True, timeout=10, check=True)
         elapsed = (time.monotonic_ns() - start) / 1_000_000
         events = [json.loads(line) for line in process.stdout.splitlines()]
-        self.assertEqual([event["generation"] for event in events], [1, 2, 3])
+        self.assertEqual([event["generation"] for event in events], [1, 2, 3, 4, 5])
         self.assertTrue(all(event["mode"] == "idle" for event in events))
         self.assertIn("pack is incomplete", events[0]["message"])
         self.assertIn("Microphone muted", events[1]["message"])
-        self.assertIn("pack is incomplete", events[2]["message"])
+        self.assertTrue(all("pack is incomplete" in event["message"] for event in events[2:]))
+        self.assertTrue(all(not event["microphone_open"] for event in events))
         self.assertEqual(process.stderr, "")
         self.assertFalse(self.tasks.status()["busy"])
-        print(f"\nModel-free voice process and four commands: {elapsed:.2f} ms")
+        print(f"\nModel-free voice process and six commands: {elapsed:.2f} ms")
 
     def test_portable_launcher_closes_the_owned_audio_process(self):
         self.copy_voice_program()
@@ -331,11 +498,14 @@ class VoiceServiceTests(unittest.TestCase):
         data["server_host"] = "127.0.0.1"
         data["voice_asr_path"] = self.config.voice_asr_path
         (config_dir / "default.json").write_text(json.dumps(data), encoding="utf-8")
-        process = subprocess.run([sys.executable, "-B", "-m", "emberos.cli", "talk"],
-                                 cwd=self.root, text=True, capture_output=True, timeout=10)
-        self.assertEqual(process.returncode, 1)
-        self.assertIn("pack is incomplete", process.stdout)
-        self.assertEqual(process.stderr, "")
+        for options in ([], ["--listen"]):
+            with self.subTest(options=options):
+                process = subprocess.run(
+                    [sys.executable, "-B", "-m", "emberos.cli", "talk", *options],
+                    cwd=self.root, text=True, capture_output=True, timeout=10)
+                self.assertEqual(process.returncode, 1)
+                self.assertIn("pack is incomplete", process.stdout)
+                self.assertEqual(process.stderr, "")
         self.assertFalse(self.tasks.status()["busy"])
 
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from emberos.config import Config, ROOT_DIR
+from emberos.platform_runtime import native_executable, background_process_flags
 
 logger = logging.getLogger("emberos.bitnet_manager")
 
@@ -43,7 +44,7 @@ class BitNetManager:
 
     @property
     def server_binary(self) -> Path:
-        name = "llama-server.exe" if os.name == "nt" else "llama-server"
+        name = native_executable("llama-server")
         local = ROOT_DIR / "bitnet"
         build = local / "src" / "build" / "bin"
         for directory in (local, build / "Release", build):
@@ -137,7 +138,7 @@ class BitNetManager:
                 stdout=lf,
                 stderr=subprocess.STDOUT,
                 cwd=str(ROOT_DIR),
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                creationflags=background_process_flags(),
             )
 
         logger.info("BitNet server started with PID %d", self._proc.pid)

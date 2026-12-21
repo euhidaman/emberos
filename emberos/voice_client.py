@@ -8,10 +8,12 @@ import sys
 import threading
 
 from emberos.config import ROOT_DIR, load_config
+from emberos.platform_runtime import background_process_flags
 
 from emberos.voice import LocalTaskClient, Utterance, VoiceControlError, VoiceTurn
-from emberos.voice_audio import (Microphone, Playback, PiperSynthesizer,
-                                 SherpaRecognizer, VoiceUnavailable, require_files)
+from emberos.voice_audio import (AudioReleaseError, EchoReference, Microphone, Playback, PiperSynthesizer,
+                                 SherpaRecognizer, SpeexEcho, VoiceUnavailable, duplex_rate,
+                                 echo_library, require_files)
 
 
 class VoiceProcess:
@@ -26,7 +28,7 @@ class VoiceProcess:
             [sys.executable, "-B", "-u", "-m", "emberos.voice_client", "--port", str(port)],
             cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            creationflags=background_process_flags())
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._write, daemon=True).start()
 
@@ -120,7 +122,15 @@ class VoiceClient:
     def _send(self, generation, event, **data):
         with self.lock:
             if generation == self.generation:
+                data.setdefault("microphone_open", False)
                 self.emit(dict(generation=generation, event=event, **data))
+
+    def _device_failed(self, error):
+        # This resource failure can outlive its voice generation.
+        with self.lock:
+            self.canceled.set()
+            self.emit(dict(generation=self.generation, event="fatal", mode="capture",
+                           message=str(error)))
 
     def _replace(self, generation):
         with self.lock:
@@ -151,20 +161,30 @@ class VoiceClient:
         if action == "mute":
             self._send(generation, "state", message="Microphone muted. Speech is silent.", mode="idle")
             return
-        if action not in ("listen", "speak"):
+        if action not in ("listen", "listen_onset", "read_listen", "speak"):
+            self._send(generation, "unavailable", message="Unknown voice control.", mode="idle")
             return
-        worker = self.capture_worker if action == "listen" else self.speech_worker
+        capture = action != "speak"
+        worker = self.capture_worker if capture else self.speech_worker
         if ((worker is not None and worker.is_alive()) or
-                (action == "speak" and self.capture_worker is not None and self.capture_worker.is_alive())):
+                (not capture and self.capture_worker is not None and self.capture_worker.is_alive())):
             self._send(generation, "state", message="Audio is busy. Try again.", mode="idle")
             return
+        text = command.get("text")
+        if action in ("speak", "read_listen") and (not isinstance(text, str) or not text.strip()):
+            self._send(generation, "state", message="There is no reply to speak.", mode="idle")
+            return
         try:
-            if action == "listen":
-                folder = self.config.resolve_path(self.config.voice_asr_path)
-                require_files(folder, ("tokens.txt", "encoder.onnx", "decoder.onnx", "joiner.onnx"))
-            else:
-                folder = self.config.resolve_path(self.config.voice_tts_path)
-                require_files(folder, ("voice.onnx", "voice.onnx.json"))
+            asr_folder = self.config.resolve_path(self.config.voice_asr_path)
+            tts_folder = self.config.resolve_path(self.config.voice_tts_path)
+            if capture:
+                require_files(asr_folder, ("tokens.txt", "encoder.onnx", "decoder.onnx", "joiner.onnx"))
+            if action in ("speak", "read_listen"):
+                require_files(tts_folder, ("voice.onnx", "voice.onnx.json"))
+            echo = None
+            if action == "read_listen":
+                configured = self.config.voice_echo_library
+                echo = echo_library(self.config.resolve_path(configured) if configured else None)
             self._audio()
         except VoiceUnavailable as exc:
             self._send(generation, "unavailable", message=str(exc), mode="idle")
@@ -174,36 +194,104 @@ class VoiceClient:
             return
         canceled = self.canceled
         current = lambda: not canceled.is_set()
-        if action == "listen":
+        if capture:
             self.capture_worker = threading.Thread(
-                target=self._listen, args=(generation, canceled, current, command.get("request_id"), folder),
+                target=self._listen,
+                args=(generation, canceled, current, command.get("request_id"), asr_folder),
+                kwargs={"pause": action == "listen", "reply": text[:400] if echo else None,
+                        "tts_folder": tts_folder, "echo_path": echo},
                 daemon=True)
             self.capture_worker.start()
         else:
-            text = command.get("text")
-            if not isinstance(text, str) or not text.strip():
-                self._send(generation, "state", message="There is no reply to speak.", mode="idle")
-                return
             self.speech_worker = threading.Thread(
-                target=self._speak, args=(generation, text[:400], current, folder), daemon=True)
+                target=self._speak, args=(generation, text[:400], current, tts_folder), daemon=True)
             self.speech_worker.start()
 
-    def _listen(self, generation, canceled, current, expected_id, folder):
+    def _capture(self, audio, current, opened, render, echo_path, silence):
+        if render is None:
+            self.microphone.record(audio, current, opened)
+            return
+
+        rate = duplex_rate(self.device, self.microphone.name, self.playback.name)
+        echo = SpeexEcho(rate, echo_path)
+        reference = EchoReference(rate)
+        failed = threading.Event()
+        render_current = lambda: current() and not silence.is_set()
+
+        def play_reply():
+            try:
+                self.playback.play(render[0], render[1], render_current,
+                                   native_rate=rate, echo_reference=reference)
+            except AudioReleaseError as exc:
+                self._device_failed(exc)
+            except Exception:
+                if render_current():
+                    failed.set()
+
+        worker = threading.Thread(target=play_reply, daemon=True)
+
+        def open_capture():
+            if current():
+                opened()
+                self.speech_worker = worker
+                worker.start()
+
+        try:
+            self.microphone.record(audio, lambda: current() and not failed.is_set(),
+                                   open_capture, rate=rate, echo=echo, reference=reference)
+        finally:
+            silence.set()
+            try:
+                self._flush_playback()
+            finally:
+                if worker.ident is not None:
+                    worker.join(timeout=2)
+                echo.close()
+        if failed.is_set() or worker.is_alive():
+            raise VoiceUnavailable("Local reply interruption unavailable. Select Talk.")
+
+    def _listen(self, generation, canceled, current, expected_id, folder, *,
+                pause=True, reply=None, tts_folder=None, echo_path=None):
         turn = VoiceTurn(self.tasks, self._flush_playback, current)
-        audio = Utterance(turn.on_speech)
+        silence = threading.Event()
+
+        def announce():
+            message = ("Speech detected. Task pause requested." if turn.held
+                       else "Speech detected.")
+            self._send(generation, "speech_onset", message=message,
+                       mode="capture", microphone_open=True)
+
+        def detected():
+            # Cancel render before the control call. Its callback aborts the
+            # output queue independently of the input stream.
+            silence.set()
+            turn.on_speech(announce)
+
+        audio = Utterance(detected)
         with self.lock:
             if not current():
                 return
             self.turn = turn
+        event = None
+        data = {}
         try:
             self._send(generation, "state", message="Prepare microphone. Wait for the prompt.", mode="capture")
-            if not turn.begin(expected_id):
+            if not turn.begin(expected_id, pause=pause):
                 return
-            # A canceled synthesis may still be inside a native model call.
-            # Keep the task paused and wait for that worker to exit.
+            # Wait for any canceled native synthesis before another stream opens.
             while self.speech_worker is not None and self.speech_worker.is_alive():
                 if canceled.wait(0.05):
                     return
+            if not current():
+                return
+            render = None
+            if reply is not None and current():
+                synthesizer = PiperSynthesizer(tts_folder)
+                pcm = synthesizer.synthesize(reply, current)
+                if current() and not pcm:
+                    raise VoiceUnavailable("No local speech output.")
+                render = (pcm, synthesizer.rate)
+                del synthesizer
             if not current():
                 return
             recognizer = SherpaRecognizer(folder)
@@ -211,35 +299,45 @@ class VoiceClient:
                 return
 
             def opened():
-                self._send(generation, "state", message="Microphone on. Speak now, or select Mute.", mode="capture")
+                message = ("Microphone on. Interrupt the reply, or select Mute."
+                           if render else "Microphone on. Speak now, or select Mute.")
+                self._send(generation, "state", message=message, mode="capture", microphone_open=True)
 
-            self.microphone.record(audio, current, opened)
+            self._capture(audio, current, opened, render, echo_path, silence)
             if not current():
                 return
             self._send(generation, "state", message="Microphone muted. Local recognition.", mode="capture")
             text = recognizer.recognize(audio.audio, current) if audio.detected else ""
-            result = turn.finish(text[:1000])
+            if not isinstance(text, str):
+                raise VoiceUnavailable("Unsupported local recognition result.")
+            if len(text) > 1000:
+                raise VoiceUnavailable("The recognition result exceeds the text limit. Select Talk again.")
+            result = turn.finish(text, reply=reply)
             if result is not None:
-                self._send(generation, "result", message=result.message, draft=result.draft,
-                           invalidate_preview=result.invalidate_preview,
-                           intent=result.intent, mode="idle",
-                           request_id=turn.target["request_id"] if turn.target else None)
+                event = "result"
+                data = dict(message=result.message, draft=result.draft, transcript=text,
+                            invalidate_preview=result.invalidate_preview, intent=result.intent,
+                            request_id=turn.target["request_id"] if turn.target else None)
+        except AudioReleaseError as exc:
+            self._device_failed(exc)
         except (VoiceUnavailable, VoiceControlError) as exc:
-            self._send(generation, "unavailable", message=str(exc), mode="idle")
+            event, data = "unavailable", {"message": str(exc)}
         except self.device.PortAudioError:
-            self._send(generation, "unavailable", message="Microphone unavailable. Check the selected device and OS permission.", mode="idle")
+            event, data = "unavailable", {"message": "Audio unavailable. Check the selected device and OS permission. Select Talk if duplex fails."}
         except Exception:
-            self._send(generation, "unavailable", message="Voice unavailable. Check the local pack, input device, and service.", mode="idle")
+            event, data = "unavailable", {"message": "Voice unavailable. Check the local pack, input device, and service."}
         finally:
             audio.clear()
             try:
                 turn.close()
             except Exception:
-                self._send(generation, "state", message="Task pause state is unknown. Check task status.", mode="idle")
+                event, data = "unavailable", {"message": "Task pause state is unknown. Check task status."}
             finally:
                 with self.lock:
                     if self.turn is turn:
                         self.turn = None
+        if event is not None:
+            self._send(generation, event, mode="idle", **data)
 
     def _speak(self, generation, text, current, folder):
         try:
@@ -252,6 +350,8 @@ class VoiceClient:
                 self._send(generation, "state", message="Microphone muted. Speech output active.", mode="speech")
                 self.playback.play(pcm, synthesizer.rate, current)
             self._send(generation, "state", message="Microphone muted. Speech is silent.", mode="idle")
+        except AudioReleaseError as exc:
+            self._device_failed(exc)
         except VoiceUnavailable as exc:
             self._send(generation, "unavailable", message=str(exc), mode="idle")
         except self.device.PortAudioError:
@@ -268,8 +368,14 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
     # Do not write speech, transcripts, or model exceptions to any log.
-    client = VoiceClient(LocalTaskClient(args.port),
-                         lambda event: print(json.dumps(event, ensure_ascii=True), flush=True))
+    def emit(event):
+        print(json.dumps(event, ensure_ascii=True), flush=True)
+        if event["event"] == "fatal":
+            # This process owns only audio. Its exit releases native resources.
+            # Any voice task hold stays paused until an explicit user control.
+            os._exit(1)
+
+    client = VoiceClient(LocalTaskClient(args.port), emit)
     try:
         while line := sys.stdin.buffer.readline(8193):
             if len(line) > 8192 or not line.endswith(b"\n"):

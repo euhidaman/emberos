@@ -1,6 +1,9 @@
 """Optional CPU audio adapters for the interactive desktop session."""
 from collections import deque
+import ctypes
+import ctypes.util
 import json
+import math
 import queue
 import threading
 import time
@@ -13,6 +16,34 @@ MAX_OUTPUT_SECONDS = 30
 
 class VoiceUnavailable(RuntimeError):
     pass
+
+
+class AudioReleaseError(VoiceUnavailable):
+    pass
+
+
+def abort_stream(stream):
+    try:
+        if not stream.stopped:
+            stream.abort(ignore_errors=False)
+    except Exception as exc:
+        # A callback can stop the stream between the state check and abort.
+        try:
+            if stream.stopped:
+                return
+        except Exception:
+            pass
+        raise AudioReleaseError("Audio device abort failed. The audio process must close.") from exc
+
+
+def close_stream(stream):
+    try:
+        abort_stream(stream)
+    finally:
+        try:
+            stream.close(ignore_errors=False)
+        except Exception as exc:
+            raise AudioReleaseError("Audio device release failed. The audio process must close.") from exc
 
 
 def require_files(folder, names):
@@ -118,6 +149,126 @@ def convert_rate(pcm, source, target, state=None):
     return audioop.ratecv(pcm, 2, 1, source, target, state)
 
 
+def echo_library(configured=None):
+    name = str(configured) if configured else ctypes.util.find_library("speexdsp")
+    if not name:
+        raise VoiceUnavailable("Echo cancellation unavailable. Select Talk.")
+    return name
+
+
+class SpeexEcho:
+    """Own a native CPU echo filter for one duplex stream."""
+
+    def __init__(self, rate, library_path=None):
+        self.samples = rate * FRAME_MS // 1000
+        name = echo_library(library_path)
+        try:
+            library = ctypes.CDLL(name)
+            library.speex_echo_state_init.argtypes = [ctypes.c_int, ctypes.c_int]
+            library.speex_echo_state_init.restype = ctypes.c_void_p
+            library.speex_echo_state_destroy.argtypes = [ctypes.c_void_p]
+            library.speex_echo_state_destroy.restype = None
+            library.speex_echo_ctl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            library.speex_echo_ctl.restype = ctypes.c_int
+            samples_pointer = ctypes.POINTER(ctypes.c_int16)
+            library.speex_echo_cancellation.argtypes = [
+                ctypes.c_void_p, samples_pointer, samples_pointer, samples_pointer]
+            library.speex_echo_cancellation.restype = None
+        except (OSError, AttributeError) as exc:
+            raise VoiceUnavailable("Echo cancellation unavailable. Select Talk.") from exc
+        self.library = library
+        self.frame_type = ctypes.c_int16 * self.samples
+        # Cover the delay between the device output and microphone input.
+        self.state = library.speex_echo_state_init(self.samples, rate * 3 // 10)
+        if not self.state:
+            raise VoiceUnavailable("Echo cancellation unavailable. Select Talk.")
+        sample_rate = ctypes.c_int(rate)
+        # SPEEX_ECHO_SET_SAMPLING_RATE is part of the SpeexDSP C API.
+        if library.speex_echo_ctl(self.state, 24, ctypes.byref(sample_rate)) != 0:
+            self.close()
+            raise VoiceUnavailable("Echo cancellation unavailable. Select Talk.")
+
+    def cancel(self, captured, rendered):
+        if not self.state or len(captured) != self.samples * 2 or len(rendered) != len(captured):
+            raise ValueError("Invalid echo filter frame.")
+        output = self.frame_type()
+        self.library.speex_echo_cancellation(
+            self.state, self.frame_type.from_buffer_copy(captured),
+            self.frame_type.from_buffer_copy(rendered), output)
+        return bytes(output)
+
+    def close(self):
+        if self.state:
+            self.library.speex_echo_state_destroy(self.state)
+            self.state = None
+
+
+def duplex_rate(device, input_name, output_name):
+    """Find a shared rate for the actual mono input and output devices."""
+    rates = [SAMPLE_RATE]
+    for name, direction in ((input_name, "input"), (output_name, "output")):
+        rate = int(device.query_devices(name, direction)["default_samplerate"])
+        if rate not in rates and 8000 <= rate <= 48000 and rate % (1000 // FRAME_MS) == 0:
+            rates.append(rate)
+    for rate in rates:
+        try:
+            device.check_input_settings(device=input_name, channels=1, dtype="int16", samplerate=rate)
+            device.check_output_settings(device=output_name, channels=1, dtype="int16", samplerate=rate)
+            return rate
+        except device.PortAudioError:
+            continue
+    raise VoiceUnavailable("No shared audio sample rate. Select Talk.")
+
+
+def device_time(timing, attribute):
+    """Map one PortAudio timestamp to the monotonic clock of this process."""
+    stamp = getattr(timing, attribute)
+    delta = stamp - timing.currentTime
+    if stamp == 0 or not math.isfinite(delta):
+        raise VoiceUnavailable("The audio device clock is unavailable.")
+    return time.monotonic() + delta
+
+
+class EchoReference:
+    """Keep a bounded timestamped history of the actual render blocks."""
+
+    def __init__(self, rate):
+        self.rate = rate
+        self.frames = deque(maxlen=32)
+        self.lock = threading.Lock()
+
+    def append(self, pcm, timing):
+        start = device_time(timing, "outputBufferDacTime")
+        with self.lock:
+            self.frames.append((start, pcm))
+
+    def samples(self, start, count):
+        # Input and output callbacks can have different frame boundaries.
+        # Copy samples whose device timestamps overlap this capture block.
+        result = bytearray(count * 2)
+        with self.lock:
+            blocks = tuple(self.frames)
+        for rendered_at, pcm in blocks:
+            offset = round((rendered_at - start) * self.rate)
+            first = max(0, offset)
+            last = min(count, offset + len(pcm) // 2)
+            if first < last:
+                result[first * 2:last * 2] = pcm[(first - offset) * 2:(last - offset) * 2]
+        return bytes(result)
+
+    def discard_future(self, cutoff):
+        # An abort discards queued output. Keep the reference for samples
+        # that may already have reached the speaker and its acoustic tail.
+        with self.lock:
+            played = []
+            for start, pcm in self.frames:
+                count = max(0, min(len(pcm) // 2, int((cutoff - start) * self.rate)))
+                if count:
+                    played.append((start, pcm[:count * 2]))
+            self.frames.clear()
+            self.frames.extend(played)
+
+
 class Microphone:
     """Open a bounded PCM stream only for one explicit request."""
 
@@ -130,14 +281,15 @@ class Microphone:
     def mute(self):
         with self.lock:
             if self.stream is not None:
-                self.stream.abort()
+                abort_stream(self.stream)
 
-    def record(self, utterance, current, opened):
+    def record(self, utterance, current, opened, *, rate=None, echo=None, reference=None):
         if not current():
             return
-        rate = stream_rate(self.device, self.name, "input", SAMPLE_RATE)
+        if rate is None:
+            rate = stream_rate(self.device, self.name, "input", SAMPLE_RATE)
         block_samples = rate * FRAME_MS // 1000
-        frames = queue.Queue(maxsize=32)
+        frames = queue.Queue(maxsize=8 if echo else 32)
         failed = threading.Event()
 
         def callback(indata, count, timing, status):
@@ -147,8 +299,9 @@ class Microphone:
                 failed.set()
                 raise self.device.CallbackAbort
             try:
-                frames.put_nowait(bytes(indata))
-            except queue.Full:
+                start = device_time(timing, "inputBufferAdcTime") if echo else None
+                frames.put_nowait((bytes(indata), start))
+            except (queue.Full, VoiceUnavailable):
                 failed.set()
                 raise self.device.CallbackAbort
 
@@ -170,15 +323,18 @@ class Microphone:
                 if failed.is_set():
                     raise VoiceUnavailable("Audio capture failed or exceeded its buffer.")
                 try:
-                    frame = frames.get(timeout=0.05)
+                    frame, start = frames.get(timeout=0.05)
                 except queue.Empty:
                     continue
-                if current():
-                    pcm, conversion = convert_rate(frame, rate, SAMPLE_RATE, conversion)
-                    pending.extend(pcm)
-                    while len(pending) >= FRAME_BYTES and current() and not utterance.done:
-                        utterance.feed(bytes(pending[:FRAME_BYTES]))
-                        del pending[:FRAME_BYTES]
+                if not current():
+                    break
+                if echo:
+                    frame = echo.cancel(frame, reference.samples(start, block_samples))
+                pcm, conversion = convert_rate(frame, rate, SAMPLE_RATE, conversion)
+                pending.extend(pcm)
+                while len(pending) >= FRAME_BYTES and current() and not utterance.done:
+                    utterance.feed(bytes(pending[:FRAME_BYTES]))
+                    del pending[:FRAME_BYTES]
             if failed.is_set():
                 raise VoiceUnavailable("Audio capture failed or exceeded its buffer.")
             if current() and not utterance.done:
@@ -186,17 +342,14 @@ class Microphone:
         finally:
             with self.lock:
                 self.stream = None
-                try:
-                    stream.abort()
-                finally:
-                    stream.close()
+                close_stream(stream)
 
 
 class Playback:
     """Render local PCM and enforce a quiet interval before capture.
 
-    This is a half-duplex echo guard. Actual acoustic echo cancellation is
-    unavailable. The render reference contains only the last ten blocks.
+    Talk and Listen use the quiet guard. Read & listen also supplies
+    the timestamped render reference to the local echo filter.
     """
 
     def __init__(self, device, name=None):
@@ -205,6 +358,7 @@ class Playback:
         self.lock = threading.Lock()
         self.stream = None
         self.finished = None
+        self.echo_reference = None
         self.reference = deque(maxlen=10)
         self.quiet_after = 0.0
 
@@ -212,8 +366,13 @@ class Playback:
         with self.lock:
             if self.stream is not None:
                 # Abort discards the device queue. Stop would drain it.
-                self.stream.abort()
-                self.finished.set()
+                cutoff = time.monotonic()
+                try:
+                    abort_stream(self.stream)
+                finally:
+                    self.finished.set()
+                    if self.echo_reference is not None:
+                        self.echo_reference.discard_future(cutoff)
             if self.reference:
                 self.quiet_after = max(self.quiet_after, time.monotonic() + ECHO_TAIL_SECONDS)
             self.reference.clear()
@@ -223,12 +382,13 @@ class Playback:
             delay = max(0, self.quiet_after - time.monotonic())
         return not canceled.wait(delay)
 
-    def play(self, pcm, rate, current):
+    def play(self, pcm, rate, current, *, native_rate=None, echo_reference=None):
         if not pcm or not current():
             return
         if len(pcm) % 2 or len(pcm) > rate * 2 * MAX_OUTPUT_SECONDS:
             raise VoiceUnavailable("Invalid or excessive speech output.")
-        native_rate = stream_rate(self.device, self.name, "output", rate)
+        if native_rate is None:
+            native_rate = stream_rate(self.device, self.name, "output", rate)
         pcm, _ = convert_rate(pcm, rate, native_rate)
         rate = native_rate
         offset = 0
@@ -244,11 +404,19 @@ class Playback:
                 raise self.device.CallbackAbort
             block = pcm[offset:offset + count * 2]
             offset += len(block)
-            outdata[:] = block.ljust(count * 2, b"\0")
+            rendered = block.ljust(count * 2, b"\0")
+            try:
+                if echo_reference is not None:
+                    echo_reference.append(rendered, timing)
+                # Use the DAC time for the last reference block.
+                tail = max(0.0, timing.outputBufferDacTime - timing.currentTime)
+                self.quiet_after = time.monotonic() + tail + count / rate + ECHO_TAIL_SECONDS
+            except VoiceUnavailable:
+                outdata[:] = bytes(count * 2)
+                failed.set()
+                raise self.device.CallbackAbort
+            outdata[:] = rendered
             self.reference.append(block)
-            # Use the DAC time for the last reference block if available.
-            tail = max(0.0, timing.outputBufferDacTime - timing.currentTime)
-            self.quiet_after = time.monotonic() + tail + count / rate + ECHO_TAIL_SECONDS
             if offset == len(pcm):
                 raise self.device.CallbackStop
 
@@ -263,6 +431,7 @@ class Playback:
                     return
                 self.stream = stream
                 self.finished = finished
+                self.echo_reference = echo_reference
                 stream.start()
             if not finished.wait(len(pcm) / (rate * 2) + 2):
                 raise VoiceUnavailable("Audio output timed out.")
@@ -272,8 +441,11 @@ class Playback:
             with self.lock:
                 self.stream = None
                 self.finished = None
+                self.echo_reference = None
+                cutoff = time.monotonic()
                 try:
-                    stream.abort()
+                    close_stream(stream)
                 finally:
-                    stream.close()
+                    if echo_reference is not None:
+                        echo_reference.discard_future(cutoff)
                     self.reference.clear()

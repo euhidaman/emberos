@@ -269,6 +269,8 @@ def run_standalone(api_port: int = 0):
 # ── Windows Service implementation ──────────────────────────────
 
 try:
+    if sys.platform != "win32":
+        raise ImportError("Windows service unavailable.")
     import win32serviceutil
     import win32service
     import win32event

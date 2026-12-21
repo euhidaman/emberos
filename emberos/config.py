@@ -56,6 +56,7 @@ class Config:
     voice_tts_path: str = "models/voice/tts"
     voice_input_device: str = ""
     voice_output_device: str = ""
+    voice_echo_library: str = ""
 
     # GUI settings
     theme: str = "dark"

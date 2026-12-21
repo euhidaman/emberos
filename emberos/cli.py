@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 import click
 import requests
 
+from emberos.platform_runtime import runtime_python
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 # ── Ember colour palette ──────────────────────────────────────────
@@ -27,13 +29,7 @@ EMBER_DARK        = "#0b1933"
 # ── Helpers ───────────────────────────────────────────────────────
 
 def _runtime_python() -> Path:
-    if os.name == "nt":
-        for candidate in (ROOT_DIR / "env" / "python-embed" / "python.exe",
-                          ROOT_DIR / "env" / "venv" / "Scripts" / "python.exe"):
-            if candidate.is_file():
-                return candidate
-    return Path(sys.executable)
-
+    return runtime_python(ROOT_DIR)
 
 def _api_base() -> str:
     try:
@@ -142,8 +138,9 @@ def task_control(action, request_id):
 
 @cli.command("talk")
 @click.option("--request-id", default=None, help="Optional ID of the task to control.")
-def talk(request_id):
-    """Use one local push-to-talk request. Press Ctrl+C to mute."""
+@click.option("--listen", is_flag=True, help="Request pause only after speech onset.")
+def talk(request_id, listen):
+    """Use one local voice request. Press Ctrl+C to mute."""
     from emberos.voice_client import VoiceProcess
 
     address = urlsplit(_api_base())
@@ -163,14 +160,17 @@ def talk(request_id):
             click.echo(event["message"])
             if event.get("event") == "unavailable":
                 failed.set()
-            if event.get("draft"):
+            if event.get("transcript"):
+                click.echo(event["transcript"])
+            if event.get("draft") and event["draft"] != event.get("transcript"):
                 click.echo(event["draft"])
             if event["mode"] == "idle":
                 done.set()
 
     voice = VoiceProcess(address.port, show)
     try:
-        voice.send({"action": "listen", "generation": generation, "request_id": request_id})
+        action = "listen_onset" if listen else "listen"
+        voice.send({"action": action, "generation": generation, "request_id": request_id})
         done.wait()
     except RuntimeError as exc:
         raise click.ClickException(str(exc)) from exc
