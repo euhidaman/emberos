@@ -29,6 +29,12 @@ EMBER_DARK        = "#0b1933"
 
 # ── Helpers ───────────────────────────────────────────────────────
 
+def _display(value):
+    """Show untrusted text without terminal control characters."""
+    return "".join(char if char in "\n\t" or char.isprintable()
+                   else f"\\u{ord(char):04x}" for char in str(value))
+
+
 def _runtime_python() -> Path:
     return runtime_python(ROOT_DIR)
 
@@ -132,6 +138,7 @@ def talk(request_id, listen):
     done = threading.Event()
     failed = threading.Event()
     generation = 1
+    transcript_result = {}
 
     def show(process, event):
         if event is None:
@@ -140,14 +147,16 @@ def talk(request_id, listen):
                 failed.set()
                 done.set()
         elif event.get("generation") == generation:
-            click.echo(event["message"])
+            click.echo(_display(event["message"]))
             if event.get("event") == "unavailable":
                 failed.set()
             if event.get("transcript"):
-                click.echo(event["transcript"])
+                click.echo(_display(event["transcript"]))
             if event.get("draft") and event["draft"] != event.get("transcript"):
-                click.echo(event["draft"])
+                click.echo(_display(event["draft"]))
             if event["mode"] == "idle":
+                if event.get("event") == "result" and event.get("draft"):
+                    transcript_result.update(event)
                 done.set()
 
     voice = VoiceProcess(address.port, show)
@@ -169,6 +178,120 @@ def talk(request_id, listen):
         voice.close()
     if failed.is_set():
         raise click.exceptions.Exit(1)
+    if (transcript_result and transcript_result.get("generation") == generation):
+        try:
+            task = api_get(f"{_api_base()}/task-status", timeout=3).json()
+            expected = transcript_result["observed_generation"]
+            if task.get("generation") != expected:
+                raise click.ClickException("The voice request expired.")
+            if task.get("busy"):
+                click.echo("The task remains paused. Stop it, then send the transcript.")
+                return
+            _typed_request("query", {"input": transcript_result["draft"],
+                                     "expected_generation": expected})
+        except (requests.RequestException, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+
+
+def _show_review(data):
+    if data.get("pending_confirmation") is True:
+        args = f'{data["approval_id"]} {data["request_id"]} {data["generation"]}'
+        click.echo(f"Approve with emberos approval approve {args}")
+        click.echo(f"Cancel with emberos approval cancel {args}")
+        if data.get("record_count"):
+            click.echo(f"Select a recovery record with emberos approval select {args} --file-index N")
+
+
+def _typed_request(endpoint, payload):
+    try:
+        response = api_post(f"{_api_base()}/{endpoint}", json=payload, timeout=300)
+        data = response.json()
+        if response.status_code != 200:
+            raise click.ClickException(data.get("error", "Request failed."))
+        click.echo(_display(data["response"]))
+        _show_review(data)
+    except (requests.RequestException, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@cli.command("approval")
+@click.argument("decision", type=click.Choice(["approve", "cancel", "select"]))
+@click.argument("approval_id")
+@click.argument("preview_request_id")
+@click.argument("preview_generation", type=click.IntRange(min=1))
+@click.option("--file-index", type=click.IntRange(min=1))
+def approval_cmd(decision, approval_id, preview_request_id, preview_generation, file_index):
+    """Send an exact decision for a displayed preview."""
+    data = {"decision": decision, "approval_id": approval_id,
+            "preview_request_id": preview_request_id, "preview_generation": preview_generation}
+    if file_index is not None:
+        data["file_index"] = file_index
+    _typed_request("approval", data)
+
+
+@cli.command("recover")
+@click.option("--job-id")
+@click.option("--file-index", type=click.IntRange(min=1))
+def recover_cmd(job_id, file_index):
+    """Request a recovery preview."""
+    params = {key: value for key, value in {"job_id": job_id, "file_index": file_index}.items()
+              if value is not None}
+    _typed_request("operations", {"steps": [
+        {"id": "1", "depends_on": [], "tool": "undo", "params": params}]})
+
+
+@cli.command("operation")
+@click.argument("tool")
+@click.argument("arguments", default="{}")
+def operation_cmd(tool, arguments):
+    """Send typed arguments through the program interface."""
+    from emberos.policy import parse_json
+    try:
+        params = parse_json(arguments)
+        if not isinstance(params, dict):
+            raise ValueError("Arguments must be a JSON object.")
+    except (ValueError, RecursionError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    _typed_request("operations", {"steps": [
+        {"id": "1", "depends_on": [], "tool": tool, "params": params}]})
+
+
+@cli.command("tools")
+def tools_cmd():
+    """List currently available capability schemas."""
+    try:
+        response = api_get(f"{_api_base()}/capabilities", timeout=10)
+        response.raise_for_status()
+        click.echo(json.dumps(response.json(), indent=2))
+    except (requests.RequestException, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@cli.command("history")
+def history_cmd():
+    """Show recent records from the current service session."""
+    try:
+        response = api_get(f"{_api_base()}/history", timeout=10)
+        response.raise_for_status()
+        for row in response.json()["records"]:
+            click.echo(_display(f'{row["role"]}: {row["content"]}'))
+    except (requests.RequestException, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@cli.command("snapshots")
+def snapshots_cmd():
+    """Show local recovery records."""
+    from rich.console import Console
+    _show_snapshots(Console(), _api_base())
+
+
+@cli.command("config")
+@click.argument("filter_text", default="")
+def config_cmd(filter_text):
+    """Show local configuration."""
+    from rich.console import Console
+    _show_config(Console(), filter_text)
 
 
 @cli.command("query")
@@ -182,8 +305,11 @@ def query_cmd(text):
     try:
         resp = api_post(f"{base}/query", json={"input": text}, timeout=600)
         if resp.status_code == 200:
-            answer = resp.json().get("response", "(no response)")
-            console.print(Panel(answer, border_style=EMBER_SUCCESS, padding=(0, 1)))
+            data = resp.json()
+            answer = data.get("response", "(no response)")
+            from rich.text import Text
+            console.print(Panel(Text(_display(answer)), border_style=EMBER_SUCCESS, padding=(0, 1)))
+            _show_review(data)
         else:
             console.print(Panel(f"HTTP {resp.status_code}: {resp.text}",
                                 title="Error", border_style=EMBER_ERROR))
@@ -262,60 +388,6 @@ def repl():
 
 # ── Rich REPL ─────────────────────────────────────────────────────
 
-# Command registry: (name, aliases, description, usage)
-_COMMANDS = [
-    (":help",      ["h", "?"],           "Show this help or detailed help for a command",    ":help [command]"),
-    (":status",    ["s"],                "Show EmberOS service and hardware status",          ":status"),
-    (":tools",     ["t"],                "List available tools by category",                  ":tools"),
-    (":context",   ["ctx"],              "Show active window, clipboard, CPU and RAM",        ":context"),
-    (":history",   ["hist"],             "Show recent command history",                       ":history [n]"),
-    (":snapshots", ["snap"],             "List file snapshots available for rollback",        ":snapshots"),
-    (":rollback",  ["rb"],               "Restore previous state from the last snapshot",     ":rollback"),
-    (":config",    ["cfg"],              "View current configuration",                        ":config [filter]"),
-    (":clear",     ["cls"],              "Clear the terminal screen",                         ":clear"),
-    (":quit",      ["exit", "q"],        "Exit the EmberOS REPL",                             ":quit"),
-]
-
-_TOOL_CATEGORIES = [
-    ("File Operations", [
-        ("find_files",       "Find files by name, type, or modification date"),
-        ("organize_folder",  "Organize a folder by file type into subfolders"),
-        ("move_file",        "Move a file or directory"),
-        ("copy_file",        "Copy a file or directory"),
-        ("rename_file",      "Rename a file or directory"),
-        ("delete_file",      "Delete a file or directory (snapshot created first)"),
-        ("get_file_info",    "Get file details: size, permissions, timestamps"),
-        ("create_directory", "Create a new directory"),
-        ("read_file",        "Read the contents of a text file"),
-        ("write_file",       "Write content to a file"),
-        ("list_dir",         "List directory contents"),
-    ]),
-    ("System Queries", [
-        ("disk_usage",        "Get disk usage for all drives"),
-        ("ram_status",        "Get RAM usage and available memory"),
-        ("running_processes", "List running processes (optional filter)"),
-        ("system_uptime",     "Get how long the system has been running"),
-        ("cpu_info",          "Get CPU name, cores, frequency, and usage"),
-        ("cpu_temperature",   "Get CPU temperature if available"),
-        ("get_system_info",   "Get hardware profile snapshot"),
-    ]),
-    ("App & Window", [
-        ("launch_app",       "Launch an application by name (calculator, browser, etc.)"),
-        ("open_file",        "Open a file with its default application"),
-        ("get_active_window","Get the currently active window title"),
-        ("close_window",     "Close a window by its title"),
-    ]),
-    ("Shell & Process", [
-        ("kill_process", "Kill a process by name or PID"),
-    ]),
-    ("Clipboard & Web", [
-        ("get_clipboard", "Read the current clipboard text"),
-        ("set_clipboard", "Write text to the clipboard"),
-        ("search_web",    "Open a URL in the default browser"),
-    ]),
-]
-
-
 def _print_banner(console, connected: bool, status_data: dict):
     """Print the EmberOS startup banner."""
     from rich.text import Text
@@ -348,57 +420,7 @@ def _print_banner(console, connected: bool, status_data: dict):
 
     console.print(f"  [bold {EMBER_SKY}]Local AI Assistant[/bold {EMBER_SKY}]  —  v1.0")
     console.print(info)
-    console.print(f"  [{EMBER_DIM}]Type [bold]:help[/bold] for commands · [bold]:quit[/bold] or Ctrl+D to exit[/{EMBER_DIM}]")
-    console.print()
-
-
-def _show_help(console, arg: str = ""):
-    """Show rich help table or detailed command help."""
-    from rich.table import Table
-    from rich.panel import Panel
-
-    if arg:
-        # Detailed help for a specific command
-        cmd_name = arg.lstrip(":")
-        match = None
-        for entry in _COMMANDS:
-            name, aliases, desc, usage = entry
-            if name[1:] == cmd_name or cmd_name in aliases:
-                match = entry
-                break
-        if match:
-            name, aliases, desc, usage = match
-            body = (
-                f"[bold]{name}[/bold]\n\n"
-                f"{desc}\n\n"
-                f"[{EMBER_DIM}]Usage:[/{EMBER_DIM}]   {usage}\n"
-                f"[{EMBER_DIM}]Aliases:[/{EMBER_DIM}] {', '.join(':' + a for a in aliases)}"
-            )
-            console.print(Panel(body, title=f"Help: {name}",
-                                border_style=EMBER_INFO, padding=(0, 2)))
-        else:
-            console.print(f"[{EMBER_ERROR}]Unknown command:[/{EMBER_ERROR}] :{cmd_name}")
-        return
-
-    # General help table
-    table = Table(
-        title=f"[bold {EMBER_SKY}]EmberOS Terminal Commands[/bold {EMBER_SKY}]",
-        border_style=EMBER_SKY,
-        header_style=f"bold {EMBER_SKY}",
-        show_lines=True,
-    )
-    table.add_column("Command",     style=f"bold {EMBER_INFO}", min_width=12)
-    table.add_column("Aliases",     style=EMBER_DIM,            min_width=14)
-    table.add_column("Description",                             min_width=45)
-    table.add_column("Usage",       style=EMBER_DIM)
-
-    for name, aliases, desc, usage in _COMMANDS:
-        table.add_row(name, ", ".join(":" + a for a in aliases), desc, usage)
-
-    console.print(table)
-    console.print()
-    console.print(f"  [{EMBER_DIM}]Any other input is sent to the AI agent as a natural language query.[/{EMBER_DIM}]")
-    console.print(f"  [{EMBER_DIM}]Pipe mode:  [bold]echo \"Find Python files modified today\" | ember[/bold][/{EMBER_DIM}]")
+    console.print(f"  [{EMBER_DIM}]Use another terminal for emberos --help and task controls. Press Ctrl+D to exit.[/{EMBER_DIM}]")
     console.print()
 
 
@@ -484,99 +506,6 @@ def _show_status(console, base: str):
         console.print(f"[{EMBER_ERROR}]Status error: {e}[/{EMBER_ERROR}]")
 
 
-def _show_tools(console):
-    """List available tools by category in rich tables."""
-    from rich.table import Table
-
-    for category, tools in _TOOL_CATEGORIES:
-        t = Table(
-            title=f"[bold]{category}[/bold]",
-            border_style=EMBER_SKY,
-            header_style=f"bold {EMBER_SKY}",
-            show_lines=False,
-            min_width=60,
-        )
-        t.add_column("Tool",        style=f"bold {EMBER_INFO}", min_width=22)
-        t.add_column("Description", style=EMBER_TEXT)
-        for name, desc in tools:
-            t.add_row(name, desc)
-        console.print(t)
-        console.print()
-
-
-def _show_context(console):
-    """Show live system context: active window, clipboard, CPU, RAM."""
-    from rich.tree import Tree
-    from rich.panel import Panel
-
-    active_win = "(unavailable)"
-    clipboard  = "(unavailable)"
-    cpu_pct    = 0.0
-    ram_pct    = 0.0
-    ram_avail  = 0.0
-
-    try:
-        import pygetwindow as gw
-        w = gw.getActiveWindow()
-        active_win = w.title if w else "(none)"
-    except Exception:
-        pass
-
-    try:
-        import pyperclip
-        clip = pyperclip.paste() or "(empty)"
-        clipboard = (clip[:80] + "…") if len(clip) > 80 else clip
-    except Exception:
-        pass
-
-    try:
-        import psutil
-        cpu_pct   = psutil.cpu_percent(interval=0.5)
-        vm        = psutil.virtual_memory()
-        ram_pct   = vm.percent
-        ram_avail = vm.available / (1024 ** 3)
-    except Exception:
-        pass
-
-    tree = Tree(f"[bold {EMBER_SKY}]System Context[/bold {EMBER_SKY}]")
-    tree.add(f"[{EMBER_INFO}]Active Window[/{EMBER_INFO}]  {active_win}")
-    tree.add(f"[{EMBER_INFO}]Clipboard[/{EMBER_INFO}]      {clipboard}")
-    tree.add(f"[{EMBER_INFO}]CPU Usage[/{EMBER_INFO}]      {cpu_pct:.1f}%")
-    tree.add(f"[{EMBER_INFO}]RAM Usage[/{EMBER_INFO}]      {ram_pct:.0f}% used  ({ram_avail:.1f} GB available)")
-
-    console.print(Panel(tree, border_style=EMBER_SKY, padding=(0, 1)))
-
-
-def _show_history(console, history: list, arg: str = ""):
-    """Show recent command history in a rich table."""
-    from rich.table import Table
-
-    try:
-        n = int(arg) if arg else 20
-    except ValueError:
-        n = 20
-
-    recent = history[-n:]
-    if not recent:
-        console.print(f"[{EMBER_DIM}]No history yet.[/{EMBER_DIM}]")
-        return
-
-    t = Table(
-        title=f"[bold {EMBER_SKY}]Command History[/bold {EMBER_SKY}]",
-        border_style=EMBER_SKY,
-        header_style=f"bold {EMBER_SKY}",
-    )
-    t.add_column("#",       style=EMBER_DIM, min_width=4)
-    t.add_column("Command", min_width=40)
-
-    offset = max(0, len(history) - n)
-    for i, cmd in enumerate(recent, start=offset + 1):
-        style = EMBER_DIM if cmd.startswith(":") else EMBER_TEXT
-        t.add_row(str(i), f"[{style}]{cmd}[/{style}]")
-
-    console.print(t)
-
-
 def _show_snapshots(console, base: str):
     """List file snapshots available for rollback."""
     from rich.table import Table
@@ -624,30 +553,7 @@ def _show_snapshots(console, base: str):
                   Text(f"{snap.get('operation', '?')}\n{state}"), ts)
 
     console.print(t)
-    console.print(f"  [{EMBER_DIM}]Use :rollback or enter undo job JOB_ID for an exact preview.[/{EMBER_DIM}]")
-
-
-def _do_rollback(console, base: str):
-    """Rollback the last snapshot."""
-    from rich.panel import Panel
-
-    try:
-        resp = api_post(f"{base}/control", json={"action": "rollback"}, timeout=15)
-        if resp.status_code == 200:
-            data   = resp.json()
-            detail = data.get("detail", "Rollback complete.")
-            console.print(Panel(
-                f"[{EMBER_SUCCESS}]{detail}[/{EMBER_SUCCESS}]",
-                title=f"[bold {EMBER_SUCCESS}]Rollback Preview[/bold {EMBER_SUCCESS}]",
-                border_style=EMBER_SUCCESS,
-                padding=(0, 1),
-            ))
-        else:
-            console.print(Panel(resp.text, title="Rollback Failed", border_style=EMBER_ERROR))
-    except requests.ConnectionError:
-        console.print(f"[{EMBER_ERROR}]Cannot connect to EmberOS service.[/{EMBER_ERROR}]")
-    except Exception as e:
-        console.print(f"[{EMBER_ERROR}]Rollback error: {e}[/{EMBER_ERROR}]")
+    console.print(f"  [{EMBER_DIM}]Use emberos recover --job-id JOB_ID for an exact preview.[/{EMBER_DIM}]")
 
 
 def _show_config(console, arg: str = ""):
@@ -698,7 +604,7 @@ def _do_query(console, base: str, user_input: str):
                 timeout=600,
             )
             if resp.status_code == 200:
-                result["ok"] = resp.json().get("response", "(no response)")
+                result["ok"] = resp.json()
             else:
                 result["err"] = f"HTTP {resp.status_code}: {resp.text}"
         except requests.ConnectionError:
@@ -731,23 +637,11 @@ def _do_query(console, base: str, user_input: str):
         ))
         return
 
-    response = result.get("ok", "(no response)")
-
-    # Detect confirmation request
-    if response.rstrip().endswith("(yes/no)"):
-        console.print(Panel(
-            response,
-            title=f"[bold {EMBER_WARNING}]Confirmation Required[/bold {EMBER_WARNING}]",
-            border_style=EMBER_WARNING,
-            padding=(0, 1),
-        ))
-    else:
-        console.print(Panel(
-            response,
-            title=f"[bold {EMBER_SKY}]EmberOS[/bold {EMBER_SKY}]",
-            border_style=EMBER_SUCCESS,
-            padding=(0, 1),
-        ))
+    data = result["ok"]
+    from rich.text import Text
+    console.print(Panel(Text(_display(data.get("response", "(no response)"))),
+                        title="EmberOS", border_style=EMBER_SUCCESS))
+    _show_review(data)
 
 
 def _pipe_loop(base: str):
@@ -759,7 +653,9 @@ def _pipe_loop(base: str):
         try:
             resp = api_post(f"{base}/query", json={"input": text}, timeout=300)
             if resp.status_code == 200:
-                print(resp.json().get("response", ""), flush=True)
+                data = resp.json()
+                print(_display(data.get("response", "")), flush=True)
+                _show_review(data)
             else:
                 print(f"[Error {resp.status_code}] {resp.text}", file=sys.stderr, flush=True)
         except requests.ConnectionError:
@@ -795,76 +691,32 @@ def _repl_loop():
 
     _print_banner(console, connected, status_data)
 
-    # Set up prompt-toolkit session with file-backed history
-    from prompt_toolkit import PromptSession
-    from prompt_toolkit.history import FileHistory
-    from prompt_toolkit.styles import Style as PTStyle
-
-    history_file = ROOT_DIR / "data" / "cli_history"
-    history_file.parent.mkdir(parents=True, exist_ok=True)
-
-    session = PromptSession(
-        history=FileHistory(str(history_file)),
-        style=PTStyle.from_dict({"prompt": f"{EMBER_SKY} bold"}),
-    )
-
-    cmd_history: list[str] = []
+    try:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.styles import Style as PTStyle
+    except ImportError:
+        console.print("Line editing is unavailable. Basic input is active.")
+        read_input = input
+    else:
+        history_file = ROOT_DIR / "data" / "cli_history"
+        history_file.parent.mkdir(parents=True, exist_ok=True)
+        session = PromptSession(
+            history=FileHistory(str(history_file)),
+            style=PTStyle.from_dict({"prompt": f"{EMBER_SKY} bold"}),
+        )
+        read_input = session.prompt
 
     while True:
         try:
-            user_input = session.prompt("ember> ").strip()
+            user_input = read_input("ember> ").strip()
         except KeyboardInterrupt:
-            console.print(f"\n  [{EMBER_DIM}]Use [bold]:quit[/bold] to exit.[/{EMBER_DIM}]")
+            console.print(f"\n  [{EMBER_DIM}]Press Ctrl+D to exit.[/{EMBER_DIM}]")
             continue
         except EOFError:
             break
 
         if not user_input:
-            continue
-
-        cmd_history.append(user_input)
-
-        # ── Built-in :commands ─────────────────────────────────
-        if user_input.startswith(":"):
-            parts = user_input[1:].split(None, 1)
-            cmd   = parts[0].lower() if parts else ""
-            arg   = parts[1].strip() if len(parts) > 1 else ""
-
-            if cmd in ("quit", "exit", "q"):
-                break
-
-            elif cmd in ("help", "h", "?"):
-                _show_help(console, arg)
-
-            elif cmd in ("status", "s"):
-                _show_status(console, base)
-
-            elif cmd in ("tools", "t"):
-                _show_tools(console)
-
-            elif cmd in ("context", "ctx"):
-                _show_context(console)
-
-            elif cmd in ("history", "hist"):
-                _show_history(console, cmd_history, arg)
-
-            elif cmd in ("snapshots", "snap"):
-                _show_snapshots(console, base)
-
-            elif cmd in ("rollback", "rb"):
-                _do_rollback(console, base)
-
-            elif cmd in ("config", "cfg"):
-                _show_config(console, arg)
-
-            elif cmd in ("clear", "cls"):
-                console.clear()
-
-            else:
-                console.print(
-                    f"[{EMBER_ERROR}]Unknown command:[/{EMBER_ERROR}] :{cmd}"
-                    f"  [{EMBER_DIM}](type [bold]:help[/bold] for commands)[/{EMBER_DIM}]"
-                )
             continue
 
         # ── Natural language query ────────────────────────────

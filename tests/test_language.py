@@ -1,0 +1,151 @@
+"""Language boundary checks. No model reply or audio is simulated."""
+
+import ast
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+from emberos import snapshot
+from emberos.agent import EmberAgent
+from emberos.config import Config, ROOT_DIR
+from emberos.interpreter import parse_proposal, validate_steps
+from emberos.model_packs import ModelError
+from emberos.policy import PolicyError
+from use_cases.file_analysis import read_document_text
+
+
+class LanguageBoundary(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        previous = snapshot.BACKUP_DIR
+        snapshot.BACKUP_DIR = self.root / "journal"
+        self.addCleanup(setattr, snapshot, "BACKUP_DIR", previous)
+        self.source = self.root / "README.md"
+        shutil.copy2(ROOT_DIR / "README.md", self.source)
+        self.agent = EmberAgent(Config(memory_db_path=str(self.root / "memory.db"),
+                                       model_path=str(self.root / "absent.gguf"),
+                                       model_pack_dir=str(self.root / "packs")))
+        self.addCleanup(self.agent.stop)
+
+    def test_actual_project_data_does_not_parse_as_model_response(self):
+        offered = {tool["name"]: tool for tool in self.agent.tools.list_tools()}
+        for path in (self.source, ROOT_DIR / "config" / "default.json",
+                     ROOT_DIR / "emberos" / "model_catalog.json"):
+            with self.subTest(file=path.name):
+                with self.assertRaises(PolicyError):
+                    parse_proposal(path.read_text(encoding="utf-8"), offered, {})
+
+    def test_proposals_require_full_offered_schema(self):
+        step = {"id": "read", "depends_on": [], "tool": "read_file",
+                "params": {"path": str(self.source)}}
+        with self.assertRaises(PolicyError):
+            validate_steps([step], {})
+        schema = next(tool for tool in self.agent.tools.list_tools() if tool["name"] == "read_file")
+        self.assertEqual(validate_steps([step], {"read_file": schema}), [step])
+        self.assertIsNone(self.agent.pending_confirmation)
+
+    def test_full_input_and_context_bound(self):
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        messages = self.agent.ctx_manager.get_messages_for_llm(
+            self.agent.session_id, "Interpret the request.", text, 512)
+        self.assertEqual(json.loads(messages[-1]["content"])["latest"]["request"], text)
+        with self.assertRaises(ModelError):
+            self.agent.ctx_manager.get_messages_for_llm(
+                self.agent.session_id, "Interpret the request.",
+                (ROOT_DIR / "emberos" / "tools.py").read_text(encoding="utf-8"), 512)
+        self.assertEqual(self.agent.bitnet.get_server_status(), "stopped")
+
+    def test_document_limit_uses_actual_file_size(self):
+        content = self.source.read_text(encoding="utf-8")
+        self.assertEqual(read_document_text(str(self.source), len(content)), content)
+        with self.assertRaisesRegex(ValueError, "text limit"):
+            read_document_text(str(self.source), len(content) - 1)
+
+    def test_duplicate_effect_rejects_entire_plan(self):
+        target = self.root / "copy.md"
+        steps = [{"id": ident, "depends_on": [], "tool": "copy_file",
+                  "params": {"src": str(self.source), "dst": str(target)}}
+                 for ident in ("first", "second")]
+        self.assertIn("repeats an effect", self.agent.run_operations(steps))
+        self.assertFalse(target.exists())
+        self.assertIsNone(self.agent.pending_confirmation)
+
+    def test_failed_read_blocks_dependent_effect(self):
+        # Use a real project binary as a file without a text reader.
+        image = self.root / "EmberOS.ico"
+        shutil.copy2(ROOT_DIR / "desktop" / "EmberOS.ico", image)
+        steps = [{"id": "read", "depends_on": [], "tool": "read_file",
+                  "params": {"path": str(image)}},
+                 {"id": "delete", "depends_on": ["read"], "tool": "delete_file",
+                  "params": {"path": str(self.source)}}]
+        original = self.source.read_bytes()
+        self.agent.run_operations(steps)
+        identity = self.agent.pending_confirmation["identity"]
+        result = self.agent.decide_preview("approve", identity)
+        self.assertIn("no local text reader", result)
+        self.assertEqual(self.source.read_bytes(), original)
+
+    def test_approved_analysis_reports_missing_model(self):
+        original = self.source.read_bytes()
+        self.agent.run_operations([{"id": "analysis", "depends_on": [],
+                                    "tool": "summarize_file",
+                                    "params": {"path": str(self.source)}}])
+        result = self.agent.decide_preview("approve", self.agent.pending_confirmation["identity"])
+        self.assertIn("unavailable", result)
+        self.assertEqual(self.source.read_bytes(), original)
+        self.assertEqual(self.agent.bitnet.get_server_status(), "stopped")
+
+    def test_manual_cpu_diagnostics_without_model(self):
+        schemas = {item["name"] for item in self.agent.tools.list_tools()}
+        self.assertIn("cpu_info", schemas)
+        result = self.agent.run_operations([{"id": "cpu", "depends_on": [],
+                                             "tool": "cpu_info", "params": {}}])
+        self.assertIn("CPU:", result)
+        self.assertIsNone(self.agent.pending_confirmation)
+        if "ram_status" in schemas:
+            result = self.agent.run_operations([{"id": "ram", "depends_on": [],
+                                                 "tool": "ram_status", "params": {}}])
+            self.assertIn("GiB available", result)
+            self.assertIsNone(self.agent.pending_confirmation)
+        self.assertEqual(self.agent.bitnet.get_server_status(), "stopped")
+
+    def test_note_save_and_query_use_sqlite(self):
+        title = self.source.name
+        text = self.source.read_text(encoding="utf-8")
+        self.agent.run_operations([{"id": "note", "depends_on": [], "tool": "note_save",
+                                    "params": {"title": title, "content": text, "tags": []}}])
+        self.agent.decide_preview("approve", self.agent.pending_confirmation["identity"])
+        self.assertEqual(self.agent.notes_mgr.count(), 1)
+        self.agent.run_operations([{"id": "notes", "depends_on": [], "tool": "note_query",
+                                    "params": {"query": title}}])
+        result = self.agent.decide_preview("approve", self.agent.pending_confirmation["identity"])
+        self.assertIn(title, result)
+        self.assertEqual(self.agent.notes_mgr.search(title)[0]["content"], text)
+
+
+class LanguageSourceRegression(unittest.TestCase):
+    def test_legacy_routers_are_absent_from_product_entry_points(self):
+        for name in ("router.py", "file_intent.py"):
+            self.assertFalse((ROOT_DIR / "emberos" / name).exists())
+        prohibited = {"_route_special_intents", "_route_via_manifest", "_check_confirmation",
+                      "_extract_tool_calls", "_build_handler_map", "voice_intent",
+                      "relevant_names", "TOOL_MANIFEST", "APP_ALIASES", "_TOOL_CATEGORIES"}
+        for filename in ("agent.py", "policy.py", "voice.py", "service.py", "gui.py", "cli.py"):
+            tree = ast.parse((ROOT_DIR / "emberos" / filename).read_text(encoding="utf-8"))
+            names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+            names.update(node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef))
+            self.assertFalse(names & prohibited, filename)
+
+    def test_desktop_buttons_use_typed_paths(self):
+        wpf = (ROOT_DIR / "desktop" / "Chat.cs").read_text(encoding="utf-8")
+        tk = (ROOT_DIR / "emberos" / "gui.py").read_text(encoding="utf-8")
+        self.assertIn('Operation("Memory status", "ram_status"', wpf)
+        self.assertIn('Review("approve")', wpf)
+        self.assertIn('Review("cancel")', wpf)
+        self.assertIn('"approval"', tk)
+        self.assertIn('"action": "rollback"', tk)
+        self.assertNotIn("Tool JSON", tk)

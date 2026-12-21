@@ -1,139 +1,76 @@
-# EmberOS User Guide (Windows Edition)
+# EmberOS user guide
 
-> **Version 1.0.0**  
-> *A Local Agentic Intelligence Layer for your Operating System*
+EmberOS is a local desktop assistant for Windows, macOS, and Linux. The assistant uses approved local models and typed operations. CPU execution is the default. See the [desktop guide](desktop/README.md#evidence-and-gaps) for tested capabilities and native gaps.
 
----
+## Start the assistant
 
-## 🧭 What Is EmberOS?
+Use the selected Python 3.11 interpreter from the project directory.
 
-EmberOS is a local AI desktop assistant for Windows that operates entirely on your physical machine. It intelligently parses your requests to help you natively control your system, manage files, start commands, and automate arbitrary tasks using simple, pure natural language. By avoiding the cloud entirely, EmberOS establishes a hyper-local operation philosophy built for privacy.
+1. Install the local CPU dependencies. See the [offline setup instructions](desktop/README.md#offline-model-packs).
+2. Start the service with `python -B -m emberos.service`.
+3. Start the portable desktop with `python -B -m emberos.gui`.
+4. On Windows, use `desktop\launch.cmd` if you prefer WPF.
 
----
+Open another terminal for program controls. Run `python -B -m emberos.cli --help`. Press Ctrl+C in the service terminal to stop the service.
 
-## 🏛️ Core Philosophy
+## Text and speech requests
 
-### 🔒 Privacy First
-- **Local-first computation**: No reliance on third-party servers.  
-- **No mandatory cloud dependency**: Full offline operability for core integrations.  
-- **Zero telemetry**: Your personal usage data legitimately stays completely managed under your control.
+Type or dictate the complete request. Include the target and any conditions. The local model interprets the request with the available capability schemas. The model can ask for clarification or propose actions for review.
 
-### ⚡ Efficient Local Intelligence
-EmberOS relies on heavily quantized open-weight inference runners allowing it to effortlessly operate on accessible consumer-grade hardware whilst maintaining practical processing throughput speeds.
+The model must be compatible with an approved local runtime. If it is unavailable, the service reports that state. Manual controls remain available.
 
-### 🛠️ Action-Oriented Assistant
-EmberOS goes definitively beyond pure chatbots. It is structured intrinsically to:
-- Manipulate bulk file paths locally.
-- Launch installed execution packages.
-- Query underlying Windows system diagnostics naturally.
-- Organize extensive data streams effortlessly.
+Select Talk for a voice request. Select Listen to request pause at speech onset. Use the OS permission prompts for the microphone. Review the transcript. If an earlier task remains active, stop it before you send the transcript. See the [optional voice guide](desktop/README.md#optional-local-voice).
 
----
+## Control a task
 
-## ⚙️ System Architecture
+- Select Pause or Stop in the desktop client.
+- Press Escape twice to request Stop.
+- Select Resume to continue a paused task.
+- Select Mute microphone to cancel a voice request.
 
-EmberOS maps perfectly to foundational Windows services:
-- **Windows Service**: A highly structured background process listening securely to system interactions.
-- **Local IPC/API**: Socket routing for lightweight component communication.
-- **PowerShell Pipelines**: Embedded wrapper commands for native execution safety.
+Use `emberos status` to find the active task ID. Use `emberos task-control pause TASK_ID`, `emberos task-control resume TASK_ID`, or `emberos task-control interrupt TASK_ID` in another terminal.
 
-### Main Components
-1. **EmberOS Service** (EmberOSAgent): The backbone background dispatcher interpreting commands, mapping execution toolchains, and handling your contextual continuity/memory structures.
-2. **EmberOS GUI**: Desktop graphical frontend interface designed purely for interactive workflows (.\emberos.bat gui).
-3. **EmberOS CLI**: Extensive rich-text REPL utility built explicitly for shell interactivity (.\emberos.bat repl).
+Silence or unavailable inference leaves a task paused. Use the visible manual controls.
 
----
+## Review actions
 
-## 📁 Installation & Storage Map
+The review panel shows the exact operation and target. A new request cancels an older preview. An approval expires after 300 seconds.
 
-To guarantee portable accessibility, all local dependencies securely reside under standard structures:
+1. Read the preview.
+2. Check each target.
+3. Select Confirm or Cancel preview.
 
-| Directory | Core Purpose                                            |
-| --------- | --------------------------------------------------------|
-| config\ | Core system configurations and telemetry definitions    |
-| data\   | Vector memory stores containing localized system facts  |
-| data\backups\ | Rollback snapshots preserved prior to executions  |
-| logs\   | Internal tracking outputs to gauge diagnostic failures  |
+The CLI displays the corresponding approval commands. Use the current token, request ID, and generation. Text in chat cannot approve an action.
 
----
+The `operation` CLI command accepts typed arguments as a JSON object in its separate program interface. Use `emberos tools` to inspect the current schemas. All operations pass through the same policy.
 
-## 🕹️ Primary Workflows
+## Recover files
 
-### Starting Operations
-* **Start Graphical Interface:** .\emberos.bat gui
-* **Start Terminal REPL:** .\emberos.bat repl
-* **Startup Background Process:** .\launch.ps1
+The journal records approved file effects. Recovery checks file identities and preserves conflicts for manual review.
 
-### Local service controls
+1. Select Undo in the desktop or run `emberos recover`.
+2. Review the job ID and the exact paths.
+3. Select a record number if you must recover one entry.
+4. Approve the new preview.
 
-Use the selected Python 3.11 interpreter. Start the foreground backend with `python -B -m emberos.service`. Check the authenticated service with `python -B -m emberos.cli status`. Press Ctrl+C in the backend terminal to stop the service.
+Run `emberos snapshots` to find earlier job IDs. Run `emberos recover --job-id JOB_ID` to request an exact job. The CLI displays a command to select one recovery record.
 
-On Windows, `launch.ps1` starts the current user's backend and tray. See the [local policy guide](desktop/README.md#local-policy-and-api-access) for exact approvals and runtime credentials.
+If recovery reports a conflict, keep the current file and its backup. Use the file manager to copy the retained original to a vacant path. See the [file recovery instructions](README.md#file-recovery).
 
----
+## Local records
 
-## 🪄 Feature Capabilities
+| Location | Contents |
+| --- | --- |
+| `config/` | Local configuration |
+| `data/ember.db` | Conversation records, notes, and tasks |
+| `data/backups/` | Recovery journal |
+| `logs/` | Local diagnostic records |
+| `models/packs/` | Verified model packs |
 
-### 📂 Dynamic File Management
-**"Find all PDFs within my Downloads folder."*  
-**"Migrate all photos from Downloads securely into Pictures."*  
-**"Initialize a blank development space under Documents mapped to Node.js."*
+Run `emberos history` for recent records in the current service session. Run `emberos config` for the local configuration. Keep recovery records and private stage directories until recovery is complete.
 
-### 🧠 Deep Note Memory 
-* **User**: *"Remember that my local SQL server password defaults to 'root'."*
-* **EmberOS**: *"Saved persistently."*
-* **User (Months later)**: *"What is my SQL database password again?"*
+## Native support
 
-### 💾 Local Application Handling
-**"Launch a secure browser instance pointing to GitHub."*  
-**"Turn on Spotify."*
+The installed application catalog and desktop permissions depend on the active OS. A missing native adapter makes its capability unavailable. Use the normal OS permission prompts. Use only verified model packs. See the [capability table](desktop/README.md#evidence-and-gaps) for evidence.
 
-### 💻 System Information Discovery
-**"What does my absolute CPU configuration load look like recently?"*  
-**"Determine total active RAM usage consumed by Google Chrome."*
-
-### 📂 Complex Multi-Step Tasks
-**User**: *"Please organize the miscellaneous files scattered in my Downloads folder by extensions natively."*  
-**EmberOS**: *"Detected formats spanning (.pdf, .jpg, .exe, .rar). Prepare to execute local mapping moves?"*  
-**User**: *"Yes."*
-
----
-
-## 🛡️ Protections: Snapshots & Rollbacks
-
-The recovery journal records each approved file effect. It preserves the original file and records the exact paths and identities. Undo checks the current files before each recovery action.
-
-1. Enter `undo` or select Undo in the desktop client.
-2. Review the job ID and the listed paths.
-3. Enter `undo file N` to select one entry, if necessary.
-4. Approve the current preview.
-
-Use `:snapshots` in the CLI to find the recent job and action IDs. Enter `undo job JOB_ID` to recover an earlier job.
-
-If the service reports a conflict, keep the current file and the backup. Review the stage and backup paths in the preview. Use the operating system file manager to copy a retained original to a new, unused path if automatic recovery is unavailable.
-
-The default backup limit is 1 GiB. The service retains unresolved and legacy backups. See the [file recovery instructions](README.md#file-recovery) for the storage limit and retention settings.
-
----
-
-## 🖥️ Interactive CLI Tools
-If electing to use the REPL interface, several explicit directives stand ready:
-* :help — Expands complete command listings.
-* :status — Renders immediate model states, GPU routing metrics, and local memory footprints instantly.
-* :clear — Flushes visible terminal history safely.
-* :theme — Flips current ANSI graphical variables predictably.
-* `:snapshots` — Show recent job IDs, action IDs, and recovery paths.
-* `:rollback` — Preview recovery for the last job.
-* :exit / :quit — Kills current foreground pipeline safely.
-
----
-
-## 🧰 Troubleshooting Basics
-
-**UI Not Progressing Correctly?**
-If graphical assets refuse to render cleanly, fall back temporarily via .\emberos.bat gui.
-
-**Performance or Model Drag Experiencing Bottlenecks?**  
-Possible culprits include extended persistent conversations stacking token context lengths heavily. Stop the current user backend in its terminal. Start the backend again.
-
----
+If the desktop fails to open, check service status in the CLI. If a model request fails, check the local pack and runtime. Use Stop to cancel an active task.

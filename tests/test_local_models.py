@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 
 from emberos import snapshot
 from emberos.agent import EmberAgent
@@ -122,7 +123,7 @@ class LocalModels(unittest.TestCase):
             manager.complete(self.messages)
         self.assertIsNone(manager._proc)
 
-    def test_direct_request_and_model_free_startup(self):
+    def test_language_request_and_model_free_startup(self):
         old = snapshot.BACKUP_DIR
         snapshot.BACKUP_DIR = self.root / "journal"
         self.addCleanup(setattr, snapshot, "BACKUP_DIR", old)
@@ -132,6 +133,12 @@ class LocalModels(unittest.TestCase):
         self.assertEqual(agent.bitnet.get_server_status(), "stopped")
         self.assertIsNone(agent.vector_store)
         response = agent.run_once(f'list files in "{self.project}"')
+        self.assertIn("unavailable", response)
+        self.assertIsNone(agent.pending_confirmation)
+        preview = agent.run_operations([{"id": "list", "depends_on": [], "tool": "list_dir",
+                                         "params": {"path": str(self.project)}}])
+        self.assertIn(str(self.project), preview)
+        response = agent.decide_preview("approve", agent.pending_confirmation["identity"])
         self.assertIn("README.md", response)
         self.assertIn("default.json", response)
         self.assertEqual(agent.bitnet.get_server_status(), "stopped")
@@ -143,9 +150,13 @@ class LocalModels(unittest.TestCase):
         child, port, monitor, _ = self.local_server()
         self.assertGreater(monitor.resident_bytes(), 0)
         self.assertFalse(monitor.has_children())
-        self.assertGreater((self.project / "agent.py").stat().st_size, MAX_RESPONSE_BYTES)
+        archive = self.project / "source.zip"
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as output:
+            for source in (ROOT_DIR / "emberos" / "tools.py", ROOT_DIR / "emberos" / "snapshot.py"):
+                output.write(source, source.name)
+        self.assertGreater(archive.stat().st_size, MAX_RESPONSE_BYTES)
         with self.assertRaisesRegex(ModelError, "size limit"):
-            owned_request(monitor, port, "GET", "/agent.py",
+            owned_request(monitor, port, "GET", "/source.zip",
                           deadline=time.monotonic() + 2)
         self.assertIsNone(child.poll())
 

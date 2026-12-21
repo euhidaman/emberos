@@ -24,8 +24,19 @@ get_volume get_brightness running_processes get_open_windows get_system_info
 get_clipboard get_active_window read_file list_dir find_files get_file_info
 summarize_file analyze_files grep_file grep_folder diff_files extract_patterns
 list_archive_contents find_large_files find_old_files find_duplicate_files
-get_image_info list_tasks batch_read_folder folder_explain
+get_image_info list_tasks batch_read_folder folder_explain list_apps list_locations note_query
 """.split())
+UNREVIEWED_METRICS = frozenset({
+    "disk_usage", "ram_status", "system_uptime", "cpu_info", "cpu_temperature",
+    "battery_status", "get_volume", "get_brightness",
+})
+# These native adapters acknowledge requests without a settled target state.
+REQUEST_ONLY = frozenset({
+    "launch_app", "open_file", "search_web", "lock_screen", "sleep_system",
+    "shutdown_system", "restart_system", "cancel_shutdown",
+    "volume_up", "volume_down", "mute_volume", "set_brightness",
+    "toggle_dark_mode", "set_dark_mode",
+})
 LOCAL_EFFECTS = frozenset("""
 create_directory copy_file write_file write_document compress_to_zip
 extract_archive resize_image convert_image rotate_image extract_audio
@@ -36,26 +47,15 @@ set_clipboard note_save
 REVIEW_EFFECTS = frozenset("""
 search_web open_file launch_app move_file rename_file delete_file
 organize_folder lock_screen sleep_system shutdown_system restart_system cancel_shutdown
-take_screenshot remove_task clear_completed_tasks focus_window
+take_screenshot remove_task clear_completed_tasks clear_all_tasks delete_files focus_window undo
 """.split())
 # These require a stronger native target identity or have unrestricted effects.
 DENIED = frozenset({"run_shell", "kill_process", "close_window"})
 WINDOWS_ONLY = frozenset("""
-launch_app lock_screen sleep_system shutdown_system restart_system cancel_shutdown
+lock_screen sleep_system shutdown_system restart_system cancel_shutdown
 volume_up volume_down mute_volume get_volume get_brightness set_brightness
 toggle_dark_mode set_dark_mode minimize_all_windows focus_window get_open_windows
 get_active_window
-""".split())
-
-DIRECT_INTENTS = frozenset("""
-identity greeting calendar app_launch system_query file_find browser_open
-preview_organize doc_qa note_save note_query list_dir file_summarize
-folder_summarize folder_explain grep_folder grep_file batch_delete file_delete
-create_doc multi_doc_compare folder_topics list_tasks add_task complete_task
-remove_task clear_tasks screenshot volume_up volume_down mute dark_mode
-brightness_up brightness_down battery lock sleep shutdown restart window_list
-window_minimize window_focus compress extract find_large_files find_old_files
-find_duplicates undo smart_organize diff_files extract_patterns web_search
 """.split())
 
 # Paths must be explicit for registry proposals. Resolve defaults that would
@@ -64,11 +64,16 @@ PATH_KEYS = frozenset({
     "path", "folder", "src", "dst", "search_root", "root", "path_a",
     "path_b", "video_src", "save_path",
 })
-PATH_LIST_KEYS = frozenset({"file_paths", "sources"})
+PATH_LIST_KEYS = frozenset({"file_paths", "sources", "paths"})
 ROOT_KEYS = {
     "find_files": "search_root", "find_large_files": "root",
     "find_old_files": "root", "find_duplicate_files": "root",
 }
+ARGUMENT_LIMITS = {"steps": (1, 100), "level": (0, 100), "delay_seconds": (0, 86400),
+              "limit": (1, 1000), "max_chars_per_file": (1, 16000),
+              "context_lines": (0, 100), "task_id": (1, 2**63 - 1),
+              "older_than_days": (0, 365000), "modified_within_days": (0, 365000)}
+
 OUTPUT_KEYS = {
     "write_file": "path", "write_document": "path", "copy_file": "dst",
     "compress_to_zip": "dst", "extract_archive": "dst",
@@ -229,19 +234,11 @@ def authorize(principal, job_id, generation, tool, arguments, target, observatio
         return "deny"
     if tool.startswith("plan:"):
         fields = {
-            "delete_file": {"path"}, "batch_delete": {"paths", "observations"},
             "organize_folder": {"folder", "move_plan"},
-            "smart_organize": {"folder", "move_plan"},
             "undo_last": {"ids"}, "remove_tasks": {"ids", "records"},
-            "registry": {"calls", "source"}, "manifest": {"chain", "input"},
+            "registry": {"calls", "source"},
         }.get(tool[5:])
         return "preview" if fields and fields == set(arguments) else "deny"
-    if tool.startswith("intent:"):
-        if tool[7:] not in DIRECT_INTENTS or set(arguments) != {"input"}:
-            return "deny"
-        if not isinstance(arguments["input"], str) or len(arguments["input"]) > 65536:
-            return "deny"
-        return "preview" if target.source == "proposal" else "allow"
     if tool in DENIED or tool not in READ_ONLY | LOCAL_EFFECTS | REVIEW_EFFECTS:
         return "deny"
     if tool == "note_save":
@@ -277,8 +274,7 @@ def authorize(principal, job_id, generation, tool, arguments, target, observatio
         return "preview"
     if target.source == "proposal":
         # Only bounded, non-private machine metrics can run immediately.
-        if tool not in {"disk_usage", "ram_status", "system_uptime", "cpu_info",
-                        "cpu_temperature", "battery_status", "get_volume", "get_brightness"}:
+        if tool not in UNREVIEWED_METRICS:
             return "preview"
     return "allow"
 
@@ -366,17 +362,9 @@ def normalize_arguments(tool, arguments):
                 or url.username is not None or url.password is not None
                 or any(ord(c) < 32 or c.isspace() for c in args["url"])):
             raise PolicyError("Specify an HTTP or HTTPS URL.")
-    if tool == "launch_app":
-        from use_cases.app_launcher import APP_ALIASES
-        if args["app_name"].lower() not in APP_ALIASES:
-            raise PolicyError("The application alias is unknown.")
     if tool == "resize_image" and not (0 < args["width"] * args["height"] <= 16000000):
         raise PolicyError("The image size exceeds the permitted limit.")
-    limits = {"steps": (1, 100), "level": (0, 100), "delay_seconds": (0, 86400),
-              "limit": (1, 1000), "max_chars_per_file": (1, 16000),
-              "context_lines": (0, 100), "task_id": (1, 2**63 - 1),
-              "older_than_days": (0, 365000), "modified_within_days": (0, 365000)}
-    for key, (low, high) in limits.items():
+    for key, (low, high) in ARGUMENT_LIMITS.items():
         if args.get(key) is not None and not low <= args[key] <= high:
             raise PolicyError(f"Invalid value for {key}.")
     if args.get("pattern") is not None:
@@ -388,6 +376,18 @@ def normalize_arguments(tool, arguments):
             raise PolicyError("Invalid search pattern.") from exc
     if args.get("min_mb") is not None and args["min_mb"] < 0:
         raise PolicyError("The minimum file size must be nonnegative.")
+    if tool == "analyze_files":
+        if not 1 <= len(args["file_paths"]) <= 32 or not args["question"].strip():
+            raise PolicyError("Select documents and specify a question.")
+    if tool == "add_task":
+        if not args["title"].strip():
+            raise PolicyError("Specify a task title.")
+        if args["due_date"] is not None:
+            from datetime import datetime
+            try:
+                datetime.fromisoformat(args["due_date"])
+            except ValueError as exc:
+                raise PolicyError("Specify an ISO date or date and time.") from exc
     if args.get("priority") not in (None, "low", "normal", "high"):
         raise PolicyError("Invalid task priority.")
 
@@ -402,6 +402,11 @@ def normalize_arguments(tool, arguments):
     from emberos.snapshot import private_recovery_path
     if any(private_recovery_path(path) for path in paths):
         raise PolicyError("Select a path outside the recovery storage.")
+    if tool == "delete_files":
+        files = args["paths"]
+        if (not files or len(files) != len(set(files))
+                or not all(Path(path).is_file() for path in files)):
+            raise PolicyError("Select distinct regular files that support recovery.")
     if tool in {"delete_file", "move_file", "rename_file"}:
         path = Path(args.get("path") or args["src"])
         if not path.is_file():
@@ -474,16 +479,3 @@ def parse_json(text):
 
     return json.loads(text, object_pairs_hook=unique_object,
                       parse_constant=invalid_constant)
-
-
-def relevant_names(query, descriptions, limit=12):
-    """Select tool names with terms in common with the current request."""
-    common = {"a", "an", "the", "to", "of", "in", "for", "by", "or", "and",
-              "my", "is", "me", "with", "on", "this", "that", "all", "what"}
-    words = set(re.findall(r"[a-z0-9]+", query.casefold())) - common
-    def score(name):
-        terms = set(re.findall(r"[a-z0-9]+", descriptions[name].casefold())) - common
-        names = set(name.split("_"))
-        return 3 * len(words & names) + len(words & terms)
-    ranked = sorted(descriptions, key=lambda name: (-score(name), name))
-    return [name for name in ranked[:limit] if score(name) > 0]

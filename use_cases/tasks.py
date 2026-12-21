@@ -77,21 +77,30 @@ class TaskManager:
             ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
-    def complete(self, task_id: int) -> dict | None:
+    def complete(self, task_id: int, *, expected=None) -> dict | None:
         completed_at = datetime.now(timezone.utc).isoformat()
         with self._lock:
-            cur = self._conn.execute(
-                "UPDATE tasks SET completed = 1, completed_at = ? WHERE id = ? AND completed = 0",
-                (completed_at, task_id),
-            )
-            self._conn.commit()
-            if cur.rowcount == 0:
-                return None
-            row = self._conn.execute(
-                "SELECT id, title, due_date, priority, created_at, completed, completed_at "
-                "FROM tasks WHERE id = ?",
-                (task_id,),
-            ).fetchone()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if expected is not None:
+                    current = self._conn.execute(
+                        "SELECT id, title, due_date, priority, created_at, completed, completed_at "
+                        "FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                    if current is None or self._row_to_dict(current) != expected:
+                        raise ValueError("The task changed. Request a new preview.")
+                cur = self._conn.execute(
+                    "UPDATE tasks SET completed = 1, completed_at = ? WHERE id = ? AND completed = 0",
+                    (completed_at, task_id),
+                )
+                row = None
+                if cur.rowcount:
+                    row = self._conn.execute(
+                        "SELECT id, title, due_date, priority, created_at, completed, completed_at "
+                        "FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
         return self._row_to_dict(row) if row else None
 
     def remove(self, task_id: int) -> bool:

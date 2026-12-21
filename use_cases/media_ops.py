@@ -97,14 +97,18 @@ def rotate_image(src: str, degrees: float, dst: str = None) -> str:
         return f"Rotation failed: {e}"
 
 
-def get_image_info(src: str) -> str:
+def get_image_info(src: str, *, strict=False) -> str:
     """Return dimensions, mode, and format of an image."""
     if not _pil_available():
+        if strict:
+            raise ImportError("Image info requires Pillow.")
         return "Image info requires Pillow — not available."
     try:
         from PIL import Image
         p = Path(src)
         if not p.exists():
+            if strict:
+                raise ValueError("The selected image is unavailable.")
             return f"File not found: {src}"
         img = Image.open(str(p))
         size = p.stat().st_size
@@ -112,6 +116,8 @@ def get_image_info(src: str) -> str:
         return (f"{p.name}: {img.width}x{img.height} px, mode={img.mode}, "
                 f"format={img.format}, size={size_str}")
     except Exception as e:
+        if strict:
+            raise ValueError("Cannot read the selected image.") from e
         return f"Could not read image info: {e}"
 
 

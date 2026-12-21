@@ -21,25 +21,12 @@ from emberos.config import Config, ROOT_DIR
 from emberos.request_control import AgentServer
 from emberos.service import AgentAPIHandler
 from emberos.voice import (LocalTaskClient, SAMPLE_RATE, Utterance, VoiceControlError,
-                           VoiceTurn, voice_intent)
+                           VoiceTurn)
 from emberos.voice_audio import SpeexEcho, VoiceUnavailable, echo_library
 from emberos.voice_client import VoiceClient, VoiceProcess
 
 
-class VoiceIntentTests(unittest.TestCase):
-    def test_exact_controls_and_reviewed_drafts(self):
-        commands = {
-            "STOP!": "stop", "cancel task": "cancel", "cancel preview": "cancel", "pause": "pause",
-            "continue": "continue", "stop talking": "silence",
-            "what are you doing": "explain", "give me control": "surrender",
-            "undo that": "undo", "correct": "correct", "exclude PDFs": "correct",
-            "prioritize documents": "prioritize", "yes": "decision",
-            "stop the music player": "draft", "": "empty",
-        }
-        for text, expected in commands.items():
-            with self.subTest(text=text):
-                self.assertEqual(voice_intent(text), expected)
-
+class VoiceBoundaryTests(unittest.TestCase):
     def test_wpf_runtime_path_has_valid_text(self):
         # Static verification only. This check does not launch WPF.
         source = (ROOT_DIR / "desktop" / "Chat.cs").read_text(encoding="utf-8")
@@ -113,6 +100,7 @@ class VoiceServiceTests(unittest.TestCase):
         self.addCleanup(setattr, snapshot, "BACKUP_DIR", previous_backup)
         self.config = Config(memory_db_path=str(self.root / "memory.db"),
                              model_path=str(self.root / "absent-model"),
+                             model_pack_dir=str(self.root / "packs"),
                              voice_asr_path=str(self.root / "absent-asr"),
                              voice_tts_path=str(self.root / "absent-tts"))
         # Do not load any embedding pack from the user's environment.
@@ -122,7 +110,6 @@ class VoiceServiceTests(unittest.TestCase):
         finally:
             if embedding is not None:
                 os.environ["EMBEROS_EMBEDDING_PATH"] = embedding
-        self.agent.llm = None
         self.addCleanup(self.agent.stop)
         # Do not start the model or the desktop context monitor.
         self.server = AgentServer(("127.0.0.1", 0), AgentAPIHandler, self.agent)
@@ -148,10 +135,31 @@ class VoiceServiceTests(unittest.TestCase):
 
     def preview(self, folder=None):
         source = self.folder if folder is None else folder
-        code, preview = self.post("/query", input=f'organize files by type in "{source}"')
+        code, preview = self.post("/operations", steps=[
+            {"id": "organize", "depends_on": [], "tool": "organize_folder",
+             "params": {"folder": str(source), "preview_only": False}}])
         self.assertEqual(code, 200)
         self.assertTrue(preview["pending_confirmation"])
         return preview
+
+    def decide(self, preview, decision="approve", **fields):
+        return self.post("/approval", decision=decision, approval_id=preview["approval_id"],
+                         preview_request_id=preview["request_id"], preview_generation=preview["generation"],
+                         **fields)
+
+    def test_transcript_passes_unchanged_to_language_boundary(self):
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        turn = self.new_turn()
+        self.assertTrue(turn.begin())
+        turn.on_speech()
+        result = turn.finish(text)
+        self.assertEqual(result.draft, text)
+        turn.close()
+        code, data = self.post("/query", input=result.draft, expected_generation=turn.observed_generation)
+        self.assertEqual(code, 200)
+        self.assertIn("unavailable", data["response"])
+        self.assertFalse(data["pending_confirmation"])
+        self.assert_originals()
 
     def new_turn(self):
         token = self.voice.canceled
@@ -179,8 +187,7 @@ class VoiceServiceTests(unittest.TestCase):
                 # Hold the actual agent lock until the service accepts the query.
                 # The voice pause can then reach the checkpoint before any file effect.
                 with self.agent._lock:
-                    answer = pool.submit(self.post, "/query", input="yes",
-                                         approval_id=preview["approval_id"], request_id=ident)
+                    answer = pool.submit(self.decide, preview, request_id=ident)
                     deadline = time.monotonic() + 5
                     while time.monotonic() < deadline:
                         observed = self.tasks.status()
@@ -213,21 +220,20 @@ class VoiceServiceTests(unittest.TestCase):
     def test_stop_at_real_checkpoint_and_restore_project_files(self):
         with self.paused_move() as (turn, task, answer):
             start = time.monotonic_ns()
-            result = turn.finish("stop")
+            self.assertTrue(self.tasks.control("interrupt", task, None))
             elapsed = (time.monotonic_ns() - start) / 1_000_000
-            self.assertTrue(result.invalidate_preview)
             self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
             self.assertFalse(self.tasks.control("resume", task, None))
-        # This is a text command over loopback. No audio latency is measured.
-        print(f"\nText Stop acknowledgement: {elapsed:.2f} ms")
+        # This is a manual control over loopback. No audio latency is measured.
+        print(f"\nManual Stop acknowledgement: {elapsed:.2f} ms")
         self.assert_originals()
         preview = self.preview()
-        self.assertEqual(self.post("/query", input="yes", approval_id=preview["approval_id"])[0], 200)
+        self.assertEqual(self.decide(preview)[0], 200)
         self.assert_moved()
-        code, undo = self.post("/query", input="undo")
+        code, undo = self.post("/control", action="rollback")
         self.assertEqual(code, 200)
         self.assertTrue(undo["pending_confirmation"])
-        self.assertEqual(self.post("/query", input="yes", approval_id=undo["approval_id"])[0], 200)
+        self.assertEqual(self.decide(undo)[0], 200)
         self.assert_originals()
         self.assertEqual({path for path in self.folder.rglob("*") if path.is_file()},
                          {self.folder / name for name in self.originals})
@@ -236,7 +242,9 @@ class VoiceServiceTests(unittest.TestCase):
         with self.paused_move(pause=False) as (turn, task, answer):
             self.assertTrue(turn.held)
             self.assertEqual(self.tasks.status()["task_state"], "paused")
-            self.assertTrue(turn.finish("stop").invalidate_preview)
+            self.assertEqual(turn.finish("stop").draft, "stop")
+            self.assertFalse(answer.done())
+            self.assertTrue(self.tasks.control("interrupt", task, None))
             self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
             self.assertFalse(self.tasks.control("resume", task, None))
         self.assert_originals()
@@ -248,8 +256,7 @@ class VoiceServiceTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as pool:
             try:
                 with self.agent._lock:
-                    answer = pool.submit(self.post, "/query", input="yes",
-                                         approval_id=preview["approval_id"], request_id=ident)
+                    answer = pool.submit(self.decide, preview, request_id=ident)
                     deadline = time.monotonic() + 5
                     while time.monotonic() < deadline:
                         observed = self.tasks.status()
@@ -273,29 +280,34 @@ class VoiceServiceTests(unittest.TestCase):
                     self.tasks.control("interrupt", task, None)
         self.assert_moved()
 
-    def test_silence_releases_voice_pause(self):
+    def test_silence_keeps_voice_pause(self):
         with self.paused_move() as (turn, task, answer):
-            self.assertTrue(turn.finish("stop talking").silent)
+            self.assertEqual(turn.finish("").intent, "empty")
             turn.close()
-            self.assertEqual(answer.result(timeout=5)[1]["task_state"], "completed")
-        self.assert_moved()
+            self.assertFalse(answer.done())
+            self.assertEqual(self.tasks.status()["task_state"], "paused")
+            self.assertTrue(self.tasks.control("interrupt", task, None))
+            self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
+        self.assert_originals()
 
-    def test_continue_after_speech_onset_resumes_real_job(self):
+    def test_only_manual_resume_can_continue_real_job(self):
         with self.paused_move(pause=False) as (turn, task, answer):
-            self.assertEqual(turn.finish("continue").message, "Resume requested.")
+            self.assertEqual(turn.finish("continue").draft, "continue")
             turn.close()
+            self.assertEqual(self.tasks.status()["task_state"], "paused")
+            self.assertFalse(answer.done())
+            self.assertTrue(self.tasks.control("resume", task, None))
             self.assertEqual(answer.result(timeout=5)[1]["task_state"], "completed")
         self.assert_moved()
 
     def test_reply_text_cannot_resume_held_job(self):
         # Use the actual documented reply text. This is a control policy
         # check, and does not provide acoustic echo evidence.
-        reply = next(line for line in (ROOT_DIR / "desktop" / "README.md").read_text(
-            encoding="utf-8").splitlines() if line.startswith("| Continue, resume"))
+        reply = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
         with self.paused_move(pause=False) as (turn, task, answer):
             result = turn.finish("resume", reply=reply)
-            self.assertEqual(result.intent, "continue")
-            self.assertIn("Select Talk or Resume", result.message)
+            self.assertEqual(result.draft, "resume")
+            self.assertIn("paused", result.message)
             turn.close()
             self.assertEqual(self.tasks.status()["task_state"], "paused")
             self.assertFalse(answer.done())
@@ -307,7 +319,7 @@ class VoiceServiceTests(unittest.TestCase):
             self.assertFalse(self.tasks.control("resume", task, turn.voice_id))
             second = self.new_turn()
             self.assertTrue(second.begin(task["request_id"]))
-            self.assertTrue(second.finish("silence").silent)
+            self.assertEqual(second.finish("silence").draft, "silence")
             self.assertEqual(self.tasks.status()["task_state"], "paused")
             self.assertFalse(self.tasks.control("voice_pause", task, turn.voice_id))
             self.assertFalse(answer.done())
@@ -331,7 +343,7 @@ class VoiceServiceTests(unittest.TestCase):
     def test_empty_or_decision_text_cannot_resume_or_approve(self):
         with self.paused_move() as (turn, task, answer):
             self.assertEqual(turn.finish("").intent, "empty")
-            self.assertEqual(turn.finish("yes").intent, "decision")
+            self.assertEqual(turn.finish("yes").draft, "yes")
             turn.close()
             self.assertEqual(self.tasks.status()["task_state"], "paused")
             self.assertFalse(answer.done())
@@ -351,8 +363,9 @@ class VoiceServiceTests(unittest.TestCase):
         old = self.preview()
         turn = self.new_turn()
         self.assertTrue(turn.begin(old["request_id"]))
+        turn.on_speech()
         self.assertTrue(turn.finish("correct").invalidate_preview)
-        self.assertEqual(self.post("/query", input="yes", approval_id=old["approval_id"])[0], 409)
+        self.assertEqual(self.decide(old)[0], 409)
         revised = self.preview()
         self.assertFalse(turn.finish("exclude PDFs").invalidate_preview)
         self.assertEqual(self.server.approval_id, revised["approval_id"])
@@ -365,8 +378,7 @@ class VoiceServiceTests(unittest.TestCase):
         turn.on_speech()
         result = turn.finish("change that")
         self.assertTrue(result.invalidate_preview)
-        self.assertIn("What must change?", result.message)
-        self.assertFalse(result.draft)
+        self.assertEqual(result.draft, "change that")
         turn.close()
 
         target = self.root / "revised"
@@ -377,9 +389,9 @@ class VoiceServiceTests(unittest.TestCase):
         revised = self.preview(target)
         self.assertIn(str(copied), revised["response"])
         self.assertNotEqual(old["approval_id"], revised["approval_id"])
-        self.assertEqual(self.post("/query", input="yes", approval_id=old["approval_id"])[0], 409)
+        self.assertEqual(self.decide(old)[0], 409)
         self.assertTrue(copied.is_file())
-        self.assertEqual(self.post("/query", input="yes", approval_id=revised["approval_id"])[0], 200)
+        self.assertEqual(self.decide(revised)[0], 200)
         self.assertFalse(copied.exists())
         self.assertEqual([path.read_bytes() for path in target.rglob("*") if path.is_file()],
                          [source.read_bytes()])

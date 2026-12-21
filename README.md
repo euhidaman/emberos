@@ -11,13 +11,13 @@ EmberOS is a local-first desktop assistant for Windows, macOS, and Linux. The cu
 
 ## Platform targets
 
-Windows, macOS, and Linux are product targets. The assistant must work on a CPU-only computer without model packs for its deterministic tasks. The Python service, CLI, and task controls have a shared runtime. WPF remains a Windows option.
+Windows, macOS, and Linux are product targets. The assistant uses CPU execution by default. Manual controls and diagnostics work without model packs. The Python service, CLI, and task controls have a shared runtime. WPF remains a Windows option.
 
 The optional voice process has push-to-talk, speech-onset pause, local speech output, and an echo cancellation adapter. The desktop clients show the microphone state and recognized speech. See the [desktop guide](desktop/README.md#optional-local-voice) for local voice packs, portable entry points, native smoke tests, and current evidence. The native desktop and audio checks remain incomplete.
 
 ## Offline inference
 
-The service starts with no model process. Direct file and task commands use no weights. A request that needs inference selects a compatible local pack. The runtime releases the model after each completion.
+The service starts with no model process. Each text or speech request requires a verified local model. The runtime selects a compatible pack and releases it after each completion.
 
 CPU execution is the default. The default limit is two inference threads, a context of 4,096 tokens, and 512 output tokens. The model process has a 3,072 MiB memory limit and a 120-second request limit. The service checks available memory before it starts a model.
 
@@ -31,7 +31,11 @@ Start the service under your user account. The loopback health check returns a f
 
 The service binds to IPv4 loopback. The API credential changes each time the service starts. On Windows, DPAPI protects the credential for the current user. On macOS and Linux, the runtime directory and credential file have user-only permissions.
 
-The service uses one action policy for direct requests, manifest intents, and JSON tool proposals. The policy checks tool names, arguments, and resolved targets. Destructive, privileged, or external actions require an exact preview and approval. A preview expires after 300 seconds. The old confirmation cannot authorize a different plan. A model can propose actions only. Arbitrary shell commands are prohibited.
+The interpreter receives the complete request and available capability groups. It obtains schemas from the active registry. The model can request more schemas, answer, ask a question, or propose typed steps.
+
+The policy checks the entire plan, including arguments, dependencies, and current target identities. All effects and private reads require an exact preview and approval. A preview expires after 300 seconds. Only an authenticated approval event for that preview can authorize the action.
+
+The chat input accepts ordinary language. Use separate program controls for manual operations, approval, Pause, Stop, and Undo. Arbitrary shell execution is prohibited.
 
 The CLI and desktop clients retain Stop independently of the model. File effects use the shared recovery journal. See the [policy smoke checks and evidence](desktop/README.md#local-policy-and-api-access).
 
@@ -39,10 +43,11 @@ The CLI and desktop clients retain Stop independently of the model. File effects
 
 The file journal protects moves, renames, deletes, copies, file writes, and document output. It also covers new directories and supported archive and media output. The service uses the same journal on Windows, macOS, and Linux.
 
-1. Enter `undo` to preview the last job.
-2. Enter `undo job JOB_ID` to preview a specific job. Use `:snapshots` in the CLI to find recent job IDs.
-3. Select `undo file N` in the preview to recover one entry.
-4. Approve the exact preview. Use the current approval token when the CLI requests it.
+1. Select Undo in the desktop client or run `emberos recover`.
+2. To recover a specific job, get its ID with `emberos snapshots`.
+3. Run `emberos recover --job-id JOB_ID`.
+4. To recover one entry, select its record number in the preview.
+5. Approve the exact preview with the visible controls or the displayed CLI command.
 
 Undo compares file identities and contents. It preserves files with edits, replacement files, and pre-existing directories. The service restores a displaced original only to a vacant path. A conflict can require manual recovery.
 
@@ -55,10 +60,10 @@ See the [recovery tests and limits](desktop/README.md#file-recovery-and-crash-ch
 ## ✨ Key Features
 
 - **Local inference:** The assistant uses a local runtime. A browser request requires approval.
-- **⚡ Super-efficient Runtime:** Built alongside `llama.cpp` and `bitnet.cpp` loading tools to execute small footprint models like the 1.58-bit model configurations.
+- **Local runtimes:** Use approved CPU builds of llama.cpp and BitNet with compatible model packs.
 - **Desktop integration:** The policy checks native capabilities before dispatch. Platform verification continues.
 - **File recovery:** Use Undo to recover journaled moves, deletes, copies, file writes, and document output.
-- **🧠 Continuous Memory:** Keep track of personal facts and persistent preferences spanning throughout conversational sessions via native snapshot storage.
+- **Local memory:** Review session records and save notes through the local service.
 - **🎨 Rich Multi-Modal Interface:** Utilize either the robust native terminal REPL or the convenient desktop GUI.
 
 ## 🚀 Quick Start
@@ -92,7 +97,7 @@ Use the selected Python interpreter in the project directory.
 python -B -m emberos.service
 ```
 
-Open a second terminal. Submit a direct query or start the portable client.
+Open a second terminal. Submit a language request or start the portable client.
 
 ```sh
 python -B -m emberos.cli query "list tasks"
@@ -101,36 +106,13 @@ python -B -m emberos.gui
 
 On Windows, run `desktop\launch.cmd` for WPF after the service starts. Use `launch.ps1` for the per-user tray.
 
-No model pack is necessary for direct file and task commands. Use the CPU defaults. Check the [capability table](desktop/README.md#evidence-and-gaps) for native gaps.
+Use the CPU defaults. Manual program controls work when the model is unavailable. Check the [capability table](desktop/README.md#evidence-and-gaps) for native gaps.
 
-## 🎮 Interfaces
+## Interfaces
 
-Current start up information in my development mode -->
+Use `python -B -m emberos.cli --help` to list the program controls. Use the same interpreter for setup, the service, and the client.
 
-```cmd
-env\python-embed\python.exe -m emberos.service
-```
-
-Once the backend is live, command your agent easily using either GUI or CLI options:
-
-**Launch the CLI Terminal REPL:**
-```powershell
-.\emberos.bat repl
-```
-
-**Launch the Graphical Desktop UI:**
-```powershell
-.\emberos.bat gui
-```
-
-## 🤖 Example Prompts
-
-EmberOS fundamentally responds to practical, every-day scenarios:
-- *"Find all PDFs in my Downloads folder"*
-- *"Organize my desktop by creating folders for Images and Documents"*
-- *"How much memory is currently available globally?"*
-- *"Remember to review README.md"*
-- *"Launch Spotify and open Chrome"*
+The CLI `repl` and `query` commands accept language. Use `operation` for explicit typed arguments, `approval` for a reviewed preview, and `task-control` for an active task. Use `tools` to inspect available schemas. See the [user guide](USER_GUIDE.md).
 
 ## 📖 External Documentation
 - Read the **[User Guide](USER_GUIDE.md)** for exhaustive details on CLI features, troubleshooting, and architectural flows.
@@ -138,7 +120,7 @@ EmberOS fundamentally responds to practical, every-day scenarios:
 ## 🏗️ Core Architecture
 - **EmberOS service:** Maintains task state and the local model runtime under the current user account.
 - **CLI/GUI Clients**: Use the authenticated local API on each supported platform.
-- **Memory File Systems**: Resides natively inside `data\vectors` and basic snapshots inside `data\backups\`.
+- **Local memory:** SQLite retains conversation records and notes. The recovery journal resides in `data/backups`.
 
 ---
 

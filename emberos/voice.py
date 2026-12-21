@@ -1,14 +1,9 @@
-"""PCM utterances and model-independent voice controls.
-
-Audio and transcripts stay in the desktop process. Only exact control
-commands and task identities cross the local API.
-"""
+"""PCM utterances and task holds before local transcription."""
 from collections import deque
 from dataclasses import dataclass
 from http.client import HTTPConnection
 import json
 import math
-import re
 import struct
 import threading
 from uuid import uuid4
@@ -70,34 +65,6 @@ class VoiceResult:
     message: str
     draft: str = ""
     invalidate_preview: bool = False
-    silent: bool = False
-
-
-def voice_intent(text):
-    """Use exact phrases for controls. Keep all other phrases as drafts."""
-    phrase = " ".join(text.casefold().split()).rstrip(".!?")
-    commands = {
-        "stop": "stop", "stop now": "stop", "cancel": "cancel",
-        "cancel task": "cancel", "cancel preview": "cancel", "pause": "pause", "wait": "pause",
-        "continue": "continue", "resume": "continue",
-        "be quiet": "silence", "silence": "silence", "stop talking": "silence",
-        "explain": "explain", "what are you doing": "explain", "status": "explain",
-        "undo": "undo", "undo that": "undo",
-        "give me control": "surrender", "release control": "surrender",
-        "surrender desktop control": "surrender",
-        "correct": "correct", "change that": "correct", "prioritize": "prioritize",
-    }
-    if phrase in commands:
-        return commands[phrase]
-    if re.match(r"^(correct|change|exclude|instead|only|no,)( |$)", phrase):
-        return "correct"
-    if phrase.startswith("prioritize "):
-        return "prioritize"
-    if phrase in ("yes", "no", "ok", "okay", "approve", "confirm", "go ahead",
-                  "sure", "proceed", "do it", "y", "n", "yep", "yeah", "nope", "abort",
-                  "don't"):
-        return "decision"
-    return "draft" if phrase else "empty"
 
 
 class LocalTaskClient:
@@ -153,7 +120,8 @@ class VoiceTurn:
         self.active = False
         self.has_preview = False
         self.held = False
-        self.released = False
+        self.preview_invalidated = False
+        self.observed_generation = None
         self.closed = False
         self.lock = threading.Lock()
 
@@ -168,6 +136,7 @@ class VoiceTurn:
             return False
         self.flush()
         task = self.client.status()
+        self.observed_generation = task["generation"]
         self.active = bool(task["busy"])
         self.has_preview = bool(task["has_preview"])
         self.target = task if self.active else task["last_task"]
@@ -197,6 +166,10 @@ class VoiceTurn:
                             or bool(task["has_preview"]) != self.has_preview):
                         raise VoiceControlError("Task state changed. Select Talk or Listen again.")
                 self._hold()
+                if self.has_preview and not self.active and not self.preview_invalidated:
+                    if not self._control("discard_preview"):
+                        raise VoiceControlError("The preview changed. Select Talk or Listen again.")
+                    self.preview_invalidated = True
                 if notify is not None and self.current():
                     notify()
             finally:
@@ -216,65 +189,25 @@ class VoiceTurn:
     def _finish(self, text, reply):
         if not self.current():
             return None
-        intent = voice_intent(text)
-        if intent == "silence":
-            self.flush()
-            if self.held:
-                self.released = self._control("voice_release")
-                if not self.released:
-                    return VoiceResult(intent, "Speech is silent. Check the task pause state.", silent=True)
-            return VoiceResult(intent, "Speech is silent.", silent=True)
-        if intent in ("stop", "cancel", "surrender", "correct", "prioritize"):
-            revision = ("What must change? Enter the full revised request for a new preview."
-                        if intent == "correct" else
-                        "Which items have priority? Enter the full revised request for a new preview.")
-            if not self.active and not self.has_preview:
-                if intent in ("correct", "prioritize"):
-                    return VoiceResult(intent, revision)
-                return VoiceResult(intent, "No active task.")
-            action = "interrupt" if self.active else "discard_preview"
-            accepted = self._control(action)
-            if not accepted:
-                return VoiceResult(intent, "The service did not confirm the control.")
-            self.released = True
-            if intent in ("correct", "prioritize"):
-                message = ("Stop requested. Wait for the task to stop. " + revision
-                           if self.active else revision)
-                return VoiceResult(intent, message, invalidate_preview=True)
-            message = "Stop requested." if self.active else "No active task. Preview canceled."
-            if intent == "surrender":
-                message = ("Stop requested. Desktop input will release at the action boundary."
-                           if self.active else "No active task.")
-            return VoiceResult(intent, message, invalidate_preview=True)
-        if intent == "continue":
-            # Residual echo must not resume a task when the reply itself
-            # contains a resume command. The user can use Talk or Resume.
-            if reply and re.search(r"\b(?:continue|resume)\b", reply, re.IGNORECASE):
-                return VoiceResult(intent, "The reply contains a resume command. Select Talk or Resume.")
-            if self.active and self.held and self._control("resume"):
-                self.released = True
-                return VoiceResult(intent, "Resume requested.")
-            return VoiceResult(intent, "No matching task to resume.")
-        if intent == "pause":
-            if not self.active:
-                return VoiceResult(intent, "No active task.")
-            self.released = self._control("voice_keep")
-            return VoiceResult(intent, "Task remains paused." if self.released
-                               else "The task state changed. Check task status.")
-        if intent == "explain":
-            task = self.client.status()
-            return VoiceResult(intent, "Task state is " + task["task_state"] + ".")
-        if intent == "undo":
-            message = ("Stop the active task. Then send the undo request." if self.active
-                       else "Review and send the undo request.")
-            return VoiceResult(intent, message, draft="undo")
-        if intent == "decision":
-            return VoiceResult(intent, "Use the visible approval controls.")
-        if intent == "empty":
-            return VoiceResult(intent, "No speech detected. The microphone is muted. Check task status.")
-        message = ("Stop the active task. Then review and send the text." if self.active
-                   else "Review the text before you send it.")
-        return VoiceResult(intent, message, draft=text[:1000])
+        if not text.strip():
+            return VoiceResult("empty", "No speech detected. Check task status.",
+                               invalidate_preview=self.preview_invalidated)
+        task = self.client.status()
+        target = task if task["busy"] else task["last_task"]
+        if target is None:
+            matching = self.target is None
+        else:
+            matching = (self.target is not None and target["request_id"] == self.target["request_id"]
+                        and target["generation"] == self.target["generation"])
+        if not matching or task["generation"] != self.observed_generation:
+            return VoiceResult("obsolete", "The task changed. Select Talk or Listen again.")
+        # The transcript is data for the same interpreter as typed chat.
+        # An active task owns the executor, so no language action can start.
+        if self.active:
+            return VoiceResult("draft", "The task is paused. Stop it, then send the transcript.",
+                               draft=text)
+        return VoiceResult("draft", "Local interpretation requested.", draft=text,
+                           invalidate_preview=self.preview_invalidated)
 
     def close(self):
         # A mute, failure, or unrecognized command must leave the task paused.
@@ -283,5 +216,5 @@ class VoiceTurn:
             if self.closed:
                 return
             self.closed = True
-            if self.held and not self.released:
+            if self.held:
                 self.client.control("voice_keep", self.target, self.voice_id)

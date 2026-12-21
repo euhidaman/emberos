@@ -15,7 +15,6 @@ class Job:
         self.cancelled = threading.Event()
         self.condition = threading.Condition()
         self.state = "running"
-        self.voice_pause = None
         self.voice_id = None
         self.voice_ids = set()
 
@@ -38,40 +37,28 @@ class Job:
                 return False
             if action != "voice_pause" and voice_id is not None and voice_id != self.voice_id:
                 return False
-            if action in ("voice_pause", "voice_keep", "voice_release") and not voice_id:
+            if action in ("voice_pause", "voice_keep") and not voice_id:
                 return False
-            if action == "interrupt":
+            if action == "interrupt" and voice_id is None:
                 self.cancelled.set()
                 self.state = "stopping"
-                self.voice_pause = None
                 self.voice_id = None
             elif action == "pause" and self.state in ("running", "pausing", "paused"):
                 if self.state == "running":
                     self.state = "pausing"
-                self.voice_pause = None
                 self.voice_id = None
             elif action == "voice_pause" and self.state in ("running", "pausing", "paused"):
                 # Reject a delayed or repeated request from a previous turn.
                 if voice_id in self.voice_ids:
                     return False
                 self.voice_ids.add(voice_id)
-                # A manual pause must survive a voice silence command.
                 self.voice_id = voice_id
                 if self.state == "running":
                     self.state = "pausing"
-                    self.voice_pause = voice_id
-                elif self.voice_pause != voice_id:
-                    # A new turn cannot release a pause from an abandoned turn.
-                    self.voice_pause = None
-            elif action in ("voice_release", "voice_keep") and self.state in ("pausing", "paused"):
-                if self.voice_pause == voice_id:
-                    if action == "voice_release":
-                        self.state = "running"
-                    self.voice_pause = None
+            elif action == "voice_keep" and self.state in ("pausing", "paused"):
                 self.voice_id = None
-            elif action == "resume" and self.state in ("running", "pausing", "paused"):
+            elif action == "resume" and voice_id is None and self.state in ("running", "pausing", "paused"):
                 self.state = "running"
-                self.voice_pause = None
                 self.voice_id = None
             else:
                 return False
@@ -120,11 +107,19 @@ class AgentServer(ThreadingHTTPServer):
         conn.settimeout(15)
         return conn, addr
 
-    def start_job(self, ident=None, *, interruptible=True):
+    def start_job(self, ident=None, *, interruptible=True, expected_generation=None, preview=None):
         with self._state:
             ident = ident or uuid4().hex
             if self._closing or self._active is not None or ident in self._used_ids:
                 return None
+            if expected_generation is not None and expected_generation != self._generation:
+                return None
+            if preview is not None:
+                pending = self.agent.pending_confirmation
+                if (not pending or self.approval_id != preview["approval_id"]
+                        or time.monotonic() >= self.approval_deadline
+                        or pending["identity"][1:] != (preview["preview_request_id"], preview["preview_generation"])):
+                    return None
             self._generation += 1
             self._used_ids.add(ident)
             job = Job(ident, self._generation, interruptible)
@@ -146,7 +141,7 @@ class AgentServer(ThreadingHTTPServer):
                 if job.cancelled.is_set():
                     job.state = "stopped"
                     self.agent.pending_confirmation = None
-                    self.agent.pending_clarification = None
+
                     self.approval_id = None
                     code = 200
                     response = "Stopped. An action that started before Stop may have completed."
@@ -176,7 +171,7 @@ class AgentServer(ThreadingHTTPServer):
                         or self._last_task["generation"] != generation):
                     return False
                 self.agent.pending_confirmation = None
-                self.agent.pending_clarification = None
+
                 self.approval_id = None
                 return True
             if (job is None or ident != job.ident or generation != job.generation
@@ -210,6 +205,5 @@ class AgentServer(ThreadingHTTPServer):
                     "has_preview": job is None and (
                         self.approval_id is not None or
                         (self.agent is not None and
-                         (self.agent.pending_confirmation is not None or
-                          self.agent.pending_clarification is not None))),
+                         self.agent.pending_confirmation is not None)),
                     "last_task": self._last_task}

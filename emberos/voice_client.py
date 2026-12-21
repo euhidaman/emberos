@@ -318,7 +318,8 @@ class VoiceClient:
                 data = dict(message=result.message, draft=result.draft, transcript=text,
                             invalidate_preview=result.invalidate_preview, intent=result.intent,
                             request_id=turn.target["request_id"] if turn.target else None,
-                            task_generation=turn.target["generation"] if turn.target else None)
+                            task_generation=turn.target["generation"] if turn.target else None,
+                            observed_generation=turn.observed_generation)
         except AudioReleaseError as exc:
             self._device_failed(exc)
         except (VoiceUnavailable, VoiceControlError) as exc:

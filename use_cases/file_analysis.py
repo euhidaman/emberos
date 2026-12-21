@@ -4,6 +4,7 @@ import csv
 import difflib
 import io
 import logging
+import os
 import re
 import tarfile
 import xml.etree.ElementTree as ET
@@ -27,7 +28,8 @@ _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp", "
 
 def _read_text_file(path: Path, max_chars: int = 6000) -> str:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            text = stream.read(max_chars + 1)
         if len(text) > max_chars:
             return text[:max_chars] + "\n[... truncated]"
         return text
@@ -50,10 +52,12 @@ def _read_csv_file(path: Path) -> str:
         return f"Error reading CSV: {e}"
 
 
-def _read_docx(path: Path) -> str:
+def _read_docx(path: Path, *, strict=False) -> str:
     try:
-        with zipfile.ZipFile(str(path), "r") as z:
+        with zipfile.ZipFile(path, "r") as z:
             if "word/document.xml" not in z.namelist():
+                if strict:
+                    raise ValueError("The document has no document.xml.")
                 return "Could not find document.xml in .docx"
             xml_data = z.read("word/document.xml")
         root = ET.fromstring(xml_data)
@@ -68,15 +72,19 @@ def _read_docx(path: Path) -> str:
                 paragraphs.append("".join(texts))
         text = "\n".join(paragraphs)
         if len(text) > 6000:
+            if strict:
+                raise ValueError("The document exceeds the text limit.")
             return text[:6000] + "\n[... truncated]"
         return text if text else "Empty document"
     except Exception as e:
+        if strict:
+            raise ValueError("Cannot read the DOCX document.") from e
         return f"Error reading .docx: {e}"
 
 
-def _read_xlsx(path: Path) -> str:
+def _read_xlsx(path: Path, *, strict=False) -> str:
     try:
-        with zipfile.ZipFile(str(path), "r") as z:
+        with zipfile.ZipFile(path, "r") as z:
             # Read shared strings
             shared = []
             if "xl/sharedStrings.xml" in z.namelist():
@@ -107,39 +115,53 @@ def _read_xlsx(path: Path) -> str:
                     cells.append(val or "")
                 rows.append(" | ".join(cells))
                 if len(rows) >= 100:
+                    if strict:
+                        raise ValueError("The spreadsheet exceeds the row limit.")
                     rows.append("[... truncated at 100 rows]")
                     break
             return "\n".join(rows) if rows else "Empty spreadsheet"
     except Exception as e:
+        if strict:
+            raise ValueError("Cannot read the XLSX spreadsheet within the limits.") from e
         return f"Error reading .xlsx: {e}"
 
 
-def _read_pdf(path: Path) -> str:
+def _read_pdf(path: Path, *, strict=False, max_chars=15000) -> str:
     """Extract text from PDF using pdfplumber (pure Python, self-contained)."""
     try:
         import pdfplumber
         with pdfplumber.open(path) as pdf:
             text = ""
+            if strict and len(pdf.pages) > 128:
+                raise ValueError("The PDF exceeds the page limit.")
             for page in pdf.pages:
                 extracted = page.extract_text()
                 if extracted:
                     text += extracted + "\n"
+                    if strict and len(text) > max_chars:
+                        raise ValueError("The PDF exceeds the text limit.")
             text = text.strip()
             text = re.sub(r'\(cid:\d+\)\s*', '', text)
-            if len(text) > 15000:
-                return text[:15000] + "\n[... truncated]"
+            if len(text) > max_chars:
+                return text[:max_chars] + "\n[... truncated]"
+            if strict and not text:
+                raise ValueError("The PDF has no extractable text.")
             return text if text else "PDF is empty or has no extractable text"
     except ImportError:
+        if strict:
+            raise
         return "PDF extraction requires pdfplumber (should be installed)"
     except Exception as e:
+        if strict:
+            raise ValueError("Cannot read the PDF within the limits.") from e
         return f"Error reading PDF: {e}"
 
 
-def _read_pptx(path: Path, max_chars: int = 6000) -> str:
+def _read_pptx(path: Path, max_chars: int = 6000, *, strict=False) -> str:
     """Extract text from .pptx using pure zipfile + XML (no external deps)."""
     try:
         import re
-        with zipfile.ZipFile(str(path), "r") as z:
+        with zipfile.ZipFile(path, "r") as z:
             slide_files = sorted(
                 [n for n in z.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")]
             )
@@ -154,10 +176,16 @@ def _read_pptx(path: Path, max_chars: int = 6000) -> str:
                 if texts:
                     parts.append(" ".join(texts))
             text = "\n".join(parts).strip()
+            if strict and len(text) > max_chars:
+                raise ValueError("The presentation exceeds the text limit.")
             if not text:
+                if strict:
+                    raise ValueError("The presentation has no extractable text.")
                 return "Presentation has no extractable text"
             return text[:max_chars] + "\n[... truncated]" if len(text) > max_chars else text
     except Exception as e:
+        if strict:
+            raise ValueError("Cannot read the PPTX presentation within the limits.") from e
         return f"Error reading .pptx: {e}"
 
 
@@ -213,6 +241,64 @@ def read_attached_file(path: str) -> str:
         return f"[Binary file: {p.name} — cannot analyze content]"
 
 
+MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
+
+
+def read_document_text(path: str, max_chars: int, *, expected=None) -> str:
+    """Read the exact selected document within the local input limits."""
+    from emberos.policy import path_observation
+    file = Path(path)
+    before = file.stat()
+    if not file.is_file():
+        raise ValueError("Select a regular document file.")
+    if before.st_size > MAX_DOCUMENT_BYTES:
+        raise ValueError("The document exceeds the local file size limit.")
+    observation = path_observation((path,))
+    if expected is not None and observation != expected:
+        raise ValueError("The selected document changed.")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(file, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if (not os.path.samestat(before, opened) or
+                path_observation((path,)) != observation):
+            raise ValueError("The selected document changed.")
+        suffix = file.suffix.lower()
+        if suffix in _TEXT_EXTENSIONS:
+            text = io.TextIOWrapper(stream, encoding="utf-8", errors="replace")
+            try:
+                content = text.read(max_chars + 1)
+            finally:
+                text.detach()
+        elif suffix in {".docx", ".xlsx", ".pptx"}:
+            try:
+                with zipfile.ZipFile(stream) as archive:
+                    entries = archive.infolist()
+                    if (len(entries) > 1024
+                            or sum(entry.file_size for entry in entries) > 2 * MAX_DOCUMENT_BYTES):
+                        raise ValueError("The document exceeds the archive limits.")
+            except zipfile.BadZipFile as exc:
+                raise ValueError("The document has an invalid archive format.") from exc
+            stream.seek(0)
+            if suffix == ".docx":
+                content = _read_docx(stream, strict=True)
+            elif suffix == ".xlsx":
+                content = _read_xlsx(stream, strict=True)
+            else:
+                content = _read_pptx(stream, max_chars, strict=True)
+        elif suffix == ".pdf":
+            content = _read_pdf(stream, strict=True, max_chars=max_chars)
+        else:
+            raise ValueError("The selected file format has no local text reader.")
+        after = os.fstat(stream.fileno())
+        if ((opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) !=
+                (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                or path_observation((path,)) != observation):
+            raise ValueError("The selected document changed.")
+    if len(content) > max_chars:
+        raise ValueError("The document exceeds the local text limit.")
+    return content
+
+
 def _read_full(path: Path, max_chars: int = 25_000) -> str:
     """Read as much of a file as possible for summarization purposes."""
     ext = path.suffix.lower()
@@ -220,8 +306,8 @@ def _read_full(path: Path, max_chars: int = 25_000) -> str:
         return _read_csv_file(path)
     if ext in _TEXT_EXTENSIONS:
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-            return text[:max_chars] if len(text) > max_chars else text
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                return stream.read(max_chars)
         except Exception as e:
             return f"Error reading: {e}"
     if ext == ".pdf":
@@ -264,6 +350,8 @@ def _read_docx_full(path: Path, max_chars: int = 25_000) -> str:
     try:
         with zipfile.ZipFile(str(path), "r") as z:
             if "word/document.xml" not in z.namelist():
+                if strict:
+                    raise ValueError("The document has no document.xml.")
                 return "Could not find document.xml in .docx"
             xml_data = z.read("word/document.xml")
         root = ET.fromstring(xml_data)
@@ -662,14 +750,20 @@ def analyze_attached_files(file_paths: list[str], user_message: str,
 # ---------------------------------------------------------------------------
 
 def grep_file(path: str, pattern: str, context_lines: int = 2,
-              case_sensitive: bool = False) -> str:
+              case_sensitive: bool = False, *, strict=False) -> str:
     """Search for a pattern inside a text file and return matching lines with context."""
     p = Path(path)
     if not p.exists():
+        if strict:
+            raise ValueError("The file is unavailable.")
         return f"File not found: {path}"
     try:
+        if strict and (not p.is_file() or p.stat().st_size > MAX_DOCUMENT_BYTES):
+            raise ValueError("Select a regular file within the text size limit.")
         text = p.read_text(encoding="utf-8", errors="replace")
     except Exception as e:
+        if strict:
+            raise ValueError("Cannot read the selected file.") from e
         return f"Could not read file: {e}"
 
     lines = text.splitlines()
@@ -677,6 +771,8 @@ def grep_file(path: str, pattern: str, context_lines: int = 2,
     try:
         rx = re.compile(pattern, flags)
     except re.error as e:
+        if strict:
+            raise ValueError("Invalid search pattern.") from e
         return f"Invalid pattern: {e}"
 
     hits = []
@@ -699,17 +795,23 @@ def grep_file(path: str, pattern: str, context_lines: int = 2,
     return header + "\n---\n".join(hits)
 
 
-def diff_files(path_a: str, path_b: str) -> str:
+def diff_files(path_a: str, path_b: str, *, strict=False) -> str:
     """Show a unified diff between two text files."""
     pa, pb = Path(path_a), Path(path_b)
     for p in (pa, pb):
         if not p.exists():
+            if strict:
+                raise ValueError("The file is unavailable.")
             return f"File not found: {p}"
+        if strict and (not p.is_file() or p.stat().st_size > MAX_DOCUMENT_BYTES):
+            raise ValueError("Select regular files within the text size limit.")
 
     try:
         lines_a = pa.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
         lines_b = pb.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
     except Exception as e:
+        if strict:
+            raise ValueError("Cannot read the selected files.") from e
         return f"Could not read files: {e}"
 
     diff = list(difflib.unified_diff(

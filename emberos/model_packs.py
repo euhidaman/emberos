@@ -217,7 +217,7 @@ def discover_packs(config, checkpoint, purpose="text"):
     if not packs:
         detail = " " + failures[0] if failures else ""
         raise ModelError("No compatible local model pack is available." + detail
-                         + " Direct commands remain available.")
+                         + " Manual controls remain available.")
     capacity = min(config.model_memory_mib, memory_capacity_mib())
     fits = [pack for pack in packs if pack.memory_mib <= capacity]
     if not fits:

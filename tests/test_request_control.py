@@ -1,21 +1,24 @@
-"""Use a loopback server and a fake agent. Do not start any model."""
+"""Separate legacy control fixtures from real service and file checks."""
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
 import os
+import shutil
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from emberos import snapshot
 from emberos.agent import EmberAgent
+from emberos.config import Config, ROOT_DIR
 from emberos.request_control import AgentServer
 from emberos.service import AgentAPIHandler
 
 
-class RequestControl(unittest.TestCase):
+class RequestControlFixtures(unittest.TestCase):
     def setUp(self):
         access = tempfile.TemporaryDirectory()
         self.addCleanup(access.cleanup)
@@ -51,7 +54,6 @@ class RequestControl(unittest.TestCase):
             self.assertTrue(release.wait(5))
             self.assertTrue(self.agent.interrupt_flag)
             self.agent.pending_confirmation = {"action": "delete_file"}
-            self.agent.pending_clarification = {"intent": "create_doc"}
             return "Late reply"
 
         self.agent.run_once.side_effect = query
@@ -83,7 +85,6 @@ class RequestControl(unittest.TestCase):
             self.assertFalse(result["pending_confirmation"])
             self.assertNotIn("approval_id", result)
         self.assertIsNone(self.agent.pending_confirmation)
-        self.assertIsNone(self.agent.pending_clarification)
         self.assertFalse(self.agent.interrupt_flag)
         self.assertIsNone(self.server.active_job())
         self.assertEqual(self.post("/control", action="interrupt")[0], 409)
@@ -156,52 +157,86 @@ class RequestControl(unittest.TestCase):
                 release.set()
             self.assertEqual(response.result()[1]["status"], "restarted")
 
-    def real_agent(self):
+    def test_second_listener_cannot_evict_the_first(self):
+        with self.assertRaises(OSError):
+            AgentServer(self.server.server_address, AgentAPIHandler, self.agent)
+
+    def test_malformed_id_cannot_start_work(self):
+        self.assertEqual(self.post("/query", input="test", request_id=[])[0], 400)
+        self.agent.run_once.assert_not_called()
+
+
+class RealRequestControl(unittest.TestCase):
+    def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name).resolve()
-        self.enterContext(patch.object(snapshot, "BACKUP_DIR", root / "journal"))
-        agent = EmberAgent.__new__(EmberAgent)
-        agent._lock = threading.RLock()
-        agent.pending_clarification = agent.pending_confirmation = None
-        agent._store_turn = Mock()
-        agent._ctx = {}
-        agent.llm = None
-        agent.snapshot_mgr = snapshot.SnapshotManager()
-        self.server.agent = agent
-        return agent, root
+        self.root = Path(temp.name).resolve()
+        self.enterContext(patch.dict(os.environ, {"EMBEROS_RUNTIME_DIR": str(self.root / "runtime")}))
+        self.enterContext(patch.object(snapshot, "BACKUP_DIR", self.root / "journal"))
+        self.agent = EmberAgent(Config(memory_db_path=str(self.root / "memory.db"),
+                                       model_path=str(self.root / "absent.gguf"),
+                                       model_pack_dir=str(self.root / "packs")))
+        self.addCleanup(self.agent.stop)
+        self.server = AgentServer(("127.0.0.1", 0), AgentAPIHandler, self.agent)
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.02,))
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.stop_for_shutdown)
 
-    def test_new_preview_invalidates_old_approval_and_bare_yes(self):
-        agent, root = self.real_agent()
-        first, second = root / "first", root / "second"
-        for folder in (first, second):
-            folder.mkdir()
-            (folder / "photo.png").write_bytes(b"synthetic")
-        _, old = self.post("/query", input=f'organize files by type in "{first}"')
-        _, missing = self.post("/query", input=f'organize files by type in "{root / "missing"}"')
+    def post(self, path, **fields):
+        client = HTTPConnection(*self.server.server_address, timeout=5)
+        try:
+            client.request("POST", path, json.dumps(fields), {
+                "Content-Type": "application/json", "Authorization": "Bearer " + self.server.access.token})
+            response = client.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            client.close()
+
+    def preview(self, folder):
+        return self.post("/operations", steps=[{"id": "organize", "depends_on": [],
+                        "tool": "organize_folder", "params": {"folder": str(folder), "preview_only": False}}])
+
+    def decide(self, preview, decision="approve", **fields):
+        return self.post("/approval", decision=decision, approval_id=preview["approval_id"],
+                         preview_request_id=preview["request_id"], preview_generation=preview["generation"],
+                         **fields)
+
+    def project_files(self, directory, count=2):
+        directory.mkdir()
+        sources = (ROOT_DIR / "README.md", ROOT_DIR / "emberos" / "config.py")[:count]
+        for source in sources:
+            shutil.copy2(source, directory)
+        return [directory / source.name for source in sources]
+
+    def test_new_preview_invalidates_old_approval_and_bare_text(self):
+        first = self.project_files(self.root / "first", count=1)[0]
+        second = self.project_files(self.root / "second", count=1)[0]
+        _, old = self.preview(first.parent)
+        _, missing = self.preview(self.root / "missing")
         self.assertFalse(missing["pending_confirmation"])
-        self.assertEqual(self.post("/query", input="yes")[0], 409)
-        _, new = self.post("/query", input=f'organize files by type in "{second}"')
+        self.assertFalse(self.post("/query", input="yes")[1]["pending_confirmation"])
+        _, new = self.preview(second.parent)
         self.assertNotEqual(old["approval_id"], new["approval_id"])
         self.assertLess(old["generation"], new["generation"])
-        self.assertEqual(self.post("/query", input="yes")[0], 409)
-        self.assertEqual(self.post("/query", input="yes", approval_id=old["approval_id"])[0], 409)
-        self.assertTrue((first / "photo.png").exists())
-        self.assertTrue((second / "photo.png").exists())
-        code, result = self.post("/query", input=f'yes {new["approval_id"]}')
+        self.assertEqual(self.decide(old)[0], 409)
+        self.assertTrue(first.exists() and second.exists())
+        code, result = self.decide(new)
         self.assertEqual(code, 200)
         self.assertIn("Moved 1", result["response"])
-        self.assertTrue((first / "photo.png").exists())
-        self.assertTrue((second / "Images" / "photo.png").exists())
-        self.assertEqual(self.post("/query", input="yes", approval_id=new["approval_id"])[0], 409)
+        self.assertTrue(first.exists())
+        self.assertFalse(second.exists())
+        moved, = list(second.parent.rglob(second.name))
+        self.assertEqual(moved.read_bytes(), first.read_bytes())
+        self.assertEqual(self.decide(new)[0], 409)
 
     def test_pause_and_resume_real_folder_moves_at_a_file_boundary(self):
-        agent, root = self.real_agent()
-        folder = root / "inbox"
-        folder.mkdir()
-        for name in ("a.png", "b.png"):
-            (folder / name).write_bytes(b"synthetic")
-        _, preview = self.post("/query", input=f'organize files by type in "{folder}"')
+        agent = self.agent
+        folder = self.root / "inbox"
+        self.project_files(folder)
+        _, preview = self.preview(folder)
         committed, release = threading.Event(), threading.Event()
         commit = agent.snapshot_mgr.commit
 
@@ -213,8 +248,7 @@ class RequestControl(unittest.TestCase):
 
         with patch.object(agent.snapshot_mgr, "commit", side_effect=commit_at_boundary):
             with ThreadPoolExecutor(max_workers=1) as pool:
-                answer = pool.submit(self.post, "/query", input="yes",
-                                     approval_id=preview["approval_id"], request_id="move")
+                answer = pool.submit(self.decide, preview, request_id="move")
                 try:
                     self.assertTrue(committed.wait(2))
                     job = agent.job_token
@@ -222,59 +256,44 @@ class RequestControl(unittest.TestCase):
                     release.set()
                     with job.condition:
                         self.assertTrue(job.condition.wait_for(lambda: job.state == "paused", timeout=2))
-                    self.assertEqual(len(list(folder.glob("*.png"))), 1)
-                    self.assertEqual(len(list((folder / "Images").glob("*.png"))), 1)
+                    self.assertEqual(sum(path.is_file() for path in folder.iterdir()), 1)
+                    self.assertEqual(sum(path.is_file() for path in folder.rglob("*") if path.parent != folder), 1)
                     self.assertEqual(self.post("/control", action="resume", request_id="move", generation=2)[0], 200)
                     self.assertIn("Moved 2", answer.result()[1]["response"])
                 finally:
                     self.post("/control", action="interrupt", request_id="move", generation=2)
                     release.set()
-        self.assertEqual(len(list((folder / "Images").glob("*.png"))), 2)
+        self.assertEqual(sum(path.is_file() for path in folder.rglob("*") if path.parent != folder), 2)
 
     def test_revised_undo_requires_a_new_approval(self):
-        agent, root = self.real_agent()
-        folder = root / "inbox"
-        folder.mkdir()
-        for name in ("a.png", "b.png"):
-            (folder / name).write_bytes(b"synthetic")
-        _, preview = self.post("/query", input=f'organize files by type in "{folder}"')
-        self.assertEqual(self.post("/query", input="yes", approval_id=preview["approval_id"])[0], 200)
+        agent = self.agent
+        folder = self.root / "inbox"
+        self.project_files(folder)
+        _, preview = self.preview(folder)
+        self.assertEqual(self.decide(preview)[0], 200)
         _, undo = self.post("/control", action="rollback")
-        _, revised = self.post("/query", input="undo file 1", approval_id=undo["approval_id"])
+        _, revised = self.decide(undo, "select", file_index=1)
         self.assertNotEqual(undo["approval_id"], revised["approval_id"])
-        self.assertEqual(self.post("/query", input="yes", approval_id=undo["approval_id"])[0], 409)
-        self.assertEqual(len(list((folder / "Images").glob("*.png"))), 2)
-        self.assertEqual(self.post("/query", input="yes", approval_id=revised["approval_id"])[0], 200)
-        self.assertEqual(len(list(folder.glob("*.png"))), 1)
-        self.assertEqual(len(list((folder / "Images").glob("*.png"))), 1)
+        self.assertEqual(self.decide(undo)[0], 409)
+        self.assertEqual(sum(path.is_file() for path in folder.rglob("*") if path.parent != folder), 2)
+        self.assertEqual(self.decide(revised)[0], 200)
+        self.assertEqual(sum(path.is_file() for path in folder.iterdir()), 1)
+        self.assertEqual(sum(path.is_file() for path in folder.rglob("*") if path.parent != folder), 1)
 
-    def test_late_model_document_cannot_write_after_stop(self):
-        agent, root = self.real_agent()
-        entered, release = threading.Event(), threading.Event()
-
-        def chat(*args, **kwargs):
-            entered.set()
-            self.assertTrue(release.wait(5))
-            return "Synthetic document"
-
-        agent.llm = Mock()
-        agent.llm.chat.side_effect = chat
-        agent._route_special_intents = lambda text: agent._execute_create_doc(
-            {"topic": "fixture", "save_dir": str(root), "filename": "late.md"})
+    def test_stopped_document_preview_cannot_write(self):
+        target = self.root / "late.md"
+        steps = [{"id": "write", "depends_on": [], "tool": "write_document",
+                  "params": {"path": str(target),
+                             "content": (ROOT_DIR / "README.md").read_text(encoding="utf-8")}}]
+        _, preview = self.post("/operations", steps=steps)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            answer = pool.submit(self.post, "/query", input="draft", request_id="doc")
-            try:
-                self.assertTrue(entered.wait(2))
-                self.assertEqual(self.post("/control", action="interrupt", request_id="doc", generation=1)[0], 200)
-            finally:
-                release.set()
+            with self.agent._lock:
+                answer = pool.submit(self.decide, preview, request_id="doc")
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline and self.server.active_job() != "doc":
+                    threading.Event().wait(0.01)
+                self.assertEqual(self.server.active_job(), "doc")
+                self.assertEqual(self.post("/control", action="interrupt", request_id="doc",
+                                           generation=self.server.task_status()["generation"])[0], 200)
             self.assertEqual(answer.result()[1]["task_state"], "stopped")
-        self.assertFalse((root / "late.md").exists())
-
-    def test_second_listener_cannot_evict_the_first(self):
-        with self.assertRaises(OSError):
-            AgentServer(self.server.server_address, AgentAPIHandler, self.agent)
-
-    def test_malformed_id_cannot_start_work(self):
-        self.assertEqual(self.post("/query", input="test", request_id=[])[0], 400)
-        self.agent.run_once.assert_not_called()
+        self.assertFalse(target.exists())

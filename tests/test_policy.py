@@ -21,9 +21,8 @@ from emberos.local_access import LocalAccess, authorization_headers, api_get, ap
 import requests
 from desktop.launcher import api_state, READY
 from emberos.policy import (Approval, DENIED, LOCAL_PRINCIPAL, LOCAL_EFFECTS,
-                            READ_ONLY, REVIEW_EFFECTS, relevant_names)
+                            READ_ONLY, REVIEW_EFFECTS)
 from emberos.request_control import AgentServer
-from emberos.router import _VALID_TOOLS, TOOL_MANIFEST
 from emberos.service import AgentAPIHandler
 from emberos.voice import LocalTaskClient
 
@@ -49,9 +48,9 @@ class PolicyIntegration(unittest.TestCase):
         snapshot.BACKUP_DIR = self.root / "journal"
         self.addCleanup(setattr, snapshot, "BACKUP_DIR", previous_backup)
         config = Config(memory_db_path=str(self.root / "memory.db"),
-                        model_path=str(self.root / "missing-model"))
+                        model_path=str(self.root / "missing-model"),
+                        model_pack_dir=str(self.root / "packs"))
         self.agent = EmberAgent(config)
-        self.agent.llm = None
         self.addCleanup(self.agent.stop)
         self.server = AgentServer(("127.0.0.1", 0), AgentAPIHandler, self.agent)
         thread = threading.Thread(target=self.server.serve_forever, args=(0.02,))
@@ -87,13 +86,24 @@ class PolicyIntegration(unittest.TestCase):
         self.assertEqual(code, 200, response.get("error"))
         return response
 
+    def operations(self, calls):
+        steps = [{"id": str(i), "depends_on": [], **call} for i, call in enumerate(calls, 1)]
+        code, result = self.request("POST", "/operations", {"steps": steps})
+        self.assertEqual(code, 200)
+        return result
+
     def propose(self, tool, **params):
-        return self.query(json.dumps({"tool": tool, "params": params}))
+        return self.operations([{"tool": tool, "params": params}])
+
+    @staticmethod
+    def decision_fields(preview, decision="approve", **fields):
+        return {"decision": decision, "approval_id": preview["approval_id"],
+                "preview_request_id": preview["request_id"], "preview_generation": preview["generation"],
+                **fields}
 
     def approve(self, preview, **fields):
         self.assertTrue(preview["pending_confirmation"])
-        return self.request("POST", "/query", {
-            "input": "yes", "approval_id": preview["approval_id"], **fields})
+        return self.request("POST", "/approval", self.decision_fields(preview, **fields))
 
     def assert_originals(self):
         for path, data in self.originals.items():
@@ -108,7 +118,8 @@ class PolicyIntegration(unittest.TestCase):
         )
         endpoints = (("GET", "/status"), ("GET", "/task-status"),
                      ("POST", "/status"), ("POST", "/query"), ("POST", "/control"),
-                     ("POST", "/restart"))
+                     ("POST", "/restart"), ("POST", "/operations"), ("POST", "/approval"),
+                     ("GET", "/capabilities"), ("GET", "/history"))
         for method, path in endpoints:
             for auth in headers:
                 with self.subTest(method=method, path=path):
@@ -246,16 +257,23 @@ class PolicyIntegration(unittest.TestCase):
             self.assertEqual(set(tool.parameters), set(inspect.signature(tool.func).parameters))
         public_tools = {item["name"] for item in registry.list_tools()}
         self.assertFalse(public_tools & DENIED)
-        self.assertEqual(set(self.agent._build_handler_map()), _VALID_TOOLS)
-        manifest = dict(line.split(":", 1) for line in TOOL_MANIFEST.splitlines())
-        self.assertIn("file_delete", relevant_names("delete file", manifest))
+        self.assertEqual(public_tools, {item["name"] for item in
+                                        self.request("GET", "/capabilities")[1]["capabilities"]})
+        for item in registry.list_tools():
+            self.assertIn("group", item)
+            for param in item["parameters"].values():
+                self.assertIs(type(param["required"]), bool)
 
-    def test_direct_read_and_authenticated_cli_transport(self):
-        response = api_post(self.base + "/query", json={
-            "input": f'list files in "{self.project}"'}, timeout=5)
+    def test_typed_read_and_authenticated_cli_transport(self):
+        response = api_post(self.base + "/operations", json={"steps": [
+            {"id": "read", "depends_on": [], "tool": "list_dir",
+             "params": {"path": str(self.project)}}]}, timeout=5)
         response.raise_for_status()
+        code, result = self.approve(response.json())
+        self.assertEqual(code, 200)
         for path in self.files:
-            self.assertIn(path.name, response.json()["response"])
+            self.assertIn(path.name, result["response"])
+        self.assertIn("unavailable", self.query(f'list files in "{self.project}"')["response"])
         self.assert_originals()
 
     def test_registry_write_requires_exact_one_use_approval(self):
@@ -264,8 +282,7 @@ class PolicyIntegration(unittest.TestCase):
         preview = self.propose("write_file", path=str(target), content=text)
         self.assertTrue(preview["pending_confirmation"])
         self.assertFalse(target.exists())
-        self.assertEqual(self.request("POST", "/query", {
-            "input": "yes", "approval_id": preview["approval_id"]}, headers={})[0], 403)
+        self.assertEqual(self.request("POST", "/approval", self.decision_fields(preview), headers={})[0], 403)
         self.assertFalse(target.exists())
         self.assertEqual(self.approve(preview)[0], 200)
         self.assertEqual(target.read_text(encoding="utf-8"), text)
@@ -283,7 +300,7 @@ class PolicyIntegration(unittest.TestCase):
         entry, = self.agent.snapshot_mgr.peek_last_batch()
         other = self.root / "copy.py"
         self.approve(self.propose("copy_file", src=str(self.files[1]), dst=str(other)))
-        undo = self.query(f"undo job {entry['job_id']}")
+        undo = self.propose("undo", job_id=entry["job_id"])
         self.assertTrue(undo["pending_confirmation"])
         self.assertIn(str(target), undo["response"])
         self.assertEqual(self.approve(undo)[0], 200)
@@ -293,7 +310,7 @@ class PolicyIntegration(unittest.TestCase):
     def test_stale_undo_approval_does_not_remove_edited_copy(self):
         target = self.root / self.files[0].name
         self.approve(self.propose("copy_file", src=str(self.files[0]), dst=str(target)))
-        undo = self.query("undo")
+        undo = self.propose("undo")
         shutil.copy2(self.files[1], target)
         edited = target.read_bytes()
         _, result = self.approve(undo)
@@ -308,7 +325,7 @@ class PolicyIntegration(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("Written", result["response"])
         self.assertEqual(target.read_text(encoding="utf-8"), text)
-        self.assertEqual(self.approve(self.query("undo"))[0], 200)
+        self.assertEqual(self.approve(self.propose("undo"))[0], 200)
         self.assertFalse(target.parent.exists())
         self.assert_originals()
 
@@ -335,7 +352,7 @@ class PolicyIntegration(unittest.TestCase):
         with zipfile.ZipFile(archive) as reader:
             for path in self.files:
                 self.assertEqual(reader.read(path.name), self.originals[path])
-        self.assertEqual(self.approve(self.query("undo"))[0], 200)
+        self.assertEqual(self.approve(self.propose("undo"))[0], 200)
         self.assertFalse(archive.exists())
         self.assert_originals()
 
@@ -357,12 +374,15 @@ class PolicyIntegration(unittest.TestCase):
         ]
         for call in invalid:
             with self.subTest(tool=call["tool"], keys=tuple(call["params"])):
-                reply = self.query(json.dumps([valid, call]))
+                reply = self.operations([valid, call])
                 self.assertFalse(reply["pending_confirmation"])
                 self.assertFalse(target.exists())
         duplicate = json.dumps(valid).replace('"tool":', '"tool": "unknown_tool", "tool":', 1)
-        for text in (duplicate, json.dumps(valid) + " extra", json.dumps([valid, 1])):
-            self.assertFalse(self.query(text)["pending_confirmation"])
+        for text in (duplicate, json.dumps(valid) + " extra", json.dumps([valid, 1]), json.dumps(valid)):
+            reply = self.query(text)
+            self.assertFalse(reply["pending_confirmation"])
+            self.assertIn("unavailable", reply["response"])
+        self.assertFalse(self.query("yes")["pending_confirmation"])
         self.assert_originals()
 
     def test_changed_target_and_replaced_preview_reject_old_approval(self):
@@ -380,8 +400,7 @@ class PolicyIntegration(unittest.TestCase):
         old = self.propose("delete_file", path=str(self.files[0]))
         new = self.propose("delete_file", path=str(self.files[1]))
         self.assertEqual(self.approve(old)[0], 409)
-        self.assertEqual(self.request("POST", "/query", {
-            "input": "no", "approval_id": new["approval_id"]})[0], 200)
+        self.assertEqual(self.request("POST", "/approval", self.decision_fields(new, "cancel"))[0], 200)
         self.assert_originals()
 
     def test_expired_approval_is_rejected_at_api_and_registry(self):
@@ -435,22 +454,17 @@ class PolicyIntegration(unittest.TestCase):
         self.assertEqual(sum(result.success for result in results), 1)
         self.assert_originals()
 
-    def test_manifest_dispatch_uses_real_handler_and_exact_file_preview(self):
-        # Select an actual manifest entry. No model response is supplied.
-        text = f'delete file "{self.files[0]}"'
-        self.agent._propose_manifest(["file_delete"], text)
-        self.assertEqual(self.agent.pending_confirmation["action"], "manifest")
+    def test_typed_delete_uses_exact_file_preview(self):
+        preview = self.propose("delete_file", path=str(self.files[0]))
+        self.assertTrue(preview["pending_confirmation"])
         self.assert_originals()
-        self.agent.run_once("yes")
-        self.assertEqual(self.agent.pending_confirmation["action"], "delete_file")
-        self.assert_originals()
-        self.agent.run_once("yes")
+        self.assertEqual(self.approve(preview)[0], 200)
         self.assertFalse(self.files[0].exists())
-        self.agent.run_once("undo")
-        self.agent.run_once("yes")
+        undo = self.propose("undo")
+        self.assertEqual(self.approve(undo)[0], 200)
         self.assert_originals()
 
-    def test_json_organize_uses_exact_move_plan_and_undo(self):
+    def test_typed_organize_uses_exact_move_plan_and_undo(self):
         preview = self.propose("organize_folder", folder=str(self.project), preview_only=False)
         self.assertTrue(preview["pending_confirmation"])
         self.assert_originals()
@@ -459,14 +473,14 @@ class PolicyIntegration(unittest.TestCase):
         self.assertEqual(self.approve(preview)[0], 200)
         self.assertTrue(late.is_file())
         self.assertTrue(all(not path.exists() for path in self.files))
-        undo = self.query("undo")
+        undo = self.propose("undo")
         self.assertEqual(self.approve(undo)[0], 200)
         self.assert_originals()
         self.assertEqual(late.read_bytes(), (ROOT_DIR / "desktop" / "README.md").read_bytes())
 
     def test_task_clear_keeps_rows_completed_after_preview(self):
         for path in self.files:
-            self.query(f"add task {path.name}")
+            self.assertEqual(self.approve(self.propose("add_task", title=path.name))[0], 200)
         tasks = self.agent._task_mgr.list_pending()
         self.assertEqual({task["title"] for task in tasks}, {path.name for path in self.files})
         first, second = tasks
@@ -480,7 +494,7 @@ class PolicyIntegration(unittest.TestCase):
     def test_attachment_is_data_even_when_query_contains_an_action(self):
         reply = self.query(f'delete file "{self.files[1]}"', attached_files=[str(self.files[0])])
         self.assertFalse(reply["pending_confirmation"])
-        self.assertIn(self.files[0].name, reply["response"])
+        self.assertIn("unavailable", reply["response"])
         self.assert_originals()
 
     def test_concurrent_stop_and_status_before_real_request_dispatch(self):
@@ -517,6 +531,67 @@ class PolicyIntegration(unittest.TestCase):
         self.assertTrue(self.client.status()["has_preview"])
         self.assertEqual(self.approve(first)[0], 409)
         self.assert_originals()
+
+    def test_batch_delete_and_exact_recovery(self):
+        preview = self.propose("delete_files", paths=[str(path) for path in self.files])
+        self.assertTrue(preview["pending_confirmation"])
+        self.assert_originals()
+        self.assertEqual(self.approve(preview)[0], 200)
+        self.assertTrue(all(not path.exists() for path in self.files))
+        undo = self.propose("undo")
+        self.assertEqual(self.approve(undo)[0], 200)
+        self.assert_originals()
+
+    def test_clear_all_tasks_preserves_later_rows(self):
+        for path in self.files:
+            self.assertEqual(self.approve(self.propose("add_task", title=path.name))[0], 200)
+        preview = self.propose("clear_all_tasks")
+        late = self.agent._task_mgr.add((ROOT_DIR / "desktop" / "README.md").name)
+        self.assertEqual(self.approve(preview)[0], 200)
+        self.assertEqual([task["id"] for task in self.agent._task_mgr.list_all()], [late["id"]])
+
+    def test_dependency_validation_precedes_any_effect(self):
+        target = self.root / self.files[0].name
+        step = {"id": "copy", "depends_on": [], "tool": "copy_file",
+                "params": {"src": str(self.files[0]), "dst": str(target)}}
+        for dependencies in (["unknown"], ["copy", "copy"], ["later"]):
+            second = {"id": "later", "depends_on": dependencies, "tool": "delete_file",
+                      "params": {"path": str(self.files[1])}}
+            code, result = self.request("POST", "/operations", {"steps": [step, second]})
+            self.assertEqual(code, 200)
+            self.assertFalse(result["pending_confirmation"])
+            self.assertFalse(target.exists())
+            self.assert_originals()
+        second.update(depends_on=["copy"])
+        _, preview = self.request("POST", "/operations", {"steps": [step, second]})
+        self.assertTrue(preview["pending_confirmation"])
+        self.assertEqual(self.approve(preview)[0], 200)
+        self.assertEqual(target.read_bytes(), self.originals[self.files[0]])
+        self.assertFalse(self.files[1].exists())
+
+    def test_chat_cannot_approve_or_dispatch_json(self):
+        preview = self.propose("delete_file", path=str(self.files[0]))
+        code, _ = self.request("POST", "/query", {"input": "yes", **self.decision_fields(preview)})
+        self.assertEqual(code, 400)
+        response = self.query(json.dumps({"tool": "delete_file", "params": {"path": str(self.files[0])}}))
+        self.assertFalse(response["pending_confirmation"])
+        self.assertEqual(self.approve(preview)[0], 409)
+        self.assert_originals()
+
+    def test_stale_voice_submission_cannot_replace_preview(self):
+        old = self.client.status()["generation"]
+        preview = self.propose("delete_file", path=str(self.files[0]))
+        code, _ = self.request("POST", "/query", {"input": self.files[0].name,
+                                                  "expected_generation": old})
+        self.assertEqual(code, 409)
+        self.assertEqual(self.server.approval_id, preview["approval_id"])
+        self.assert_originals()
+
+    def test_wrong_preview_generation_cannot_approve(self):
+        preview = self.propose("delete_file", path=str(self.files[0]))
+        self.assertEqual(self.approve(preview, preview_generation=preview["generation"] + 1)[0], 409)
+        self.assert_originals()
+        self.assertEqual(self.approve(preview)[0], 200)
 
 
 class DesktopPolicyStatic(unittest.TestCase):

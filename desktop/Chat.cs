@@ -28,6 +28,7 @@ internal sealed class EmberChat
     string activeRequest;
     string approvalId;
     string approvalRequest;
+    long approvalGeneration;
     bool paused;
     System.Diagnostics.Process voiceProcess;
     long voiceGeneration;
@@ -114,11 +115,11 @@ internal sealed class EmberChat
         Find<TextBox>("Input").KeyDown += async (s,e) => {
             if (e.Key == Key.Enter) { e.Handled = true; await SendInput(); }
         };
-        Find<Button>("Memory").Click += async (s,e) => await Query("How much RAM is available?");
-        Find<Button>("Undo").Click += async (s,e) => await Query("undo");
+        Find<Button>("Memory").Click += async (s,e) => await Operation("Memory status", "ram_status", new Dictionary<string,object>());
+        Find<Button>("Undo").Click += async (s,e) => await SendRequest("Undo", "control", new Dictionary<string,object>{{"action","rollback"}});
         Find<Button>("Organize").Click += async (s,e) => {
             string path = PickFolder();
-            if (path != null) await Query("organize files by type in \"" + path + "\"");
+            if (path != null) await Operation("Organize " + path, "organize_folder", new Dictionary<string,object>{{"folder",path},{"preview_only",false}});
         };
         window.ContentRendered += (s,e) => Find<TextBox>("Input").Focus();
     }
@@ -171,7 +172,7 @@ internal sealed class EmberChat
         string message = input.Text.Trim();
         if (busy || voiceCapture || message.Length == 0) return;
         input.Clear();
-        await Query(message, approvalId);
+        await SendText(message);
     }
     static string FileIcon(string source) {
         string ext = Path.GetExtension(source).ToLowerInvariant();
@@ -187,7 +188,7 @@ internal sealed class EmberChat
             Padding=new Thickness(0), IsReadOnly=true, TextWrapping=TextWrapping.Wrap,
             FontFamily=new FontFamily(mono ? "Cascadia Mono, Consolas" : "Segoe UI Variable Text, Segoe UI") };
     }
-    void Bubble(string message, bool user, bool pending) {
+    void Bubble(string message, bool user, bool pending, int recordCount=0) {
         var color = BrushFor(user ? "Ink" : "Text");
         var panel = new StackPanel();
         panel.Children.Add(new TextBlock { Text=user ? "You" : "EmberOS", Foreground=color,
@@ -210,9 +211,21 @@ internal sealed class EmberChat
             var yes = new Button { Content="Confirm", Style=(Style)window.FindResource("Primary") };
             var no = new Button { Content="Cancel", Background=Brushes.Transparent };
             string preview = approvalId;
-            yes.Click += async (s,e) => { if (approvalId == preview) await Query("yes", preview); };
-            no.Click += async (s,e) => { if (approvalId == preview) await Query("no", preview); };
-            approval.Children.Add(yes); approval.Children.Add(no); panel.Children.Add(approval);
+            yes.Click += async (s,e) => { if (approvalId == preview) await Review("approve"); };
+            no.Click += async (s,e) => { if (approvalId == preview) await Review("cancel"); };
+            approval.Children.Add(yes); approval.Children.Add(no);
+            if (recordCount > 1) {
+                var records = new ComboBox { ItemsSource=Enumerable.Range(1,recordCount), SelectedIndex=0,
+                    MinWidth=56, Margin=new Thickness(8,0,4,0) };
+                System.Windows.Automation.AutomationProperties.SetName(records, "Recovery record number");
+                var select = new Button { Content="Select record" };
+                select.Click += async (s,e) => {
+                    if (approvalId == preview && records.SelectedItem is int)
+                        await Review("select", (int)records.SelectedItem);
+                };
+                approval.Children.Add(records); approval.Children.Add(select);
+            }
+            panel.Children.Add(approval);
         }
         var bubble = new Border { Child=panel, CornerRadius=new CornerRadius(18), Padding=new Thickness(16,12,16,12),
             Margin=user ? new Thickness(36,0,0,10) : new Thickness(0,0,30,10),
@@ -292,15 +305,13 @@ internal sealed class EmberChat
                         ClearApproval();
                     }
                 }
-                if (!Object.Equals(data["intent"], "silence")) {
-                    lastReply = (string)data["message"];
-                    Find<Button>("VoiceRead").IsEnabled = !voiceCapture;
-                    Find<Button>("VoiceDuplex").IsEnabled = !voiceCapture;
-                }
                 string draft = data["draft"] as string;
                 if (!String.IsNullOrEmpty(draft)) {
                     var input = Find<TextBox>("Input");
-                    if (String.IsNullOrWhiteSpace(input.Text)) {
+                    if (!busy && String.IsNullOrWhiteSpace(input.Text)) {
+                        await SendText(draft, Convert.ToInt64(data["observed_generation"]));
+                        return;
+                    } else if (String.IsNullOrWhiteSpace(input.Text)) {
                         input.Text = draft;
                         input.Focus();
                     } else {
@@ -535,13 +546,34 @@ internal sealed class EmberChat
                 button.IsEnabled = true;
         }
     }
-    async Task Query(string message, string preview=null) {
+    Task Operation(string label, string tool, Dictionary<string,object> parameters) {
+        return SendRequest(label, "operations", new Dictionary<string,object>{
+            {"steps", new[]{new {id="1", depends_on=new string[0], tool=tool, @params=parameters}}}});
+    }
+
+    Task Review(string decision, int? fileIndex=null) {
+        if (approvalId == null) return Task.FromResult(0);
+        var payload = new Dictionary<string,object>{{"decision",decision},{"approval_id",approvalId},
+            {"preview_request_id",approvalRequest},{"preview_generation",approvalGeneration}};
+        if (fileIndex.HasValue) payload["file_index"] = fileIndex.Value;
+        string label = decision == "approve" ? "Confirm" :
+            (decision == "select" ? "Select recovery record" : "Cancel preview");
+        return SendRequest(label, "approval", payload);
+    }
+
+    Task SendText(string message, long? generation=null) {
+        var payload = new Dictionary<string,object>{{"input",message}};
+        if (generation.HasValue) payload["expected_generation"] = generation.Value;
+        return SendRequest(message, "query", payload);
+    }
+
+    async Task SendRequest(string message, string endpoint, Dictionary<string,object> payload) {
         if (busy || voiceCapture) return;
         queryRevision++;
         voiceCanceledRequest=null;
         MuteVoice();
         lastReply=null;
-        ShowTranscript(null);
+        if (!payload.ContainsKey("expected_generation")) ShowTranscript(null);
         Find<Button>("VoiceRead").IsEnabled=false;
         Find<Button>("VoiceDuplex").IsEnabled=false;
         busy=true;
@@ -569,8 +601,9 @@ internal sealed class EmberChat
             AutoReverse=true, RepeatBehavior=RepeatBehavior.Forever });
         Bubble(message,true,false);
         try {
-            using (var body=new StringContent(json.Serialize(new { input=message, request_id=target, approval_id=preview }),Encoding.UTF8,"application/json"))
-            using (var response=await client.PostAsync("query",body)) {
+            payload["request_id"] = target;
+            using (var body=new StringContent(json.Serialize(payload),Encoding.UTF8,"application/json"))
+            using (var response=await client.PostAsync(endpoint,body)) {
                 if (!response.IsSuccessStatusCode) {
                     var failure=json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
                     throw new InvalidOperationException(Convert.ToString(failure["error"]));
@@ -583,10 +616,13 @@ internal sealed class EmberChat
                 bool canceledPreview = needsApproval && voiceCanceledRequest == target;
                 approvalId = needsApproval && !canceledPreview && data.TryGetValue("approval_id",out token) ? token as string : null;
                 approvalRequest = approvalId != null ? target : null;
+                approvalGeneration = Convert.ToInt64(data["generation"]);
                 lastReply=canceledPreview ? "Preview canceled." : (string)data["response"];
                 Find<Button>("VoiceRead").IsEnabled=!voiceCapture && !voiceSpeech;
                 Find<Button>("VoiceDuplex").IsEnabled=!voiceCapture && !voiceSpeech;
-                Bubble(lastReply,false,approvalId != null);
+                object count;
+                int recordCount = data.TryGetValue("record_count", out count) ? Convert.ToInt32(count) : 0;
+                Bubble(lastReply,false,approvalId != null,recordCount);
                 status.Text=Object.Equals(data["task_state"],"stopped") ? "Stopped" :
                     (approvalId != null ? "Approval required" : "Ready");
             }

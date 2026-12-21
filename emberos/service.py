@@ -3,14 +3,13 @@
 import json
 import logging
 import logging.handlers
-import re
 import sys
 import threading
 import time
 from uuid import uuid4
 from http.server import BaseHTTPRequestHandler
 from emberos.request_control import AgentServer
-from emberos.policy import APPROVAL_SECONDS, Approval, parse_json
+from emberos.policy import APPROVAL_SECONDS, Approval, parse_json, LOCAL_PRINCIPAL
 from pathlib import Path
 
 # Resolve root before anything else
@@ -49,17 +48,19 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
     def agent(self):
         return self.server.agent
 
-    def _exclusive(self, handler, ident=None, *, interruptible=True):
-        job = self.server.start_job(ident, interruptible=interruptible)
+    def _exclusive(self, handler, ident=None, *, interruptible=True,
+                   expected_generation=None, preview=None):
+        job = self.server.start_job(ident, interruptible=interruptible,
+                                    expected_generation=expected_generation, preview=preview)
         if job is None:
-            self._send_json(409, {"error": "A task is active or the task ID was already used."})
+            self._send_json(409, {"error": "A task is active, the preview expired, or the task identity changed."})
             return
         try:
             code, data = handler()
         except Exception:
             logger.exception("Task failed")
             self.agent.pending_confirmation = None
-            self.agent.pending_clarification = None
+
             self.server.approval_id = None
             code, data = 500, {"error": "Task failed."}
         code, data = self.server.finish_job(job, code, data)
@@ -121,6 +122,10 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/query":
             self._handle_query()
+        elif self.path == "/operations":
+            self._handle_operations()
+        elif self.path == "/approval":
+            self._handle_approval()
         elif self.path == "/restart":
             data = self._read_request() if self.headers.get("Content-Length", "0") != "0" else {}
             if data is not None:
@@ -152,6 +157,13 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/status":
             self._handle_status()
+        elif self.path == "/history":
+            if self.server.task_status()["busy"]:
+                self._send_json(409, {"error": "A task is active."})
+            else:
+                self._send_json(200, {"records": self.agent.conv_store.get_recent(self.agent.session_id, n=20)})
+        elif self.path == "/capabilities":
+            self._send_json(200, {"capabilities": self.agent.tools.list_tools()})
         elif self.path == "/task-status":
             self._send_json(200, self.server.task_status())
         elif self.path == "/health":
@@ -170,7 +182,7 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             data = parse_json(self.rfile.read(length).decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError()
-            for key in ("request_id", "approval_id"):
+            for key in ("request_id", "approval_id", "preview_request_id"):
                 ident = data.get(key)
                 if ident is not None and (not isinstance(ident, str) or not 1 <= len(ident) <= 80):
                     raise ValueError()
@@ -181,15 +193,19 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
 
     def _handle_query(self):
         data = self._read_request()
-        if data is not None:
-            if set(data) - {"input", "attached_files", "request_id", "approval_id"}:
-                self._send_json(400, {"error": "Unknown query field."})
-                return
-            self._exclusive(lambda: self._query(data), data.get("request_id"))
+        if data is None:
+            return
+        if set(data) - {"input", "attached_files", "request_id", "expected_generation"}:
+            self._send_json(400, {"error": "Unknown query field."})
+            return
+        generation = data.get("expected_generation")
+        if generation is not None and (type(generation) is not int or generation < 0):
+            self._send_json(400, {"error": "Invalid task generation."})
+            return
+        self._exclusive(lambda: self._query(data), data.get("request_id"),
+                        expected_generation=generation)
 
     def _query(self, data):
-        from emberos.agent import _CONFIRM_YES, _CONFIRM_NO
-
         user_input = data.get("input", "")
         attached_files = data.get("attached_files", [])
         if (not isinstance(user_input, str) or len(user_input) > 65536
@@ -197,69 +213,76 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                 or any(not isinstance(path, str) or not path or len(path) > 4096
                        for path in attached_files)):
             return 400, {"error": "Invalid input."}
-        if not user_input and not attached_files:
+        if not user_input.strip() and not attached_files:
             return 400, {"error": "Missing input."}
         if not self.agent:
-            return 503, {"error": "Agent not initialized"}
-
-        # Text tokens also support CLI clients that run one command at a time.
-        approval_id = data.get("approval_id")
-
-        def is_decision(text):
-            lower = text.lower().strip()
-            return (lower in _CONFIRM_YES or lower in _CONFIRM_NO
-                    or bool(re.fullmatch(r"undo file [0-9]+", lower)))
-
-        match = re.fullmatch(r"(.+?) ([0-9a-f]{32})", user_input.strip())
-        if match and is_decision(match[1]):
-            if approval_id is not None and approval_id != match[2]:
-                return 409, {"error": "Approval expired or missing. Request a new preview."}
-            user_input, approval_id = match.groups()
-        # A standalone file selection without a pending preview creates a new
-        # preview. A selection from a pending preview requires its token.
-        fresh_selection = (approval_id is None and self.server.approval_id is None
-                           and re.fullmatch(r"undo file [0-9]+", user_input.strip(), re.I))
-        if is_decision(user_input) and not fresh_selection:
-            if self.server.approval_id and time.monotonic() >= self.server.approval_deadline:
-                self.agent.pending_confirmation = None
-                self.server.approval_id = None
-            if (attached_files or not approval_id or approval_id != self.server.approval_id
-                    or time.monotonic() >= self.server.approval_deadline
-                    or not self.agent.pending_confirmation):
-                return 409, {"error": "Approval expired or missing. Request a new preview."}
-        else:
-            self.agent.pending_confirmation = None
-        self.server.approval_id = None
-        if self.agent.pending_confirmation:
-            self.agent.pending_clarification = None
-
+            return 503, {"error": "Agent not initialized."}
+        self._invalidate_preview()
         if self.agent.job_token.checkpoint():
-            return 200, {"response": "Stopped."}
-        if attached_files:
-            response = self.agent.analyze_attachments(attached_files, user_input)
-        else:
-            response = ("Stopped." if self.agent.job_token.checkpoint()
-                        else self.agent.run_once(user_input))
-        pending = bool(self.agent.pending_confirmation)
-        result = {"response": response, "pending_confirmation": pending}
+            return 200, {"response": "Stopped.", "pending_confirmation": False}
+        response = (self.agent.analyze_attachments(attached_files, user_input) if attached_files
+                    else self.agent.run_once(user_input))
+        return 200, self._result(response)
+
+    def _invalidate_preview(self):
+        self.server.approval_id = None
+        self.agent.pending_confirmation = None
+
+
+    def _handle_operations(self):
+        data = self._read_request()
+        if data is None:
+            return
+        if set(data) - {"steps", "request_id"} or "steps" not in data:
+            self._send_json(400, {"error": "Invalid operation fields."})
+            return
+        self._exclusive(lambda: self._operations(data), data.get("request_id"))
+
+    def _operations(self, data):
+        self._invalidate_preview()
+        return 200, self._result(self.agent.run_operations(data["steps"]))
+
+    def _handle_approval(self):
+        data = self._read_request()
+        if data is None:
+            return
+        required = {"decision", "approval_id", "preview_request_id", "preview_generation"}
+        if (set(data) - (required | {"request_id", "file_index"}) or not required <= set(data)
+                or not data["approval_id"] or not data["preview_request_id"]
+                or type(data["preview_generation"]) is not int or data["preview_generation"] < 1
+                or data["decision"] not in ("approve", "cancel", "select")
+                or (data["decision"] == "select") != ("file_index" in data)
+                or ("file_index" in data and (type(data["file_index"]) is not int
+                                             or data["file_index"] < 1))):
+            self._send_json(400, {"error": "Invalid approval fields."})
+            return
+        self._exclusive(lambda: self._approval(data), data.get("request_id"), preview=data)
+
+    def _approval(self, data):
+        # start_job checked the token and identity under the task lock.
+        self.server.approval_id = None
+        identity = (LOCAL_PRINCIPAL, data["preview_request_id"], data["preview_generation"])
+        response = self.agent.decide_preview(data["decision"], identity, data.get("file_index"))
+        return 200, self._result(response)
+
+    def _result(self, response):
+        pending = self.agent.pending_confirmation
+        result = {"response": response, "pending_confirmation": bool(pending)}
         if pending:
             self.server.approval_id = uuid4().hex
-            approval = self.agent.pending_confirmation.get("approval")
+            approval = pending.get("approval")
             self.server.approval_deadline = (approval.expires if isinstance(approval, Approval)
                                              else time.monotonic() + APPROVAL_SECONDS)
             result["approval_id"] = self.server.approval_id
-            if "approval_id" not in data:
-                result["response"] += (f"\nTo approve, enter yes {self.server.approval_id}"
-                                       f"\nTo cancel, enter no {self.server.approval_id}")
-                if self.agent.pending_confirmation.get("action") == "undo_last":
-                    result["response"] += f"\nTo select a file, enter undo file N {self.server.approval_id}"
-        return 200, result
+            if pending["action"] == "undo_last":
+                result["record_count"] = len(pending["params"]["ids"])
+        return result
 
     def _handle_restart(self):
         if not self.agent:
             return 503, {"error": "Agent not initialized"}
         self.agent.pending_confirmation = None
-        self.agent.pending_clarification = None
+
         self.server.approval_id = None
         self.agent.disconnect_runtime()
         try:
@@ -300,10 +323,10 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "Unknown control field."})
             return
         action = data.get("action")
-        if action in ("interrupt", "pause", "resume", "voice_pause", "voice_release",
+        if action in ("interrupt", "pause", "resume", "voice_pause",
                       "voice_keep", "discard_preview"):
             voice_id = data.get("voice_id")
-            if ((voice_id is not None or action in ("voice_pause", "voice_release", "voice_keep"))
+            if ((voice_id is not None or action in ("voice_pause", "voice_keep"))
                     and (not isinstance(voice_id, str) or not 1 <= len(voice_id) <= 80)):
                 self._send_json(400, {"error": "Invalid or missing voice ID."})
                 return
@@ -311,19 +334,22 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                                    voice_id):
                 status = {"interrupt": "Stop requested.", "pause": "Pause requested.",
                           "resume": "Resume requested.", "voice_pause": "Pause requested.",
-                          "voice_release": "Voice pause released.",
                           "voice_keep": "Task remains paused.",
                           "discard_preview": "Preview canceled."}
                 self._send_json(200, {"status": status[action]})
             else:
                 self._send_json(409, {"error": "No matching task or invalid task state."})
         elif action == "rollback":
+            if set(data) - {"action", "request_id"}:
+                self._send_json(400, {"error": "Invalid recovery fields."})
+                return
             self._exclusive(self._preview_undo, data.get("request_id"))
         else:
             self._send_json(400, {"error": "Unknown control."})
 
     def _preview_undo(self):
-        code, result = self._query({"input": "undo"})
+        code, result = self._operations({"steps": [
+            {"id": "1", "depends_on": [], "tool": "undo", "params": {}}]})
         result["detail"] = result.get("response", "")
         result["status"] = "confirmation required" if result.get("pending_confirmation") else "completed"
         return code, result

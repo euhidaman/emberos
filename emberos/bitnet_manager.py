@@ -282,20 +282,22 @@ class BitNetManager:
             release_process(process)
             self._proc = None
 
+    def require_available(self, purpose="text"):
+        """Check local pack and runtime availability without model startup."""
+        self._limits()
+        deadline = time.monotonic() + min(5, self.config.model_timeout_seconds)
+        discover_packs(self.config, lambda: self._wait_paused(deadline), purpose)
+
     def available(self, purpose="text"):
-        """Check pack availability without starting or hashing a model."""
         try:
-            self._limits()
-            deadline = time.monotonic() + min(5, self.config.model_timeout_seconds)
-            discover_packs(self.config,
-                           lambda: self._wait_paused(deadline), purpose)
+            self.require_available(purpose)
             return True
         except InterruptedError:
             raise
         except (ModelError, OSError):
             return False
 
-    def complete(self, messages, *, temperature=None, max_tokens=None, purpose="proposals"):
+    def complete(self, messages, *, temperature=None, max_tokens=None, purpose="proposals", deadline=None):
         self._limits()
         config = self.config
         limit = config.max_tokens if max_tokens is None else max_tokens
@@ -304,7 +306,8 @@ class BitNetManager:
         payload = completion_payload(messages,
                                      config.temperature if temperature is None else temperature,
                                      min(limit, config.max_tokens), config.context_size)
-        deadline = time.monotonic() + config.model_timeout_seconds
+        limit_deadline = time.monotonic() + config.model_timeout_seconds
+        deadline = min(limit_deadline, deadline) if deadline is not None else limit_deadline
         with self._request_lock(deadline):
             packs = discover_packs(config,
                                    lambda: self._wait_paused(deadline), purpose)

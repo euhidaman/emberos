@@ -665,10 +665,12 @@ def extract_archive(src: str, dst: str = None) -> str:
     return f"Extracted to: {out_dir}"
 
 
-def list_archive_contents(src: str) -> str:
+def list_archive_contents(src: str, *, strict=False) -> str:
     """List files inside a .zip or .tar archive without extracting."""
     p = Path(src)
     if not p.exists():
+        if strict:
+            raise ValueError("The archive is unavailable.")
         return f"File not found: {src}"
     try:
         ext = p.suffix.lower()
@@ -680,6 +682,8 @@ def list_archive_contents(src: str) -> str:
             with tarfile.open(str(p), mode) as tf:
                 names = tf.getnames()
         else:
+            if strict:
+                raise ValueError("Unsupported archive format.")
             return f"Unsupported archive format: {ext}"
         total = len(names)
         shown = names[:100]
@@ -688,6 +692,8 @@ def list_archive_contents(src: str) -> str:
             lines.append(f"[... and {total - 100} more]")
         return "\n".join(lines)
     except Exception as e:
+        if strict:
+            raise ValueError("Cannot read the selected archive.") from e
         return f"Could not read archive: {e}"
 
 

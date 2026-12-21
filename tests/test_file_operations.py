@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from emberos import snapshot
 from emberos.agent import EmberAgent
+from emberos.config import Config
 from use_cases import archive_extract as archive
 from use_cases import file_ops
 
@@ -33,13 +34,17 @@ class FileOperations(unittest.TestCase):
         job = self.manager.new_job()
         second, second_dst = self.move("b", job)
         third, third_dst = self.move("c", job)
-        agent = EmberAgent.__new__(EmberAgent)
+        agent = EmberAgent(Config(memory_db_path=str(self.root / "memory.db"),
+                                  model_path=str(self.root / "absent.gguf"),
+                                  model_pack_dir=str(self.root / "packs")))
+        self.addCleanup(agent.stop)
         agent.snapshot_mgr = self.manager
         batch = self.manager.peek_last_batch()
         self.assertEqual(len(batch), 2)
         index = next(i for i, m in enumerate(batch, 1) if m["original_path"] == str(second))
-        agent._handle_undo(f"undo file {index}")
-        agent._check_confirmation("yes")
+        agent.run_operations([{"id": "recover", "depends_on": [], "tool": "undo",
+                               "params": {"job_id": job, "file_index": index}}])
+        agent.decide_preview("approve", agent.pending_confirmation["identity"])
         self.assertEqual(second.read_text(), "b")
         self.assertFalse(second_dst.exists())
         self.assertTrue(first_dst.exists() and third_dst.exists())

@@ -1,4 +1,4 @@
-"""Memory system for EmberOS-Windows: SQLite + ChromaDB + context window management."""
+"""Local SQLite records and bounded model context."""
 
 import json
 import logging
@@ -137,139 +137,45 @@ class VectorStore:
 
 
 class ContextWindowManager:
-    """Manages what gets sent to the LLM, summarizes old turns to prevent overflow."""
+    """Build bounded model context from intact local history records."""
 
-    def __init__(self, config):
-        self.max_context_tokens = getattr(config, "max_context_tokens", 3500)
-        # BitNet on this Windows build becomes unstable with larger prompts, so
-        # keep the effective prompt budget conservative even if the logical
-        # context window is larger.
-        self.prompt_token_budget = min(self.max_context_tokens, 220)
-        self.summarize_after_turns = getattr(config, "summarize_after_turns", 10)
-        self.turns_to_keep_verbatim = getattr(config, "turns_to_keep_verbatim", 6)
-        self.conv_store: Optional[ConversationStore] = None
-        self.vector_store: Optional[VectorStore] = None
-
-    def bind_stores(self, conv_store: ConversationStore, vector_store: Optional[VectorStore]):
+    def __init__(self, config, conv_store):
+        self.config = config
         self.conv_store = conv_store
-        self.vector_store = vector_store
 
-    @staticmethod
-    def _estimate_tokens(text: str) -> int:
-        word_estimate = int(len(text.split()) * 1.3)
-        char_estimate = (len(text) + 2) // 3
-        return max(word_estimate, char_estimate)
+    def get_messages_for_llm(self, session_id, system_prompt, request, output_tokens):
+        from emberos.model_http import completion_payload
+        from emberos.model_packs import ModelError
 
-    def get_messages_for_llm(self, session_id: str, system_prompt: str,
-                             new_user_message: str, llm_client) -> list[dict]:
-        recent = self.conv_store.get_recent(session_id, n=50)
+        config = self.config
+        if (type(config.max_context_tokens) is not int or config.max_context_tokens <= 0
+                or type(config.turns_to_keep_verbatim) is not int
+                or config.turns_to_keep_verbatim < 0):
+            raise ModelError("Invalid local context limit.")
+        context = min(config.context_size, config.max_context_tokens + output_tokens)
+        count = self.conv_store.get_session_count(session_id)
+        history = self.conv_store.get_recent(
+            session_id, n=min(12, config.turns_to_keep_verbatim * 2))
+        system = {"role": "system", "content": system_prompt}
+        if isinstance(request, str):
+            request = {"request": request}
 
-        # Split into verbatim (last N turns) and older
-        verbatim = recent[-self.turns_to_keep_verbatim:]
-        older = recent[:-self.turns_to_keep_verbatim] if len(recent) > self.turns_to_keep_verbatim else []
+        def messages(records):
+            data = {"history": records, "history_complete": len(records) == count,
+                    "latest": request}
+            return [system, {"role": "user", "content": json.dumps(
+                data, ensure_ascii=False, separators=(",", ":"))}]
 
-        # Build verbatim messages
-        verbatim_msgs = []
-        for row in verbatim:
-            role = row["role"]
-            if role == "tool_result":
-                role = "user"
-            if role not in ("user", "assistant", "system"):
-                role = "user"
-            verbatim_msgs.append({"role": role, "content": row["content"]})
-
-        # Calculate token budget
-        system_tokens = self._estimate_tokens(system_prompt)
-        new_msg_tokens = self._estimate_tokens(new_user_message)
-        verbatim_tokens = sum(self._estimate_tokens(m["content"]) for m in verbatim_msgs)
-        used = system_tokens + new_msg_tokens + verbatim_tokens
-        remaining = self.prompt_token_budget - used
-
-        # For the local BitNet backend, dropping history is more reliable than
-        # summarizing, because a summary request can be large enough to crash it.
-        if remaining < 0:
-            while verbatim_msgs and self._estimate_tokens(system_prompt) + new_msg_tokens + sum(
-                self._estimate_tokens(m["content"]) for m in verbatim_msgs
-            ) > self.prompt_token_budget:
-                verbatim_msgs.pop(0)
-            older_msgs = []
-        else:
-            # Add older turns going backwards until budget is exhausted
-            older_msgs = []
-            for row in reversed(older):
-                row_tokens = self._estimate_tokens(row["content"])
-                if row_tokens > remaining:
-                    break
-                role = row["role"]
-                if role not in ("user", "assistant", "system"):
-                    role = "user"
-                older_msgs.insert(0, {"role": role, "content": row["content"]})
-                remaining -= row_tokens
-
-        # Assemble final messages: system → older → verbatim → new user message
-        messages = [{"role": "system", "content": system_prompt}]
-        messages.extend(older_msgs)
-        messages.extend(verbatim_msgs)
-        messages.append({"role": "user", "content": new_user_message})
-        return messages
-
-    def summarize_old_turns(self, session_id: str, turns: list[dict], llm_client) -> str:
-        transcript_lines = []
-        for t in turns:
-            transcript_lines.append(f"{t['role']}: {t['content']}")
-        transcript = "\n".join(transcript_lines)
-
-        prompt = (
-            "Summarize the following conversation history into a dense, factual paragraph "
-            "that preserves all key decisions, facts, file paths, tool results, and user "
-            "preferences mentioned. This summary will replace the original turns in context. "
-            "Be concise but lose nothing important.\n\n"
-            + transcript
-        )
-
-        try:
-            summary_text = llm_client.chat([
-                {"role": "system", "content": "You are a helpful summarizer."},
-                {"role": "user", "content": prompt},
-            ])
-        except Exception:
-            logger.warning("The local summary request failed. Keep the original turns.")
-            raise
-
-        tagged = "[CONVERSATION SUMMARY] " + summary_text
-        row_ids = [t["id"] for t in turns if "id" in t]
-
-        # Store summary row
-        new_id = self.conv_store.add(
-            session_id, "system", tagged, is_summary=True,
-        )
-
-        # Clean up old rows from SQLite
-        self.conv_store.mark_as_summarized(row_ids)
-
-        # Update vector store
-        if self.vector_store:
-            self.vector_store.delete([str(rid) for rid in row_ids])
-            ts = datetime.now(timezone.utc).isoformat()
-            self.vector_store.add(
-                str(new_id), summary_text,
-                {"session_id": session_id, "role": "system", "timestamp": ts},
-            )
-
-        return tagged
-
-    def maybe_trigger_summarization(self, session_id: str, llm_client):
-        try:
-            count = self.conv_store.get_session_count(session_id)
-            if count > self.summarize_after_turns and count % self.summarize_after_turns == 0:
-                recent = self.conv_store.get_recent(session_id, n=count)
-                older = recent[:-self.turns_to_keep_verbatim] if len(recent) > self.turns_to_keep_verbatim else []
-                if older:
-                    older_tokens = sum(self._estimate_tokens(r["content"]) for r in older)
-                    if older_tokens > self.max_context_tokens * 0.5:
-                        half = len(older) // 2
-                        to_summarize = older[:half]
-                        if to_summarize:
-                            self.summarize_old_turns(session_id, to_summarize, llm_client)
-        except Exception:
-            logger.exception("Background summarization failed")
+        completion_payload(messages([]), 0, output_tokens, context)
+        prior = []
+        for row in reversed(history):
+            record = {"history_role": row["role"], "data": row["content"]}
+            if row["context_snapshot"]:
+                record["context"] = row["context_snapshot"]
+            candidate = [record, *prior]
+            try:
+                completion_payload(messages(candidate), 0, output_tokens, context)
+            except ModelError:
+                break
+            prior = candidate
+        return messages(prior)

@@ -2,10 +2,16 @@
 
 import ctypes
 import logging
+import os
+import platform
 import subprocess
+import sys
 from datetime import datetime, timezone
 
-import psutil
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 logger = logging.getLogger("emberos.use_cases.system_queries")
 
@@ -13,7 +19,6 @@ logger = logging.getLogger("emberos.use_cases.system_queries")
 def get_disk_usage() -> str:
     lines = ["Drive    Size   Used   Free   Use%"]
     lines.append("-" * 42)
-    main_free = ""
     for part in psutil.disk_partitions(all=False):
         try:
             usage = psutil.disk_usage(part.mountpoint)
@@ -30,18 +35,27 @@ def get_disk_usage() -> str:
 
         drive = part.mountpoint
         lines.append(f"{drive:<9}{_fmt(total):>5}  {_fmt(used):>5}  {_fmt(free):>5}   {usage.percent:.0f}%")
-        if drive.upper().startswith("C"):
-            main_free = f"\nYour main drive (C:) has {free:.0f}GB available."
-    return "\n".join(lines) + main_free
+    return "\n".join(lines)
 
 
 def get_ram_status() -> str:
-    vm = psutil.virtual_memory()
-    total = vm.total / (1024 ** 3)
-    used = vm.used / (1024 ** 3)
-    avail = vm.available / (1024 ** 3)
-    return (f"RAM: {used:.1f}GB used of {total:.1f}GB total ({vm.percent}% used). "
-            f"{avail:.1f}GB available.")
+    if psutil is not None:
+        memory = psutil.virtual_memory()
+        total, available = memory.total, memory.available
+    elif sys.platform.startswith("linux"):
+        values = {}
+        with open("/proc/meminfo", encoding="ascii") as stream:
+            for line in stream:
+                key, _, value = line.partition(":")
+                if key in {"MemTotal", "MemAvailable"}:
+                    values[key] = int(value.split()[0]) * 1024
+        if set(values) != {"MemTotal", "MemAvailable"}:
+            raise OSError("RAM status is unavailable.")
+        total, available = values["MemTotal"], values["MemAvailable"]
+    else:
+        raise ImportError("RAM status requires the local psutil package.")
+    gib = 1024 ** 3
+    return f"RAM: {total / gib:.2f} GiB total, {available / gib:.2f} GiB available."
 
 
 def get_running_processes(filter_name: str = None) -> str:
@@ -69,29 +83,39 @@ def get_running_processes(filter_name: str = None) -> str:
 
 
 def get_system_uptime() -> str:
-    boot = datetime.fromtimestamp(psutil.boot_time(), tz=timezone.utc)
-    delta = datetime.now(timezone.utc) - boot
-    days = delta.days
-    hours = delta.seconds // 3600
-    minutes = (delta.seconds % 3600) // 60
+    if psutil is not None:
+        boot = datetime.fromtimestamp(psutil.boot_time(), tz=timezone.utc)
+        seconds = int((datetime.now(timezone.utc) - boot).total_seconds())
+    elif sys.platform.startswith("linux"):
+        with open("/proc/uptime", encoding="ascii") as stream:
+            seconds = int(float(stream.read().split()[0]))
+    else:
+        raise ImportError("System uptime requires the local psutil package.")
+    days, remainder = divmod(seconds, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes = remainder // 60
     return f"System uptime: {days}d {hours}h {minutes}m"
 
 
 def get_cpu_info() -> str:
-    cpu_name = "Unknown"
-    try:
-        result = subprocess.run(
-            ["wmic", "cpu", "get", "name"],
-            capture_output=True, text=True, timeout=10,
-        )
-        for line in result.stdout.strip().splitlines():
-            line = line.strip()
-            if line and line.lower() != "name":
-                cpu_name = line
-                break
-    except Exception:
-        pass
+    cpu_name = platform.processor() or platform.machine()
+    if os.name == "nt":
+        try:
+            result = subprocess.run(
+                ["wmic", "cpu", "get", "name"],
+                capture_output=True, text=True, timeout=10,
+            )
+            for line in result.stdout.strip().splitlines():
+                line = line.strip()
+                if line and line.lower() != "name":
+                    cpu_name = line
+                    break
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
+    if psutil is None:
+        from emberos.config import available_cpus
+        return f"CPU: {cpu_name}. Allowed logical CPUs: {available_cpus()}."
     freq = psutil.cpu_freq()
     per_cpu = psutil.cpu_percent(interval=1, percpu=True)
     cores = psutil.cpu_count(logical=False) or "?"
@@ -108,7 +132,7 @@ def get_cpu_info() -> str:
     return "\n".join(lines)
 
 
-def check_cpu_temperature() -> str:
+def check_cpu_temperature(*, strict=False) -> str:
     try:
         temps = psutil.sensors_temperatures()
         if temps:
@@ -121,6 +145,8 @@ def check_cpu_temperature() -> str:
                 return "\n".join(lines)
     except (AttributeError, Exception):
         pass
+    if strict:
+        raise OSError("CPU temperature monitoring is unavailable.")
     return ("CPU temperature monitoring is not available on this system. "
             "Use HWMonitor or HWiNFO for temperature readings.")
 
@@ -144,53 +170,64 @@ def get_battery_status() -> str:
     return f"Battery: {percent:.0f}% — {status}"
 
 
-def lock_screen() -> str:
+def lock_screen(*, strict=False) -> str:
     try:
-        ctypes.windll.user32.LockWorkStation()
+        if not ctypes.windll.user32.LockWorkStation():
+            raise OSError("The OS refused to lock the screen.")
         return "Screen locked."
     except Exception as e:
+        if strict:
+            raise OSError("The OS could not lock the screen.") from e
         return f"Could not lock screen: {e}"
 
 
-def sleep_system() -> str:
+def sleep_system(*, strict=False) -> str:
     try:
         subprocess.Popen(
             ["rundll32.exe", "powrprof.dll,SetSuspendState", "0", "1", "0"]
         )
-        return "Putting system to sleep…"
+        return "Sleep requested."
     except Exception as e:
+        if strict:
+            raise OSError("The OS could not start the sleep request.") from e
         return f"Could not sleep: {e}"
 
 
-def shutdown_system(delay_seconds: int = 0) -> str:
+def shutdown_system(delay_seconds: int = 0, *, strict=False) -> str:
     try:
         subprocess.run(
             ["shutdown", "/s", "/t", str(delay_seconds)],
-            check=True, capture_output=True,
+            check=True, capture_output=True, timeout=10,
         )
         msg = "Shutting down now." if delay_seconds == 0 else f"Shutdown scheduled in {delay_seconds}s."
         return msg
     except Exception as e:
+        if strict:
+            raise OSError("The shutdown request failed.") from e
         return f"Shutdown failed: {e}"
 
 
-def restart_system(delay_seconds: int = 0) -> str:
+def restart_system(delay_seconds: int = 0, *, strict=False) -> str:
     try:
         subprocess.run(
             ["shutdown", "/r", "/t", str(delay_seconds)],
-            check=True, capture_output=True,
+            check=True, capture_output=True, timeout=10,
         )
         msg = "Restarting now." if delay_seconds == 0 else f"Restart scheduled in {delay_seconds}s."
         return msg
     except Exception as e:
+        if strict:
+            raise OSError("The restart request failed.") from e
         return f"Restart failed: {e}"
 
 
-def cancel_shutdown() -> str:
+def cancel_shutdown(*, strict=False) -> str:
     try:
-        subprocess.run(["shutdown", "/a"], check=True, capture_output=True)
+        subprocess.run(["shutdown", "/a"], check=True, capture_output=True, timeout=10)
         return "Scheduled shutdown/restart cancelled."
     except Exception as e:
+        if strict:
+            raise OSError("The shutdown cancellation failed.") from e
         return f"Cancel failed (no shutdown pending?): {e}"
 
 
@@ -263,7 +300,7 @@ def get_volume() -> str:
 # Brightness
 # ---------------------------------------------------------------------------
 
-def get_brightness() -> str:
+def get_brightness(*, strict=False) -> str:
     try:
         result = subprocess.run(
             ["powershell", "-Command",
@@ -275,10 +312,12 @@ def get_brightness() -> str:
             return f"Current brightness: {val}%"
     except Exception:
         pass
+    if strict:
+        raise OSError("The current display brightness is unavailable.")
     return "Could not read brightness (may not be supported on this display)."
 
 
-def set_brightness(level: int) -> str:
+def set_brightness(level: int, *, strict=False) -> str:
     level = max(0, min(100, int(level)))
     try:
         script = (
@@ -291,8 +330,12 @@ def set_brightness(level: int) -> str:
         )
         if result.returncode == 0:
             return f"Brightness set to {level}%."
+        if strict:
+            raise OSError("Brightness change failed.")
         return f"Brightness change failed: {result.stderr.strip()[:200]}"
     except Exception as e:
+        if strict:
+            raise OSError("Could not set brightness.") from e
         return f"Could not set brightness: {e}"
 
 
@@ -300,7 +343,7 @@ def set_brightness(level: int) -> str:
 # Dark / Light mode
 # ---------------------------------------------------------------------------
 
-def toggle_dark_mode() -> str:
+def toggle_dark_mode(*, strict=False) -> str:
     """Toggle Windows dark/light mode by flipping the registry key."""
     reg_path = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
     script = f"""
@@ -318,12 +361,16 @@ if ($new -eq 0) {{ 'dark' }} else {{ 'light' }}
         mode = result.stdout.strip()
         if mode in ("dark", "light"):
             return f"Switched to {mode} mode."
+        if strict:
+            raise OSError("Dark mode toggle may have failed.")
         return f"Dark mode toggle may have failed: {result.stderr.strip()[:200]}"
     except Exception as e:
+        if strict:
+            raise OSError("Could not toggle dark mode.") from e
         return f"Could not toggle dark mode: {e}"
 
 
-def set_dark_mode(enable: bool) -> str:
+def set_dark_mode(enable: bool, *, strict=False) -> str:
     """Explicitly enable or disable dark mode."""
     val = 0 if enable else 1
     reg_path = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
@@ -339,8 +386,12 @@ Set-ItemProperty -Path '{reg_path}' -Name SystemUsesLightTheme -Value {val}
         mode = "dark" if enable else "light"
         if result.returncode == 0:
             return f"{mode.capitalize()} mode enabled."
+        if strict:
+            raise OSError("Mode change failed.")
         return f"Mode change failed: {result.stderr.strip()[:200]}"
     except Exception as e:
+        if strict:
+            raise OSError("Could not set mode.") from e
         return f"Could not set mode: {e}"
 
 

@@ -1,6 +1,9 @@
 """Tool registry and built-in tools for EmberOS-Windows."""
 
 import inspect
+import importlib.util
+import shutil
+import sys
 from uuid import uuid4
 import logging
 import os
@@ -12,7 +15,7 @@ from typing import Any, Callable, Optional
 from emberos.config import ROOT_DIR
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, PolicyError,
                             authorize, normalize_arguments, path_observation,
-                            validate_value, OUTPUT_KEYS, DENIED, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY)
+                            validate_value, OUTPUT_KEYS, DENIED, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY, ROOT_KEYS, PATH_KEYS, PATH_LIST_KEYS, ARGUMENT_LIMITS, UNREVIEWED_METRICS, REQUEST_ONLY)
 
 
 logger = logging.getLogger("emberos.tools")
@@ -46,46 +49,89 @@ class ToolDef:
     description: str
     parameters: dict
     func: Callable
+    group: str
 
 
 class ToolRegistry:
     """Central registry of callable tools."""
 
-    def __init__(self, task_manager=None):
+    def __init__(self, task_manager=None, notes_manager=None):
         self.task_manager = task_manager
+        self.notes_manager = notes_manager
         self._tools: dict[str, ToolDef] = {}
         self._register_builtins()
 
-    def register(self, name: str, description: str, parameters: dict, func: Callable) -> None:
+    def register(self, name: str, description: str, parameters: dict, func: Callable, *, group: str) -> None:
         """Register a tool."""
         self._tools[name] = ToolDef(name=name, description=description,
-                                     parameters=parameters, func=func)
+                                     parameters=parameters, func=func, group=group)
 
     def get_tool(self, name: str) -> Optional[ToolDef]:
         return self._tools.get(name)
 
+    def _available(self, name):
+        if name not in READ_ONLY | LOCAL_EFFECTS | REVIEW_EFFECTS:
+            return False
+        if name in WINDOWS_ONLY and os.name != "nt":
+            return False
+        # These operations need a native permission or exact window identity
+        # that the current adapters cannot provide.
+        if name in {"focus_window", "minimize_all_windows", "get_active_window",
+                    "get_open_windows", "get_clipboard", "set_clipboard", "take_screenshot", "get_volume"}:
+            return False
+        if name in {"launch_app", "list_apps", "open_file", "search_web"} or name in WINDOWS_ONLY:
+            from use_cases.app_launcher import desktop_available, installed_apps
+            if not desktop_available():
+                return False
+            if name in {"launch_app", "list_apps"}:
+                return bool(installed_apps())
+            if name == "open_file" and os.name != "nt":
+                return shutil.which("open" if sys.platform == "darwin" else "xdg-open") is not None
+        if name in {"disk_usage", "running_processes", "cpu_temperature", "battery_status"}:
+            return importlib.util.find_spec("psutil") is not None
+        if name in {"ram_status", "system_uptime"} and not sys.platform.startswith("linux"):
+            return importlib.util.find_spec("psutil") is not None
+        if name in {"extract_audio", "extract_video_clip"}:
+            return shutil.which("ffmpeg") is not None
+        if name in {"resize_image", "convert_image", "rotate_image", "get_image_info"}:
+            return importlib.util.find_spec("PIL") is not None
+        if name in {"note_save", "note_query"}:
+            return self.notes_manager is not None
+        return True
+
     def list_tools(self) -> list[dict]:
-        """Return tool schemas for LLM consumption."""
-        return [
-            {
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.parameters,
-            }
-            for t in self._tools.values()
-            if t.name in READ_ONLY | LOCAL_EFFECTS | REVIEW_EFFECTS
-            and (os.name == "nt" or t.name not in WINDOWS_ONLY)
-        ]
+        """Derive schemas and policy effects from the live registrations."""
+        result = []
+        for tool in self._tools.values():
+            if not self._available(tool.name):
+                continue
+            signature = inspect.signature(tool.func)
+            params = {}
+            for key, schema in tool.parameters.items():
+                default = signature.parameters[key].default
+                params[key] = {**schema, "required": default is inspect.Parameter.empty}
+                if ROOT_KEYS.get(tool.name) == key:
+                    params[key]["required"] = True
+                elif default is not inspect.Parameter.empty:
+                    params[key]["default"] = default
+                if key in PATH_KEYS or key in PATH_LIST_KEYS:
+                    params[key]["constraint"] = "Absolute local path; no redirected paths."
+                if key in ARGUMENT_LIMITS:
+                    params[key]["min"], params[key]["max"] = ARGUMENT_LIMITS[key]
+            result.append({"name": tool.name, "group": tool.group,
+                           "description": tool.description, "parameters": params,
+                           "effect": "read" if tool.name in READ_ONLY else "effect",
+                           "approval_required": tool.name not in UNREVIEWED_METRICS,
+                           "request_only": tool.name in REQUEST_ONLY})
+        return result
 
     def prepare(self, name, params, source="proposal"):
         """Validate the full argument set and resolve the tool's exact targets."""
         tool = self._tools.get(name) if isinstance(name, str) else None
-        if tool is None or name in DENIED:
+        if tool is None or name in DENIED or name not in READ_ONLY | LOCAL_EFFECTS | REVIEW_EFFECTS:
             raise PolicyError("Unknown or prohibited tool.")
-        if name in WINDOWS_ONLY and os.name != "nt":
-            raise PolicyError("This native capability is unavailable on this platform.")
-        if name == "take_screenshot" and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
-            raise PolicyError("Screenshot access requires the native compositor permission adapter.")
+        if not self._available(name):
+            raise PolicyError("This capability is unavailable on this platform or requires a native permission adapter.")
         if not isinstance(params, dict) or set(params) - set(tool.parameters):
             raise PolicyError("Invalid tool arguments.")
         signature = inspect.signature(tool.func)
@@ -136,7 +182,13 @@ class ToolRegistry:
         observation = path_observation(paths_to_check)
         if name in ("complete_task", "remove_task"):
             manager = self.task_manager() if self.task_manager else _get_task_manager()
-            observation = digest(manager.select_ids([args["task_id"]]))
+            records = manager.select_ids([args["task_id"]])
+            if len(records) != 1 or (name == "complete_task" and records[0]["completed"]):
+                raise PolicyError("The requested task is unavailable.")
+            observation = digest(records)
+        if name == "launch_app":
+            from use_cases.app_launcher import resolve_app
+            observation = digest(resolve_app(args["app_id"]).observation())
         decision = authorize(*identity, name, args, target, observation)
         return args, observation, decision
 
@@ -146,6 +198,8 @@ class ToolRegistry:
         identity = identity or (LOCAL_PRINCIPAL, uuid4().hex, 0)
         journal_job_id = journal_job_id or uuid4().hex
         try:
+            if cancelled():
+                return ToolResult(False, error="Stopped.")
             args, observation, decision = self.decision(name, params, identity, source)
             plan = {"tool": name, "params": args}
             if decision == "deny":
@@ -155,13 +209,34 @@ class ToolRegistry:
                     return ToolResult(False, error="The action requires an exact approval.")
             if cancelled():
                 return ToolResult(False, error="Stopped.")
+            if self.decision(name, args, identity, source)[1] != observation:
+                return ToolResult(False, error="The target changed.")
+            if name == "delete_files":
+                return ToolResult(False, error="Request an exact batch deletion preview.")
+            if name == "undo":
+                return ToolResult(False, error="Request an exact recovery preview.")
             if name == "organize_folder" and not args["preview_only"]:
                 return ToolResult(False, error="Request an exact file move preview.")
-            if name in ("remove_task", "clear_completed_tasks"):
+            if name in ("remove_task", "clear_completed_tasks", "clear_all_tasks"):
                 return ToolResult(False, error="Request an exact task removal preview.")
             if name in ("add_task", "list_tasks", "complete_task"):
                 manager = self.task_manager() if self.task_manager else _get_task_manager()
-                output = _run_task_tool(manager, name, args)
+                if name == "complete_task":
+                    records = manager.select_ids([args["task_id"]])
+                    if len(records) != 1 or digest(records) != observation:
+                        return ToolResult(False, error="The task changed.")
+                    output = _complete_task(manager, args["task_id"], expected=records[0])
+                else:
+                    output = _run_task_tool(manager, name, args)
+            elif name == "read_file":
+                from use_cases.file_analysis import read_document_text
+                output = read_document_text(args["path"], 16000, expected=observation)
+            elif name == "launch_app":
+                from use_cases.app_launcher import launch_app, resolve_app
+                app = resolve_app(args["app_id"])
+                if digest(app.observation()) != observation:
+                    return ToolResult(False, error="The application changed.")
+                output = launch_app(args["app_id"], expected=app.observation())
             elif name in ("move_file", "rename_file", "delete_file", "copy_file"):
                 from use_cases import file_ops
                 from emberos.snapshot import SnapshotManager
@@ -197,6 +272,10 @@ class ToolRegistry:
                     source_check=lambda: path_observation(inputs) == input_observation)
             else:
                 output = self._tools[name].func(**args)
+            if isinstance(output, dict) and output.get("error"):
+                return ToolResult(False, error=str(output["error"]))
+            if name in READ_ONLY and self.decision(name, args, identity, source)[1] != observation:
+                return ToolResult(False, error="The observed target changed.")
             return ToolResult(True, output)
         except ImportError as exc:
             return ToolResult(False, error=f"The optional local dependency is unavailable. {exc}")
@@ -206,40 +285,19 @@ class ToolRegistry:
             logger.exception("Tool failed")
             return ToolResult(False, error="The local tool failed.")
 
-    def execute_parallel(self, calls):
-        """Validate every proposal before dispatch. Preserve effect order."""
-        if not isinstance(calls, list) or not 1 <= len(calls) <= 8:
-            return [ToolResult(False, error="Invalid proposal list.")]
-        identity = (LOCAL_PRINCIPAL, uuid4().hex, 0)
-        try:
-            for call in calls:
-                if not isinstance(call, dict) or set(call) != {"tool", "params"}:
-                    raise PolicyError("Invalid proposal.")
-                if self.decision(call["tool"], call["params"], identity, "proposal")[2] != "allow":
-                    raise PolicyError("A proposal requires approval or is prohibited.")
-        except (PolicyError, ValueError, OSError, RuntimeError) as exc:
-            return [ToolResult(False, error=str(exc))]
-        results = []
-        job = uuid4().hex
-        for call in calls:
-            result = self.execute_tool(call["tool"], call["params"], identity=identity,
-                                       journal_job_id=job)
-            results.append(result)
-            if not result.success:
-                break
-        return results
-
     def _register_builtins(self) -> None:
         """Register all built-in tools."""
 
         self.register(
             name="read_file",
+            group='files',
             description="Read a file's content",
             parameters={"path": {"type": "string", "description": "File path to read"}},
             func=_tool_read_file,
         )
         self.register(
             name="write_file",
+            group='files',
             description="Write content to a file",
             parameters={
                 "path": {"type": "string", "description": "File path to write"},
@@ -249,54 +307,64 @@ class ToolRegistry:
         )
         self.register(
             name="list_dir",
-            description="List directory contents",
-            parameters={"path": {"type": "string", "description": "Directory path"}},
+            group='files',
+            description="List accessible entries with exact local paths",
+            parameters={"path": {"type": "string", "description": "Directory path"},
+                        "limit": {"type": "integer", "description": "Maximum entries"}},
             func=_tool_list_dir,
         )
         self.register(
             name="get_clipboard",
+            group='apps',
             description="Read the current clipboard text",
             parameters={},
             func=_tool_get_clipboard,
         )
         self.register(
             name="set_clipboard",
+            group='apps',
             description="Write text to the clipboard",
             parameters={"text": {"type": "string", "description": "Text to copy"}},
             func=_tool_set_clipboard,
         )
         self.register(
             name="open_file",
+            group='apps',
             description="Open a file with its default application",
             parameters={"path": {"type": "string", "description": "File path to open"}},
             func=_tool_open_file,
         )
         self.register(
             name="search_web",
+            group='apps',
             description="Open a URL in the default browser",
             parameters={"url": {"type": "string", "description": "URL to open"}},
             func=_tool_search_web,
         )
         self.register(
             name="get_active_window",
+            group='apps',
             description="Get the title of the currently active window",
             parameters={},
             func=_tool_get_active_window,
         )
         self.register(
             name="close_window",
+            group='apps',
             description="Close a window by its title",
             parameters={"title": {"type": "string", "description": "Window title to close"}},
             func=_tool_close_window,
         )
         self.register(
             name="get_system_info",
+            group='system',
             description="Return hardware profile information",
             parameters={},
             func=_tool_get_system_info,
         )
         self.register(
             name="kill_process",
+            group='system',
             description="Kill a process by name or PID",
             parameters={
                 "target": {"type": "string", "description": "Process name or PID"},
@@ -307,10 +375,11 @@ class ToolRegistry:
         # ── File operation tools ──────────────────────────────────
         self.register(
             name="find_files",
+            group='files',
             description="Find files by name or type with optional date filter",
             parameters={
                 "query": {"type": "string", "description": "File name substring to match"},
-                "search_root": {"type": "string", "description": "Directory to search (default: home)"},
+                "search_root": {"type": "string", "description": "Absolute local directory to search"},
                 "file_type": {"type": "string", "description": "Type filter: pdf, image, document, code, video, audio, archive, spreadsheet"},
                 "modified_within_days": {"type": "integer", "description": "Only files modified within N days"},
             },
@@ -318,6 +387,7 @@ class ToolRegistry:
         )
         self.register(
             name="organize_folder",
+            group='files',
             description="Organize a folder by file type into subfolders (PDFs, Images, Documents, etc.)",
             parameters={
                 "folder": {"type": "string", "description": "Folder path to organize"},
@@ -327,7 +397,8 @@ class ToolRegistry:
         )
         self.register(
             name="move_file",
-            description="Move a file or directory to a new location",
+            group='files',
+            description="Move a regular file to a new location",
             parameters={
                 "src": {"type": "string", "description": "Source path"},
                 "dst": {"type": "string", "description": "Destination path"},
@@ -336,6 +407,7 @@ class ToolRegistry:
         )
         self.register(
             name="copy_file",
+            group='files',
             description="Copy a file or directory to a new location",
             parameters={
                 "src": {"type": "string", "description": "Source path"},
@@ -345,7 +417,8 @@ class ToolRegistry:
         )
         self.register(
             name="rename_file",
-            description="Rename a file or directory",
+            group='files',
+            description="Rename a regular file",
             parameters={
                 "path": {"type": "string", "description": "Path to rename"},
                 "new_name": {"type": "string", "description": "New name (not full path)"},
@@ -354,7 +427,8 @@ class ToolRegistry:
         )
         self.register(
             name="delete_file",
-            description="Delete a file or directory (snapshot backup created first)",
+            group='files',
+            description="Delete a regular file with recovery",
             parameters={
                 "path": {"type": "string", "description": "Path to delete"},
             },
@@ -362,6 +436,7 @@ class ToolRegistry:
         )
         self.register(
             name="get_file_info",
+            group='files',
             description="Get file details: size, type, permissions, modification time",
             parameters={
                 "path": {"type": "string", "description": "File or folder path"},
@@ -370,6 +445,7 @@ class ToolRegistry:
         )
         self.register(
             name="create_directory",
+            group='files',
             description="Create a new directory including parents",
             parameters={
                 "path": {"type": "string", "description": "Directory path to create"},
@@ -380,18 +456,21 @@ class ToolRegistry:
         # ── System query tools ────────────────────────────────────
         self.register(
             name="disk_usage",
+            group='system',
             description="Get disk usage for all drives (size, used, free)",
             parameters={},
             func=_tool_disk_usage,
         )
         self.register(
             name="ram_status",
+            group='system',
             description="Get current RAM usage and available memory",
             parameters={},
             func=_tool_ram_status,
         )
         self.register(
             name="running_processes",
+            group='system',
             description="List running processes, optionally filtered by name",
             parameters={
                 "filter_name": {"type": "string", "description": "Optional process name filter"},
@@ -400,18 +479,21 @@ class ToolRegistry:
         )
         self.register(
             name="system_uptime",
+            group='system',
             description="Get how long the system has been running",
             parameters={},
             func=_tool_system_uptime,
         )
         self.register(
             name="cpu_info",
+            group='system',
             description="Get CPU name, cores, frequency, and current usage",
             parameters={},
             func=_tool_cpu_info,
         )
         self.register(
             name="cpu_temperature",
+            group='system',
             description="Get CPU temperature if available",
             parameters={},
             func=_tool_cpu_temperature,
@@ -420,33 +502,18 @@ class ToolRegistry:
         # ── App launcher ──────────────────────────────────────────
         self.register(
             name="launch_app",
-            description="Launch an application by name (calculator, browser, vscode, terminal, etc.)",
+            group='apps',
+            description="Launch an installed application by its exact ID from list_apps",
             parameters={
-                "app_name": {"type": "string", "description": "Application name or alias"},
+                "app_id": {"type": "string", "description": "Installed application ID"},
             },
             func=_tool_launch_app,
         )
 
         # ── Document analysis tools ───────────────────────────────
         self.register(
-            name="summarize_file",
-            description="Read and summarize any supported file (PDF, DOCX, XLSX, PPTX, TXT, CSV, etc.)",
-            parameters={
-                "path": {"type": "string", "description": "File path to summarize"},
-            },
-            func=_tool_summarize_file,
-        )
-        self.register(
-            name="analyze_files",
-            description="Analyze one or more attached files and answer a question about them",
-            parameters={
-                "file_paths": {"type": "array", "description": "List of file paths"},
-                "user_message": {"type": "string", "description": "Question or task about the files"},
-            },
-            func=_tool_analyze_files,
-        )
-        self.register(
             name="grep_file",
+            group='documents',
             description="Search for a regex pattern inside a text file and return matching lines with context",
             parameters={
                 "path": {"type": "string", "description": "File to search"},
@@ -458,6 +525,7 @@ class ToolRegistry:
         )
         self.register(
             name="grep_folder",
+            group='documents',
             description="Search for a text pattern or regex inside all readable files in a folder (PDFs, DOCX, TXT, etc.)",
             parameters={
                 "folder": {"type": "string", "description": "Folder path to search in"},
@@ -469,6 +537,7 @@ class ToolRegistry:
         )
         self.register(
             name="diff_files",
+            group='documents',
             description="Show a unified diff between two text files",
             parameters={
                 "path_a": {"type": "string", "description": "First file path"},
@@ -478,6 +547,7 @@ class ToolRegistry:
         )
         self.register(
             name="extract_patterns",
+            group='documents',
             description="Extract emails, URLs, phone numbers, dates, and IPs from a file",
             parameters={
                 "path": {"type": "string", "description": "File to extract patterns from"},
@@ -489,6 +559,7 @@ class ToolRegistry:
         # ── Archive tools ─────────────────────────────────────────
         self.register(
             name="compress_to_zip",
+            group='archives',
             description="Compress files or folders into a zip archive",
             parameters={
                 "sources": {"type": "array", "description": "List of file/folder paths to compress"},
@@ -498,6 +569,7 @@ class ToolRegistry:
         )
         self.register(
             name="extract_archive",
+            group='archives',
             description="Extract a zip or tar archive",
             parameters={
                 "src": {"type": "string", "description": "Archive file path"},
@@ -507,6 +579,7 @@ class ToolRegistry:
         )
         self.register(
             name="list_archive_contents",
+            group='archives',
             description="List files inside a zip or tar archive without extracting",
             parameters={
                 "src": {"type": "string", "description": "Archive file path"},
@@ -517,9 +590,10 @@ class ToolRegistry:
         # ── File discovery tools ──────────────────────────────────
         self.register(
             name="find_large_files",
+            group='discovery',
             description="Find files larger than a size threshold",
             parameters={
-                "root": {"type": "string", "description": "Directory to search (default: home)"},
+                "root": {"type": "string", "description": "Absolute local directory to search"},
                 "min_mb": {"type": "number", "description": "Minimum size in MB (default: 100)"},
                 "limit": {"type": "integer", "description": "Max results (default: 20)"},
             },
@@ -527,9 +601,10 @@ class ToolRegistry:
         )
         self.register(
             name="find_old_files",
+            group='discovery',
             description="Find files not modified for a long time",
             parameters={
-                "root": {"type": "string", "description": "Directory to search (default: home)"},
+                "root": {"type": "string", "description": "Absolute local directory to search"},
                 "older_than_days": {"type": "integer", "description": "Files not modified in N days (default: 365)"},
                 "limit": {"type": "integer", "description": "Max results (default: 20)"},
             },
@@ -537,9 +612,10 @@ class ToolRegistry:
         )
         self.register(
             name="find_duplicate_files",
+            group='discovery',
             description="Find duplicate files (same content) using MD5 hashing",
             parameters={
-                "root": {"type": "string", "description": "Directory to search (default: home)"},
+                "root": {"type": "string", "description": "Absolute local directory to search"},
                 "limit": {"type": "integer", "description": "Max duplicate groups to return (default: 50)"},
             },
             func=_tool_find_duplicate_files,
@@ -548,6 +624,7 @@ class ToolRegistry:
         # ── Media / image tools ───────────────────────────────────
         self.register(
             name="take_screenshot",
+            group='media',
             description="Capture a full-screen screenshot and save it",
             parameters={
                 "save_path": {"type": "string", "description": "Output file path (optional, defaults to Pictures/EmberOS Screenshots)"},
@@ -556,6 +633,7 @@ class ToolRegistry:
         )
         self.register(
             name="resize_image",
+            group='media',
             description="Resize an image to specified dimensions",
             parameters={
                 "src": {"type": "string", "description": "Source image path"},
@@ -567,6 +645,7 @@ class ToolRegistry:
         )
         self.register(
             name="convert_image",
+            group='media',
             description="Convert an image to a different format (PNG, JPEG, BMP, etc.)",
             parameters={
                 "src": {"type": "string", "description": "Source image path"},
@@ -577,6 +656,7 @@ class ToolRegistry:
         )
         self.register(
             name="rotate_image",
+            group='media',
             description="Rotate an image by a given number of degrees",
             parameters={
                 "src": {"type": "string", "description": "Source image path"},
@@ -587,6 +667,7 @@ class ToolRegistry:
         )
         self.register(
             name="get_image_info",
+            group='media',
             description="Get dimensions, mode, format, and size of an image",
             parameters={
                 "src": {"type": "string", "description": "Image file path"},
@@ -595,6 +676,7 @@ class ToolRegistry:
         )
         self.register(
             name="extract_audio",
+            group='media',
             description="Extract audio track from a video file (requires FFmpeg)",
             parameters={
                 "video_src": {"type": "string", "description": "Video file path"},
@@ -604,6 +686,7 @@ class ToolRegistry:
         )
         self.register(
             name="extract_video_clip",
+            group='media',
             description="Extract a time-range clip from a video file (requires FFmpeg)",
             parameters={
                 "src": {"type": "string", "description": "Video file path"},
@@ -617,24 +700,28 @@ class ToolRegistry:
         # ── System control tools ──────────────────────────────────
         self.register(
             name="battery_status",
+            group='power',
             description="Check battery percentage and charging state",
             parameters={},
             func=_tool_battery_status,
         )
         self.register(
             name="lock_screen",
+            group='power',
             description="Lock the Windows screen",
             parameters={},
             func=_tool_lock_screen,
         )
         self.register(
             name="sleep_system",
+            group='power',
             description="Put the computer to sleep",
             parameters={},
             func=_tool_sleep_system,
         )
         self.register(
             name="shutdown_system",
+            group='power',
             description="Shut down the computer",
             parameters={
                 "delay_seconds": {"type": "integer", "description": "Delay before shutdown in seconds (default: 0)"},
@@ -643,6 +730,7 @@ class ToolRegistry:
         )
         self.register(
             name="restart_system",
+            group='power',
             description="Restart the computer",
             parameters={
                 "delay_seconds": {"type": "integer", "description": "Delay before restart in seconds (default: 0)"},
@@ -651,12 +739,14 @@ class ToolRegistry:
         )
         self.register(
             name="cancel_shutdown",
+            group='power',
             description="Cancel a pending scheduled shutdown or restart",
             parameters={},
             func=_tool_cancel_shutdown,
         )
         self.register(
             name="volume_up",
+            group='display',
             description="Increase system volume",
             parameters={
                 "steps": {"type": "integer", "description": "Number of volume steps to increase (default: 2)"},
@@ -665,6 +755,7 @@ class ToolRegistry:
         )
         self.register(
             name="volume_down",
+            group='display',
             description="Decrease system volume",
             parameters={
                 "steps": {"type": "integer", "description": "Number of volume steps to decrease (default: 2)"},
@@ -673,24 +764,28 @@ class ToolRegistry:
         )
         self.register(
             name="mute_volume",
+            group='display',
             description="Toggle mute on system volume",
             parameters={},
             func=_tool_mute_volume,
         )
         self.register(
             name="get_volume",
+            group='display',
             description="Get the current system volume level",
             parameters={},
             func=_tool_get_volume,
         )
         self.register(
             name="get_brightness",
+            group='display',
             description="Get the current screen brightness level",
             parameters={},
             func=_tool_get_brightness,
         )
         self.register(
             name="set_brightness",
+            group='display',
             description="Set the screen brightness (0-100)",
             parameters={
                 "level": {"type": "integer", "description": "Brightness level 0-100"},
@@ -699,12 +794,14 @@ class ToolRegistry:
         )
         self.register(
             name="toggle_dark_mode",
+            group='display',
             description="Toggle Windows dark/light mode",
             parameters={},
             func=_tool_toggle_dark_mode,
         )
         self.register(
             name="set_dark_mode",
+            group='display',
             description="Enable or disable Windows dark mode explicitly",
             parameters={
                 "enable": {"type": "boolean", "description": "True for dark mode, False for light mode"},
@@ -715,18 +812,21 @@ class ToolRegistry:
         # ── Window management tools ───────────────────────────────
         self.register(
             name="get_open_windows",
+            group='windows',
             description="List all currently open windows",
             parameters={},
             func=_tool_get_open_windows,
         )
         self.register(
             name="minimize_all_windows",
+            group='windows',
             description="Minimize all windows and show the desktop",
             parameters={},
             func=_tool_minimize_all_windows,
         )
         self.register(
             name="focus_window",
+            group='windows',
             description="Bring a window to the foreground by title",
             parameters={
                 "title_fragment": {"type": "string", "description": "Part of the window title to match"},
@@ -737,16 +837,18 @@ class ToolRegistry:
         # ── Task management tools ─────────────────────────────────
         self.register(
             name="add_task",
+            group='tasks',
             description="Add a new to-do task",
             parameters={
                 "title": {"type": "string", "description": "Task description"},
-                "due_date": {"type": "string", "description": "Optional due date (ISO format or natural text)"},
+                "due_date": {"type": "string", "description": "Optional ISO date"},
                 "priority": {"type": "string", "description": "Priority: low, normal, high (default: normal)"},
             },
             func=_tool_add_task,
         )
         self.register(
             name="list_tasks",
+            group='tasks',
             description="List pending or all tasks",
             parameters={
                 "show_all": {"type": "boolean", "description": "Show completed tasks too (default: false)"},
@@ -755,6 +857,7 @@ class ToolRegistry:
         )
         self.register(
             name="complete_task",
+            group='tasks',
             description="Mark a task as completed by its ID",
             parameters={
                 "task_id": {"type": "integer", "description": "Task ID to mark complete"},
@@ -763,6 +866,7 @@ class ToolRegistry:
         )
         self.register(
             name="remove_task",
+            group='tasks',
             description="Delete a task by its ID",
             parameters={
                 "task_id": {"type": "integer", "description": "Task ID to delete"},
@@ -771,6 +875,7 @@ class ToolRegistry:
         )
         self.register(
             name="clear_completed_tasks",
+            group='tasks',
             description="Remove all completed tasks from the list",
             parameters={},
             func=_tool_clear_completed_tasks,
@@ -779,6 +884,7 @@ class ToolRegistry:
         # ── Multi-document / synthesis tools ──────────────────────
         self.register(
             name="batch_read_folder",
+            group='document_output',
             description=(
                 "Read all readable documents in a folder "
                 "(PDF, DOCX, XLSX, PPTX, TXT, CSV, Markdown, etc.) "
@@ -799,6 +905,7 @@ class ToolRegistry:
         )
         self.register(
             name="folder_explain",
+            group='document_output',
             description=(
                 "Return a structured description of what a folder contains: "
                 "file counts by type, total size, and the five largest files"
@@ -810,6 +917,7 @@ class ToolRegistry:
         )
         self.register(
             name="write_document",
+            group='document_output',
             description=(
                 "Write text content to a file. "
                 "Supports TXT, Markdown (.md), PDF (requires fpdf2), and DOCX (requires python-docx). "
@@ -830,14 +938,37 @@ class ToolRegistry:
         )
 
 
+        self.register(
+            name="list_locations", group="discovery",
+            description="List current accessible home and OS-known folder paths",
+            parameters={}, func=_tool_list_locations)
+        self.register(
+            name="list_apps", group="apps", description="List installed application IDs and display names",
+            parameters={}, func=_tool_list_apps)
+        self.register(
+            name="note_save", group="notes", description="Save a note in local memory",
+            parameters={"title": {"type": "string"}, "content": {"type": "string"},
+                        "tags": {"type": "array"}}, func=self._save_note)
+        self.register(
+            name="note_query", group="notes", description="Search saved notes for a text string",
+            parameters={"query": {"type": "string"}, "limit": {"type": "integer"}},
+            func=self._search_notes)
+
+    def _save_note(self, title: str, content: str, tags: list):
+        return self.notes_manager().add(title, content, tags)
+
+    def _search_notes(self, query: str, limit: int = 10):
+        return self.notes_manager().search(query, limit)
+
+
 # ── Built-in tool implementations ──────────────────────────────────
 
 def _tool_read_file(path: str) -> str:
-    from use_cases.file_analysis import read_attached_file
+    from use_cases.file_analysis import read_document_text
     p = Path(path)
     if not p.is_absolute():
         p = ROOT_DIR / p
-    return read_attached_file(str(p))
+    return read_document_text(str(p), 16000)
 
 
 def _tool_write_file(path: str, content: str) -> str:
@@ -849,13 +980,27 @@ def _tool_write_file(path: str, content: str) -> str:
     return f"Written {p.stat().st_size} bytes to {p}"
 
 
-def _tool_list_dir(path: str) -> list:
-    p = Path(path)
-    if not p.is_absolute():
-        p = ROOT_DIR / p
-    return sorted(
-        (e.name + "/" if e.is_dir() else e.name) for e in p.iterdir()
-    )
+def _tool_list_locations():
+    from emberos.known_folders import list_locations
+    return list_locations()
+
+
+def _tool_list_dir(path: str, limit: int = 100) -> dict:
+    from emberos.config import protected_model_path
+    from emberos.policy import scoped_entry
+    from emberos.snapshot import private_recovery_path
+
+    entries = []
+    more = False
+    for entry in Path(path).iterdir():
+        if (not scoped_entry(entry) or protected_model_path(entry)
+                or private_recovery_path(entry)):
+            continue
+        if len(entries) >= limit:
+            more = True
+            break
+        entries.append({"path": str(entry), "type": "directory" if entry.is_dir() else "file"})
+    return {"entries": sorted(entries, key=lambda entry: entry["path"]), "more": more}
 
 
 def _tool_get_clipboard() -> str:
@@ -878,8 +1023,9 @@ def _tool_open_file(path: str) -> str:
 
 
 def _tool_search_web(url: str) -> str:
-    webbrowser.open(url)
-    return f"Opened {url} in browser"
+    if not webbrowser.open(url):
+        raise OSError("The browser did not accept the URL.")
+    return f"Requested URL open: {url}"
 
 
 def _tool_get_active_window() -> str:
@@ -1011,40 +1157,32 @@ def _tool_cpu_info() -> str:
 
 def _tool_cpu_temperature() -> str:
     from use_cases.system_queries import check_cpu_temperature
-    return check_cpu_temperature()
+    return check_cpu_temperature(strict=True)
 
 
 # ── App launcher tool implementation ───────────────────────────────
 
-def _tool_launch_app(app_name: str) -> str:
+def _tool_launch_app(app_id: str) -> str:
     from use_cases.app_launcher import launch_app
-    return launch_app(app_name)
+    return launch_app(app_id)
 
 
 # ── Document analysis tool implementations ─────────────────────────
 
-def _tool_summarize_file(path: str) -> str:
-    from use_cases.file_analysis import summarize_file
-    result = summarize_file(path)
-    if result is None:
-        return f"File not found: {path}"
-    return result
-
-
-def _tool_analyze_files(file_paths: list, user_message: str) -> str:
-    from use_cases.file_analysis import analyze_attached_files
-    return analyze_attached_files(file_paths, user_message)
+def _tool_list_apps():
+    from use_cases.app_launcher import list_apps
+    return list_apps()
 
 
 def _tool_grep_file(path: str, pattern: str, context_lines: int = 2,
                     case_sensitive: bool = False) -> str:
     from use_cases.file_analysis import grep_file
-    return grep_file(path, pattern, context_lines, case_sensitive)
+    return grep_file(path, pattern, context_lines, case_sensitive, strict=True)
 
 
 def _tool_diff_files(path_a: str, path_b: str) -> str:
     from use_cases.file_analysis import diff_files
-    return diff_files(path_a, path_b)
+    return diff_files(path_a, path_b, strict=True)
 
 
 def _tool_extract_patterns(path: str, pattern_types: list = None) -> dict:
@@ -1066,7 +1204,7 @@ def _tool_extract_archive(src: str, dst: str = None) -> str:
 
 def _tool_list_archive_contents(src: str) -> str:
     from use_cases.file_ops import list_archive_contents
-    return list_archive_contents(src)
+    return list_archive_contents(src, strict=True)
 
 
 # ── File discovery tool implementations ─────────────────────────────
@@ -1112,7 +1250,7 @@ def _tool_rotate_image(src: str, degrees: float, dst: str = None) -> str:
 
 def _tool_get_image_info(src: str) -> str:
     from use_cases.media_ops import get_image_info
-    return get_image_info(src)
+    return get_image_info(src, strict=True)
 
 
 def _tool_extract_audio(video_src: str, dst: str = None) -> str:
@@ -1135,27 +1273,27 @@ def _tool_battery_status() -> str:
 
 def _tool_lock_screen() -> str:
     from use_cases.system_queries import lock_screen
-    return lock_screen()
+    return lock_screen(strict=True)
 
 
 def _tool_sleep_system() -> str:
     from use_cases.system_queries import sleep_system
-    return sleep_system()
+    return sleep_system(strict=True)
 
 
 def _tool_shutdown_system(delay_seconds: int = 0) -> str:
     from use_cases.system_queries import shutdown_system
-    return shutdown_system(delay_seconds)
+    return shutdown_system(delay_seconds, strict=True)
 
 
 def _tool_restart_system(delay_seconds: int = 0) -> str:
     from use_cases.system_queries import restart_system
-    return restart_system(delay_seconds)
+    return restart_system(delay_seconds, strict=True)
 
 
 def _tool_cancel_shutdown() -> str:
     from use_cases.system_queries import cancel_shutdown
-    return cancel_shutdown()
+    return cancel_shutdown(strict=True)
 
 
 def _tool_volume_up(steps: int = 2) -> str:
@@ -1180,22 +1318,22 @@ def _tool_get_volume() -> str:
 
 def _tool_get_brightness() -> str:
     from use_cases.system_queries import get_brightness
-    return get_brightness()
+    return get_brightness(strict=True)
 
 
 def _tool_set_brightness(level: int) -> str:
     from use_cases.system_queries import set_brightness
-    return set_brightness(level)
+    return set_brightness(level, strict=True)
 
 
 def _tool_toggle_dark_mode() -> str:
     from use_cases.system_queries import toggle_dark_mode
-    return toggle_dark_mode()
+    return toggle_dark_mode(strict=True)
 
 
 def _tool_set_dark_mode(enable: bool) -> str:
     from use_cases.system_queries import set_dark_mode
-    return set_dark_mode(enable)
+    return set_dark_mode(enable, strict=True)
 
 
 # ── Window management tool implementations ───────────────────────────
@@ -1259,10 +1397,10 @@ def _tool_complete_task(task_id: int) -> str:
     return _complete_task(_get_task_manager(), task_id)
 
 
-def _complete_task(manager, task_id):
-    task = manager.complete(int(task_id))
+def _complete_task(manager, task_id, *, expected=None):
+    task = manager.complete(int(task_id), expected=expected)
     if task is None:
-        return f"Task #{task_id} not found or already completed."
+        raise ValueError(f"Task #{task_id} is unavailable or already completed.")
     return f"Task #{task_id} completed: {task['title']}"
 
 

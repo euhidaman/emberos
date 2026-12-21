@@ -6,7 +6,7 @@ EmberOS has a WPF client for Windows and a portable Tk client for Windows, macOS
 
 In an existing working installation, double-click **desktop\install-shortcuts.cmd** once as the intended Windows user. Then double-click **EmberOS** on the Desktop or select it from Start. No PowerShell, SDK, or administrator access is required for these shortcuts. The project directory must be writable to build the two executables. New full setups also run the installer unless given -SkipShortcuts. Double-click **desktop\remove-shortcuts.cmd** to remove this installation's two links without removing files or stopping processes. Shortcut creation and removal run in the compiled C# host using Windows Shell; they do not import pywin32 into the embedded Python.
 
-The installer uses the Windows .NET Framework compiler through **desktop\launch.cmd /build-only**, including the original WPF resources and explicit C# 5 language mode. The project file also supports developer SDK builds. An SDK is optional.
+The installer uses the Windows .NET Framework compiler with C# 5 and the WPF resources. The project file also supports developer SDK builds. An SDK is optional.
 
 The icon verifies the local agent API if it is ready. It waits for a backend that is in its startup period. Otherwise it starts **env\python-embed\python.exe** as the signed-in user, without a console. A connection timeout is checked against the local TCP listener table before it is treated as an occupied port. The launcher uses the Windows mutex API through ctypes, not pywin32. It does not elevate, start, stop, or change the Windows service. Leave an already-running startup to finish before opening another backend manually. The service and manual commands do not participate in the icon's lock.
 
@@ -89,7 +89,7 @@ Set `voice_asr_path` and `voice_tts_path` to use different local directories. Us
 
 For Read & listen, install a compatible CPU build of SpeexDSP from an authorized local package. The process searches for the native SpeexDSP library. Set `voice_echo_library` to the path of the DLL, dylib, or shared library if the system search fails. Leave this value empty for automatic search. Match the architecture of the Python interpreter. No SpeexDSP library is necessary for Talk, Listen, or Read reply.
 
-Text commands remain available if a voice pack is absent. The client reports an unavailable voice capability if a required package, pack, or device fails.
+Text requests remain available if a voice pack is absent and a verified language model is present. The client reports an unavailable voice capability if a required package, pack, or device fails.
 
 ### Voice controls
 
@@ -99,26 +99,19 @@ Text commands remain available if a voice pack is absent. The client reports an 
 4. Select **Mute microphone** to cancel the request if necessary.
 5. Review the recognized speech and result.
 
-Select **Cancel voice request** during setup or recognition. The microphone closes before recognition starts. The recognizer receives PCM in 100 ms blocks through the streaming API. The read-only transcript appears in the WPF and portable clients. A new voice request or text query clears this view. Audio data and transcripts stay in memory. If you send a text draft, the standard chat history rules apply.
+Select **Cancel voice request** during setup or recognition. The microphone closes before recognition starts. The recognizer receives PCM in 100 ms blocks through the streaming API. The read-only transcript appears in the WPF and portable clients. A new voice request or text query clears this view. Audio data stays in memory. The standard local chat history rules apply to text that the client sends.
 
-Use these local phrases.
+Use ordinary language for speech requests. The local interpreter uses the same policy for recognized speech and text. Speech onset holds an active task before recognition.
 
-| Phrase | Effect |
-| --- | --- |
-| Stop, cancel task, cancel preview | Cancel the active task or the current preview. |
-| Pause, wait | Keep the task paused at an action boundary. |
-| Continue, resume | Request resume for the same task. Use Talk or Resume if the concurrent reply contains either command. |
-| Stop talking, silence | Flush speech output and release the pause that this voice request owns. |
-| Explain, status | Show the current task state. |
-| Correct, exclude PDFs, prioritize documents | Cancel the old task or preview and ask for the full revised request. |
-| Give me control | Stop the task and release input at the action boundary. |
-| Undo | Put the undo request in the message box for review. |
+An idle task accepts the recognized text through the language API. If a task remains active, its executor is busy. The client retains the transcript and leaves that task paused. Stop the task, then send the transcript.
+
+Speech onset cancels the approval for the observed preview. A new preview requires a new approval. Select Confirm or Cancel in the review panel. Use the manual Stop, Pause, Resume, and Mute controls.
 
 Select **Read reply** for local speech output of up to 400 characters. Select **Silence** to stop that output. Select **Talk** to interrupt speech output and start a voice request. Press Escape twice to mute audio and request Stop. The Stop button remains visible. The audio process exits if it cannot release a native device.
 
-Review dictated text before you send it. Use the approval controls for file effects. Empty speech and spoken approval phrases do not authorize effects. Send the full revised request to get a new preview after a correction.
+Review the transcript and result. Use the approval controls for file effects. Silence or unavailable inference leaves an interrupted task paused.
 
-Use the CLI for one push-to-talk request. Add `--listen` to request pause at speech onset. Press Ctrl+C to mute. Review the text draft before you use the query command.
+Use the CLI for one push-to-talk request. Add `--listen` to request pause at speech onset. Press Ctrl+C to mute. The CLI submits the transcript if the service is idle. If a task is active, stop it before you send the transcript.
 
 ```sh
 python -m emberos.cli talk
@@ -153,12 +146,12 @@ Repeat these checks on each OS.
 
 1. Start the client with no speech packs.
 2. Select Talk and check the unavailable state.
-3. Verify that the text query and task controls remain available.
+3. Verify the manual task controls. Verify the unavailable state if no language model is present.
 4. Select the local speech packs.
 5. Request a preview for a disposable folder.
 6. Select Talk during an active task.
 7. Check the pause state before the microphone opens.
-8. Speak Stop or press Escape twice.
+8. Select Stop or press Escape twice.
 9. Check that no new file effect starts after Stop.
 10. Check that the task cannot resume.
 11. Request Undo and compare the restored bytes with the original copies.
@@ -171,23 +164,23 @@ Repeat these checks on each OS.
 18. Check the CLI Talk and Listen commands.
 19. Select Listen during an active task.
 20. Check that the task stays active before speech.
-21. Speak a pause command.
+21. Speak a request.
 22. Check that the task pauses before recognition.
 23. Select Listen with a preview open.
-24. Speak an ambiguous correction.
+24. Speak a correction.
 25. Check that the old preview cannot receive approval.
-26. Enter the full revised request.
+26. Check that the interpreter requires a new preview.
 27. Check the exact revised preview before approval.
 28. Check the read-only transcript.
 29. Select Read & listen without SpeexDSP.
 30. Check the unavailable state and use Talk.
 31. Select Read & listen with a compatible SpeexDSP library.
-32. Interrupt the reply with Stop.
+32. Interrupt the reply with Talk.
 33. Check that playback stops and capture stays open until the request ends.
 34. Check that reply echo cannot resume a paused task.
 35. Mute during reply output and check that both devices release.
 
-Use actual monotonic timestamps and authorized audio for latency measurements. Report the speech onset to pause time, detection to silence time, and spoken Stop to acknowledgement time separately. The initial goals are 150 ms to pause and 30 ms to silence.
+Use actual monotonic timestamps and authorized audio for latency measurements. Report the speech onset to pause time, detection to silence time, and manual Stop acknowledgement time separately. The initial goals are 150 ms to pause and 30 ms to silence.
 
 ## Local policy and API access
 
@@ -203,11 +196,17 @@ The service stores a new credential for each listener. The current OS account is
 
 An explicit `EMBEROS_RUNTIME_DIR` selects a user-owned directory. Use the same value for each client and the service. DPAPI protects the Windows credential. On POSIX systems, the directory must have mode 0700 and the credential file must have mode 0600.
 
-The action policy checks the actual registry and manifest. Each JSON proposal must contain the tool name and its arguments. A model reply cannot approve its own proposal. A destructive, privileged, or external action requires a single-use preview with a 300-second deadline.
+The service has one capability registry. The interpreter gets capability groups and exact schemas from this registry. It accepts a structured answer, clarification, group request, or plan.
+
+Each plan step has a unique ID, earlier dependencies, a registered tool, and typed arguments. The service validates the complete plan before an effect. It rejects unknown tools, invalid values, and stale targets. It checks each target again at the execution boundary.
+
+The authenticated `/query` route accepts language only. The authenticated `/operations` route accepts explicit program steps. The authenticated `/approval` route requires a decision, approval token, preview request ID, and preview generation. An approval expires after 300 seconds. A model reply cannot approve a plan.
+
+Use `emberos tools` to inspect the available schemas. Use `emberos approval` with the exact fields that the CLI displays. Use the desktop review panel for approvals.
 
 Each registry permit identifies one job and its generation. The pending preview identifies its original job. After the user approves the preview, the service issues permits for the approval request. A file preview identifies the selected paths and their observed state. The policy rejects a changed target, a canceled preview, or a replayed approval. For a task removal, the preview lists the exact task IDs. A later task cannot enter that removal plan.
 
-Model text cannot run a shell. Native termination by process name and window closure require a future native identity adapter. Windows-only native tools report an unavailable capability on other systems. The service performs no passive desktop or clipboard observation at startup.
+Model text cannot run a shell. The application catalog uses installed native app records. A launch requires the exact installed application ID and a current target identity. Native window and clipboard operations require permission and identity adapters. The service performs no passive desktop or clipboard observation at startup.
 
 The previous `confirm_destructive` configuration remains readable. The required approval policy applies to all values of that setting.
 
@@ -235,7 +234,7 @@ Use a second terminal to run the portable client or the CLI query command. Check
 
 Repeat these checks on each OS.
 
-1. Request a directory list for the disposable copy.
+1. Request a directory list for the disposable copy with a typed program operation.
 2. Request an exact move or delete preview.
 3. Inspect the target paths.
 4. Cancel the preview.
@@ -254,7 +253,9 @@ The automated policy suite uses actual loopback services and copies of project f
 | Capability | Windows | macOS | Linux |
 | --- | --- | --- | --- |
 | Current-user API and listener proof | DPAPI and WPF native checks pending | Native check pending | Real loopback and POSIX permission checks passed |
-| Direct, manifest, and JSON policy | Native check pending | Native check pending | Real direct and registry dispatch passed. Manifest handler selection passed without a live model. |
+| Typed program policy and separate approvals | Native check pending | Native check pending | Real loopback and file effects passed |
+| Language interpretation with a verified pack | Unverified | Unverified | Unverified |
+| Installed application discovery and launch | Unverified | Unverified | Headless unavailable path only |
 | Shared task control and preview cancellation | Native test pending | Native test pending | Real loopback checks passed |
 | File recovery | Native test pending | Native test pending | Real file effects, process exits, and exact job recovery passed |
 | Voice process and absent packs | Native test pending | Native test pending | Actual Python process and CLI checks passed |
@@ -292,7 +293,7 @@ Speech onset to pause, detection to acoustic silence, and spoken Stop acknowledg
 The shared platform module selects the current Python interpreter on macOS and Linux. It selects an installed Windows runtime when available. The audio process uses the interpreter of its Python client. The service has a foreground entry point on all three systems. The inference manager selects the native server executable for the current OS. Windows service registration requires Windows and pywin32. The service imports those native APIs only on Windows. The task engine uses cooperative action boundaries. Atomic effect admission across all platform actions and native input release require later verification. Broader native actions and complete native packaging remain dependencies for later phases.
 
 
-### Phase 04 native Linux observations
+### Prior phase 04 native Linux observations
 
 The native policy check used Python 3.11.4 on Linux x86-64 with kernel `5.14.0-741.37.1.el9_9.0.1.x86_64`. The service had CPU affinity for two cores and a 4 GiB address-space limit. The interpreter had requests, Click, and Rich. It had no psutil, prompt-toolkit, or Tk.
 
@@ -320,7 +321,7 @@ A final constrained standalone check reached authenticated status in 246.96 ms. 
 
 The reviewed edge-case runs measured text Stop acknowledgement at 1.41 ms, 0.57 ms, and 0.61 ms. These observations give no acoustic latency measurement. Python syntax and desktop XML checks passed. The Linux host has no WPF, Mono, .NET SDK, or PowerShell compiler.
 
-### Phase 04 compatibility repair
+### Prior phase 04 compatibility repair
 
 The host CPU check requires the constant loopback health response. The repair permits this response without a credential. The service still requires credentials for task status, queries, approvals, and controls. An unrelated registry job could use an approval for an earlier job. The repair binds each registry permit to its exact job and generation.
 
@@ -374,13 +375,13 @@ Use Python 3.11 on each target system. Use a disposable copy of the project and 
 3. Start the service with `python -B -m emberos.service`.
 4. Use the CLI or native desktop to approve a copy or document write on a project copy.
 5. Restart the service.
-6. Enter `undo job JOB_ID` and approve the preview.
+6. Run `emberos recover --job-id JOB_ID`. Approve the preview.
 7. Compare the recovered files with their original bytes.
 8. Record the OS, architecture, filesystem, test count, and any native failures.
 
 The native atomic rename refuses a destination that exists. Linux uses `renameat2`, macOS uses `renamex_np`, and Windows uses `os.rename`. Cross-volume moves and filesystems without the necessary exclusive rename can fail. The service retains the journal for review. The native Windows and macOS permission paths require checks. ACL preservation for replacement files and power-loss durability require native evidence.
 
-### Phase 05 native Linux observations
+### Prior phase 05 native Linux observations
 
 The final suite passed 128 tests in each of four runs, with zero skips. It retains all 98 earlier tests and adds 30 recovery and policy tests. Three runs used disposable project copies, two CPU cores, and a 4 GiB address-space limit. They used hash seeds 17, 31, and 83. The time zones were UTC, America/Toronto, and Europe/Paris. The last run used reverse test order and a 1 ms Python thread switch interval.
 
@@ -407,7 +408,7 @@ The disk value excludes installed dependencies and model packs. The two-core and
 
 ## Offline model packs
 
-Windows, macOS, and Linux use the same catalog, model import, and runtime trust checks. Startup and direct commands use no model weights. CPU execution is the default. The service uses no GPU detector during startup.
+Windows, macOS, and Linux use the same catalog, model import, and runtime trust checks. Startup and manual program controls use no model weights. CPU execution is the default. The service uses no GPU detector during startup.
 
 ### Install from local media
 
@@ -605,7 +606,7 @@ env/venv/bin/python -B -m emberos.service
 ```
 
 1. Use the same interpreter in a second terminal to run `-B -m emberos.cli status`.
-2. Query a directory with copies of project files.
+2. Request a typed directory read on copies of project files.
 3. Check that the service reports an unloaded model after the request.
 4. Request text inference with no pack.
 5. Check that the service reports the unavailable model.
@@ -613,7 +614,7 @@ env/venv/bin/python -B -m emberos.service
 7. Check the actual reply, model child process, resource use, and task state.
 8. Request Pause and Resume during a long inference request.
 9. Request Stop during inference.
-10. Check that the process exits and the service accepts another direct command.
+10. Check that the process exits and the service accepts a manual control.
 11. Repeat the checks for each installed family and architecture.
 12. Test optional acceleration only with authorized accelerator hardware.
 
@@ -689,3 +690,36 @@ The catalog and import tests reject project documents as weights or native execu
 | Needle 3 proposals | Disabled | Disabled | No verified Cactus runtime or proposal API |
 
 Native installer execution, positive model import, GGUF metadata from actual publisher weights, and live model generation remain unverified. ARM64, accelerator retry, acoustic latency, and native desktop permissions also remain unverified. The next dependency is a separate approved CPU runtime release with native model and memory evidence.
+
+## Phase 06-language evidence
+
+The language API now requires verified local inference. The registry supplies the available capability groups and schemas. The policy validates the complete typed proposal before it permits a preview or an effect.
+
+The service uses a separate authenticated program interface for manual operations. Approval requires the exact preview token, request ID, and generation. New requests invalidate old previews. The CLI, Tk client, and WPF client use these controls.
+
+The interpreter permits at most eight steps and three completion requests per interpretation. The completion requests share the configured model deadline. Document analysis uses bounded reads of the selected files. An unavailable model leaves the task controls available.
+
+The three final Linux test runs each passed 177 tests with zero skips. The runs used hash seeds 17, 31, and 83. The time zones were UTC, America/Toronto, and Europe/Paris. The third run used reverse order and a 1 ms Python thread switch interval.
+
+The suite retains earlier fixture-based controls as regression checks. The separate service check used actual project copies, the authenticated loopback API, and the CLI. It verified a RAM request and a directory read. It also checked stale approval, deletion, replay rejection, recovery, and the original bytes.
+
+| Final Linux measurement | Observation |
+| --- | --- |
+| Python and architecture | 3.11.4, x86-64 |
+| Kernel | `5.14.0-741.37.1.el9_9.0.1.x86_64` |
+| Allowed CPU cores and address-space limit | 2 cores, 4 GiB |
+| Startup to authenticated status | 163.97 ms |
+| Initial resident memory | 38,192 KiB |
+| Peak resident memory | 40,776 KiB |
+| Idle CPU over 2 seconds | 0 ticks at 100 ticks/s |
+| Unavailable language request | 2.65 ms |
+| Copied source, configuration, and test data | 567,809 bytes |
+| Idle model state and child processes | Stopped, 0 children |
+| Checked accelerator libraries in process mappings | 0 |
+| Service exit code | 0 |
+
+The disk measurement excludes installed dependencies, model packs, and other project resources. The test interpreter had no psutil, Tk, or prompt-toolkit package. The Linux CPU and RAM diagnostics used native information. The service exited normally and removed its API credential.
+
+Native Windows and macOS execution, ARM64, installed app launch, desktop permissions, acoustic latency, live model proposals, GPU recovery, and native packages remain unverified. The active executor keeps a spoken request paused until the user can submit it. A verified model and a permitted native test environment are necessary for the next checks.
+
+Earlier observations of direct language dispatch apply to the prior phases. The current system uses the shared interpreter and explicit program controls.

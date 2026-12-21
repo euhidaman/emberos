@@ -13,7 +13,7 @@ from uuid import uuid4
 from urllib.parse import urlsplit
 
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, scrolledtext
+from tkinter import ttk, filedialog, scrolledtext
 
 try:
     import psutil
@@ -125,6 +125,8 @@ class EmberGUI:
         self.query_revision = 0
         self.approval_id = None
         self.approval_request = None
+        self.approval_generation = None
+        self.approval_record_count = 0
         self.canceled_preview = None
         self.status_results = queue.SimpleQueue()
         self.maximized = False
@@ -302,10 +304,6 @@ class EmberGUI:
         right_btns = tk.Frame(btn_row)
         right_btns.pack(side=tk.RIGHT)
 
-        self.execute_btn = tk.Button(right_btns, text="Tool JSON", bd=0,
-                                     command=self._on_execute)
-        self.execute_btn.pack(side=tk.LEFT, padx=2)
-
         self.send_btn = tk.Button(right_btns, text="Send \u26A1", bd=0,
                                   command=self._send_message)
         self.send_btn.pack(side=tk.LEFT, padx=2)
@@ -313,11 +311,16 @@ class EmberGUI:
         self.approval_row = tk.Frame(input_container)
         self.approval_row.grid(row=3, column=0, sticky="ew", pady=(4, 0))
         self.confirm_btn = tk.Button(self.approval_row, text="Confirm", bd=0,
-                                     command=lambda: self._decide_preview("yes"))
+                                     command=lambda: self._decide_preview("approve"))
         self.confirm_btn.pack(side=tk.LEFT, padx=2)
         self.reject_btn = tk.Button(self.approval_row, text="Cancel preview", bd=0,
-                                    command=lambda: self._decide_preview("no"))
+                                    command=lambda: self._decide_preview("cancel"))
         self.reject_btn.pack(side=tk.LEFT, padx=2)
+        self.recovery_number = tk.StringVar(value="1")
+        self.recovery_spin = ttk.Spinbox(self.approval_row, from_=1, to=1, width=5,
+                                         textvariable=self.recovery_number, state="readonly")
+        self.recovery_select = tk.Button(self.approval_row, text="Select record", bd=0,
+                                         command=lambda: self._decide_preview("select"))
         self.approval_row.grid_remove()
 
         voice_row = tk.Frame(input_container)
@@ -414,7 +417,7 @@ class EmberGUI:
 
         # Buttons
         for btn in (self.pause_btn, self.rollback_btn, self.cancel_btn,
-                     self.execute_btn, self.send_btn, self.voice_talk, self.voice_read,
+                     self.send_btn, self.voice_talk, self.voice_read,
                      self.voice_listen, self.voice_duplex, self.confirm_btn, self.reject_btn):
             btn.configure(bg=t["btn_bg"], fg=t["btn_text"],
                          activebackground=t["accent"],
@@ -531,7 +534,7 @@ class EmberGUI:
 
             file_info = "\n".join(f"[Attached: {Path(f).name}]" for f in self.attached_files)
             user_msg = f"{text}\n{file_info}" if text else file_info
-            send_text = text or "Analyze the attached files"
+            send_text = text
         else:
             user_msg = text
             send_text = text
@@ -561,29 +564,14 @@ class EmberGUI:
         # Send in background
         self._start_query(payload)
 
-    def _on_execute(self):
+    def _start_query(self, payload, endpoint='query'):
         if self.active_request is not None or self.voice_mode in ("capture", "muting"):
-            return
-        text = self._get_input_text()
-        if not text:
-            return
-        if not text.lstrip().startswith(("{", "[")):
-            messagebox.showinfo("Tool JSON", "Enter a registered tool in JSON format.")
-            return
-        ts = datetime.now().strftime("%H:%M")
-        self._append_chat(f"[{ts}] You (execute): {text}", "user")
-        self.input_box.delete("1.0", tk.END)
-        payload = {"input": text}
-        self._start_query(payload)
-
-    def _start_query(self, payload):
-        if self.voice_mode in ("capture", "muting"):
             return
         if self.voice_mode == "speech":
             self._voice_command("mute")
         self.last_reply = None
-        self._show_transcript("")
-        payload.setdefault("approval_id", self.approval_id)
+        if "expected_generation" not in payload:
+            self._show_transcript("")
         self.approval_id = None
         self.approval_request = None
         self.canceled_preview = None
@@ -594,13 +582,13 @@ class EmberGUI:
         self.last_escape = None
         payload["request_id"] = self.active_request
         self.interrupt_btn.configure(state=tk.NORMAL)
-        threading.Thread(target=self._do_query, args=(payload,), daemon=True).start()
+        threading.Thread(target=self._do_query, args=(payload, endpoint), daemon=True).start()
 
-    def _do_query(self, payload: dict):
+    def _do_query(self, payload: dict, endpoint):
         data = {}
         try:
             resp = api_post(
-                f"{self.api_base}/query",
+                f"{self.api_base}/{endpoint}",
                 json=payload, timeout=300,
             )
             if resp.status_code == 200:
@@ -631,6 +619,9 @@ class EmberGUI:
                         elif isinstance(data.get("approval_id"), str):
                             self.approval_id = data["approval_id"]
                             self.approval_request = target
+                            self.approval_generation = data["generation"]
+                            self.approval_record_count = data.get("record_count", 0)
+                            self.recovery_number.set("1")
                     self.last_reply = answer
                     if data.get("task_state") == "stopped":
                         self.agent_status = "Stopped"
@@ -707,7 +698,7 @@ class EmberGUI:
     def _on_rollback(self):
         if self.active_request is not None or self.voice_mode in ("capture", "muting"):
             return
-        self._start_query({"input": "undo"})
+        self._start_query({"action": "rollback"}, "control")
 
     def _on_cancel(self):
         self.input_box.delete("1.0", tk.END)
@@ -729,14 +720,27 @@ class EmberGUI:
     def _decide_preview(self, decision):
         if self.approval_id is None or self.active_request is not None or self.voice_mode in ("capture", "muting"):
             return
-        self._append_chat("You: Confirm" if decision == "yes" else "You: Cancel preview", "user")
-        self._start_query({"input": decision})
+        payload = {"decision": decision, "approval_id": self.approval_id,
+                   "preview_request_id": self.approval_request,
+                   "preview_generation": self.approval_generation}
+        if decision == "select":
+            try:
+                index = int(self.recovery_number.get())
+            except ValueError:
+                return
+            if not 1 <= index <= self.approval_record_count:
+                return
+            payload["file_index"] = index
+            label = "Select recovery record"
+        else:
+            label = "Confirm" if decision == "approve" else "Cancel preview"
+        self._append_chat("You: " + label, "user")
+        self._start_query(payload, "approval")
 
     def _update_action_buttons(self):
         busy = self.active_request is not None
         blocked = busy or self.voice_mode in ("capture", "muting")
-        for button in (self.send_btn, self.execute_btn):
-            button.configure(state=tk.DISABLED if blocked else tk.NORMAL)
+        self.send_btn.configure(state=tk.DISABLED if blocked else tk.NORMAL)
         self.attach_btn.configure(state=tk.DISABLED if self.voice_mode in ("capture", "muting") else tk.NORMAL)
         self.rollback_btn.configure(state=tk.NORMAL if self.has_snapshots and not blocked else tk.DISABLED)
         if self.approval_id is None:
@@ -745,6 +749,15 @@ class EmberGUI:
             self.approval_row.grid()
             for button in (self.confirm_btn, self.reject_btn):
                 button.configure(state=tk.DISABLED if blocked else tk.NORMAL)
+            if self.approval_record_count > 1:
+                self.recovery_spin.configure(to=self.approval_record_count,
+                                             state="disabled" if blocked else "readonly")
+                self.recovery_spin.pack(side=tk.LEFT, padx=2)
+                self.recovery_select.configure(state=tk.DISABLED if blocked else tk.NORMAL)
+                self.recovery_select.pack(side=tk.LEFT, padx=2)
+            else:
+                self.recovery_spin.pack_forget()
+                self.recovery_select.pack_forget()
         self.pause_btn.configure(state=tk.NORMAL if busy and self.agent_status != "Stopping" else tk.DISABLED)
         if not busy:
             self.pause_btn.configure(text="Pause")
@@ -874,11 +887,12 @@ class EmberGUI:
             self._show_transcript(event.get("transcript") or "")
             if event.get("invalidate_preview"):
                 self._invalidate_preview(event.get("request_id"))
-            if event.get("intent") != "silence":
-                self.last_reply = event["message"]
             draft = event.get("draft")
             if draft:
-                if not self._get_input_text():
+                if not self.active_request and not self._get_input_text():
+                    self._append_chat("You: " + draft, "user")
+                    self._start_query({"input": draft, "expected_generation": event["observed_generation"]})
+                elif not self._get_input_text():
                     self._placeholder_active = False
                     self.input_box.delete("1.0", tk.END)
                     self.input_box.insert("1.0", draft)
@@ -929,14 +943,7 @@ class EmberGUI:
     # ── Ribbon / Status Updates ──────────────────────────────────
 
     def _update_ribbon(self):
-        # Active window
-        try:
-            import pygetwindow as gw
-            win = gw.getActiveWindow()
-            title = (win.title[:30] + "...") if win and len(win.title) > 30 else (win.title if win else "...")
-        except Exception:
-            title = "..."
-        self.ribbon_active.configure(text=f"Active App: {title}")
+        self.ribbon_active.configure(text="Desktop access requires permission")
 
         # Tool
         tool_text = f"Tool: {self.last_tool}" if self.last_tool else "No active tools"
