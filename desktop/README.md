@@ -486,7 +486,7 @@ The import copies only the catalog file. It checks the filename, byte count, SHA
 
 The import publishes the verified copy as a read-only file. It uses the directory `models/packs/FAMILY` by default. The catalog supplies the filename. An existing valid import stays available. An invalid or writable import requires a fresh import to a vacant model pack directory.
 
-Needle 3 uses the native `.cact` data format. The import can verify its exact publisher bytes. EmberOS has no verified Cactus runtime or proposal API for this platform. The service therefore cannot activate Needle 3. It never sends this file to a GGUF server.
+Needle 3 uses the native `.cact` data format and the pinned Cactus 4.2.2 CPU library. Use the separate `install-cactus` command to import its local wheel. See the [Needle acceptance instructions](#phase-06-needle-evidence-and-offline-acceptance). A GGUF text runtime accepts text model packs only.
 
 SmolLM2 and Qwen3 use standard llama.cpp text releases. Bonsai needs a release with explicit Q1_0 or Q2_0 support. BitNet needs a compatible BitNet release. The service also checks the configured legacy BitNet file against the same catalog. Its former executable search paths and unsigned packs confer no runtime trust.
 
@@ -560,7 +560,7 @@ Set these fields in `config/default.json` or the `[llm]` section of `config/embe
 
 | Field | Default and purpose |
 |---|---|
-| `model_family` | `auto` selects the smallest compatible verified pack by byte count |
+| `model_family` | `auto` can select Needle for an independent bounded request. Text packs follow compatible pack size. |
 | `model_pack_dir` | `models/packs` |
 | `model_timeout_seconds` | 120 seconds for file checks, startup, and inference |
 | `model_memory_mib` | 3,072 MiB for the model process |
@@ -571,17 +571,17 @@ Set these fields in `config/default.json` or the `[llm]` section of `config/embe
 
 An explicit family restricts model selection. A custom BitNet path retains priority in automatic mode if its verified data and runtime fit. The service checks the actual available memory before startup.
 
-For each completion, the service copies the verified files into a private directory on installation storage. It checks model identity, runtime approval, and file digests before launch. It also checks that the GGUF metadata matches the approved release. Allow free disk space for one additional copy of the selected model and native release.
+For each completion, the service copies the verified files into a private directory on installation storage. It checks model identity, runtime approval, and file digests before launch. For text packs, it also checks that the GGUF metadata matches the approved release. Allow free disk space for one additional copy of the selected model and native release.
 
 The service uses one native process and one inference slot. Linux applies an address-space limit to CPU execution. Windows uses a job object with one active process and a process memory limit. The service checks resident memory and child processes during inference. These checks have finite intervals.
 
-Pause suspends the owned process. The deadline continues during Pause. Stop, completion, or failure releases the native process and its temporary files. An abrupt system or service termination can leave private launch copies. Remove abandoned `.launch-*` directories from `data/model-runtimes` only when all EmberOS processes have stopped.
+Pause suspends the owned text process. A pause invalidates the Needle proposal and releases its worker. The deadline continues during Pause. Stop, completion, or failure releases the native process and its temporary files. An abrupt system or service termination can leave private launch copies. Remove abandoned `.launch-*` directories from `data/model-runtimes` only when all EmberOS processes have stopped.
 
 The optional CUDA release has its own independent approval and memory evidence. To opt in, set `EMBEROS_ENABLE_CUDA=1`, `gpu_mode="cuda"`, and a positive `gpu_layers`. Keep the verified CPU release installed. The service checks the native device report and available device memory before it uses CUDA.
 
-A failed accelerator attempt can retry on the verified CPU runtime within the same deadline. The task and approval state stay valid. Only a complete assistant reply reaches the action policy.
+A failed text accelerator attempt can retry on the verified CPU runtime within the same deadline. The task and approval state stay valid. Only a complete assistant reply reaches the action policy.
 
-The inference request uses an authenticated loopback connection to the owned child. The connected socket check precedes the transmission of the key or request. Runtime environment variables cannot select a remote model or inject an unapproved library.
+Text inference uses an authenticated loopback connection to the owned child. The connected socket check precedes the transmission of the key or request. Needle uses a private pipe. Runtime environment variables cannot select a remote model or inject an unapproved library.
 
 The embedding capability requires its own verified catalog and runtime. `EMBEROS_EMBEDDING_PATH` cannot activate an uncataloged model. SQLite memory remains available.
 
@@ -647,7 +647,7 @@ The model-free native tests use real loopback file servers. They check connected
 | CPU configuration and model-free startup | Native check pending | Native check pending | Real service and CLI passed on x86-64 |
 | Local file checks and native process controls | Native check pending | Native check pending | Real file and loopback process checks passed |
 | BitNet inference | Unverified | Unverified | No pack or runtime in the test copy |
-| Needle 3 inference | Disabled | Disabled | No verified Cactus runtime or proposal API |
+| Needle 3 inference at that milestone | Disabled | Disabled | No verified Cactus runtime or proposal API at that milestone |
 | Bonsai 1.7B and Bonsai 2 2B inference | Unverified | Unverified | No compatible native release in the test copy |
 | SmolLM2 360M and Qwen3 0.6B inference | Unverified | Unverified | No pack or runtime in the test copy |
 | CUDA probe, offload, and CPU retry | Unverified | Unverified | No accelerator use authorized |
@@ -687,7 +687,7 @@ The catalog and import tests reject project documents as weights or native execu
 | CPU default and model-free resource use | Native check pending | Native check pending | Real service and CLI passed on x86-64 |
 | SmolLM2 and Qwen3 CPU inference | Unverified | Unverified | No weights or approved runtime |
 | Bonsai and BitNet CPU inference | Unverified | Unverified | No weights or approved runtime |
-| Needle 3 proposals | Disabled | Disabled | No verified Cactus runtime or proposal API |
+| Needle 3 proposals at that milestone | Disabled | Disabled | No verified Cactus runtime or proposal API at that milestone |
 
 Native installer execution, positive model import, GGUF metadata from actual publisher weights, and live model generation remain unverified. ARM64, accelerator retry, acoustic latency, and native desktop permissions also remain unverified. The next dependency is a separate approved CPU runtime release with native model and memory evidence.
 
@@ -723,3 +723,165 @@ The disk measurement excludes installed dependencies, model packs, and other pro
 Native Windows and macOS execution, ARM64, installed app launch, desktop permissions, acoustic latency, live model proposals, GPU recovery, and native packages remain unverified. The active executor keeps a spoken request paused until the user can submit it. A verified model and a permitted native test environment are necessary for the next checks.
 
 Earlier observations of direct language dispatch apply to the prior phases. The current system uses the shared interpreter and explicit program controls.
+
+## Phase 06-needle evidence and offline acceptance
+
+Needle 3 can propose one typed action with the pinned Cactus 4.2.2 CPU library. It uses a private pipe. The text runtime accepts GGUF packs. The Cactus worker accepts the exact catalog file in native .cact format.
+
+Each Needle proposal requires a preview and an exact user approval. This rule also applies to reads and system metrics. The preview shows the capability description and effective arguments. For example, the CPU capability supplies current data only. The registry, target, permission, and task identity checks remain active at approval and dispatch.
+
+### Release provenance
+
+Use the trusted [runtime manifest](../emberos/needle_runtimes.json). The manifest contains six OS and CPU architecture pins. Each pin includes the wheel name, wheel byte count, wheel SHA-256, library member, library byte count, and library SHA-256.
+
+| Item | Trusted value |
+|---|---|
+| Cactus publisher | Cactus-Compute/cactus |
+| Cactus revision | 7a7cdaecce37d83bea9060a1b8be81daba02c00c |
+| Cactus release | 4.2.2 |
+| Publisher release manifest | releases/4.2.2/manifest.json |
+| Publisher manifest SHA-256 | bf121e6c66e933b0a310d39e36606509aff1e1aa4ff63aa7544683ee32b5e1a7 |
+| EmberOS manifest SHA-256 | d603cff92d5e910a6e4fda6f6abe2c0859e4f42fbf97d7b72a0f7ea31dda6d67 |
+| Installed worker SHA-256 | a6aeee87b2c0c2857eb4f043db801080f95eefa2d6fa0e63041ecbbe7b41d58c |
+| Needle publisher | Cactus-Compute/needle3 |
+| Needle revision | c95d25b4efa1e9601e785d92438e4ade0dbddbf8 |
+| Needle weight file | needle3.cact |
+| Needle weight SHA-256 | c9d915eca282ed42d1a09b143b592adb4cc6744ffe2d294adf5cfc5548170c38 |
+| Needle license | Apache-2.0 |
+
+The host verified the six wheel and library digests from the publisher revision. The current tree preserves all six pins. It adds the publisher manifest digest and release version to its local manifest. The installed worker has a separate source digest.
+
+### Offline preparation on authorized hardware
+
+Use a disposable project copy and the native 64-bit Python 3.11 interpreter. The available wheel pins target Windows, Linux, and macOS 11 or later on x86-64 and ARM64. Use the correct wheel for the interpreter architecture.
+
+Windows requires the local pywin32 and psutil packages. macOS requires the local psutil package. Linux requires the native process interfaces in the supported kernel and Python. Use the normal offline dependencies for the shared service.
+
+1. Obtain the pinned wheel, the catalog weight file, and the publisher license materials from authorized local media.
+2. Set `EMBER_NEEDLE_FILE` to the canonical path of the weight file.
+3. Set `EMBER_CACTUS_WHEEL` to the canonical path of the wheel.
+4. Run the catalog verifier and both import commands with the local interpreter.
+
+Windows, with the native virtual environment
+
+~~~powershell
+$EmberPython = ".\env\venv\Scripts\python.exe"
+if (Test-Path ".\env\python-embed\python.exe") { $EmberPython = ".\env\python-embed\python.exe" }
+& $EmberPython -B -m emberos.model_packs verify needle-3 $env:EMBER_NEEDLE_FILE
+& $EmberPython -B -m emberos.model_packs install needle-3 $env:EMBER_NEEDLE_FILE
+& $EmberPython -B -m emberos.model_packs install-cactus $env:EMBER_CACTUS_WHEEL
+~~~
+
+macOS and Linux
+
+~~~sh
+env/venv/bin/python -B -m emberos.model_packs verify needle-3 "$EMBER_NEEDLE_FILE"
+env/venv/bin/python -B -m emberos.model_packs install needle-3 "$EMBER_NEEDLE_FILE"
+env/venv/bin/python -B -m emberos.model_packs install-cactus "$EMBER_CACTUS_WHEEL"
+~~~
+
+The Cactus import stores the verified wheel as read-only data. The service extracts only the exact native member. It executes the installed EmberOS worker with Python isolation flags. The worker uses no wheel Python code or tool callbacks.
+
+5. Set the following values in the disposable copy of `config/emberos.toml`.
+
+~~~toml
+[llm]
+model_family = "needle-3"
+gpu_mode = "cpu"
+gpu_layers = 0
+threads = 2
+model_memory_mib = 768
+model_timeout_seconds = 120
+~~~
+
+In automatic mode, the service can select the installed Needle pack for an independent short request. An explicit family or custom BitNet path retains its configured selection. A local text model supplies conversation context, document analysis, answers, and complex plans. Needle alone requires a new service process for each independent request. The database retains earlier records.
+
+If context is necessary, the service reports the text model requirement. A failed or uncertain Needle result never causes another model attempt.
+
+Needle permits up to 2,048 UTF-8 bytes per request and 256 live capabilities. The worker ranks the live descriptions with local embeddings. It offers at most six schemas and accepts one validated call. It limits the native output to 192 tokens.
+
+The Cactus process has a maximum budget of 768 MiB, subject to the configured limit and actual available memory. The preflight budget is an engineering limit. The minimum RAM requirement remains unverified.
+
+The worker uses a private directory before it opens the native library. Linux and Windows limit CPU affinity to at most two allowed CPUs. POSIX limits CPU time. Linux also limits the address space. Windows applies a job memory and process limit before the pipe frame.
+
+macOS uses resident memory checks and the CPU time limit. The macOS checks have finite intervals because the OS reserves large virtual address ranges for system libraries.
+
+A pause invalidates the pending Needle proposal. The native worker exits before the service waits at the pause boundary. Stop and task identity checks apply before the pipe frame and before preview publication. After abrupt service exit, private `.needle-*` directories can remain in the Cactus pack directory. Remove abandoned launch copies only after all EmberOS processes stop.
+
+### Optional native acceptance
+
+Perform these checks on each authorized native platform. Use actual project documents and a disposable task database. Keep the computer offline. Keep the model files outside Git.
+
+1. Run the full unit suite with the native interpreter.
+2. Start the service with `-B -m emberos.service`.
+3. Run `-B -m emberos.cli status` in a second terminal.
+4. Use the typed operation interface to add a task for a copied project document.
+5. Approve the exact preview through the CLI.
+6. Stop the foreground service.
+7. Start a new service process with the same disposable database.
+8. Request a list of the existing tasks in ordinary language.
+9. Check the proposed capability, actual scope, argument values, and approval state.
+10. Approve only a correct preview.
+11. Compare the settled result with the actual task database through the typed operation interface.
+12. Start a new service process before each independent Needle request.
+13. Try a genuine ambiguous request, an exclusion, and a request for historical CPU data.
+14. Reject any incorrect or out-of-scope preview.
+15. Record the actual proposal or clarification for each request.
+16. Test Pause and Stop during an active model inference request.
+17. Check that the native process exits and the service still accepts manual operations.
+18. Test a stale approval after a real target or capability change.
+19. Record the actual OS, Python version, architecture, CPU affinity, available RAM, and runtime pins.
+20. Measure startup, inference latency, peak service and child RSS, idle CPU, idle model state, and local disk use.
+21. Repeat on x86-64 and ARM64 when the hardware is available.
+
+Use the real local model for these checks. Record missing or incompatible media as a capability gap. Native speech tests require authorized project audio from local media and a permitted native environment. Leave the user microphone closed. The shared login node has no authorization for live model execution.
+
+### Host prototype observations
+
+The host ran a separate Cactus 4.2.2 prototype on a Linux x86-64 compute node. The prototype used two CPU threads, a 768 MiB process budget, 48 live capabilities, and a six-schema offer.
+
+| Host prototype request | Observed result | Latency |
+|---|---|---:|
+| Task list | Preview, show_all=false | 1.367 s |
+| Ambiguous desktop folder | Clarification | 2.502 s |
+| Recent CPU load | cpu_info preview for current data | 1.679 s |
+
+Peak child RSS across these requests was 112,436 KiB. A separate adapter run stopped after a test event at 0.35 s. The host made no tool effect, external API call, GPU inference, or speech test. These observations apply to the prototype only.
+
+### Current tree checks
+
+The new tests use actual project files, live schemas, a disposable database, and real process state. They exercise the typed boundary independently of model inference. The prior fixture-based regressions remain in the full suite. The full suite contains 198 tests, with 21 new Needle checks.
+
+The final two Linux runs each passed 198 tests with zero skips. The runs used hash seeds 31 and 83. The time zones were America/Toronto and Europe/Berlin. The test processes had two allowed CPUs and an address-space cap of at most 4 GiB. Python syntax passed for 60 sources. XML checks passed for five files.
+
+PowerShell and the native WPF compiler were unavailable.
+
+A Linux service check used Python 3.11.4 on x86-64, kernel 5.14.0-741.37.1.el9_9.0.1.x86_64. The service had two allowed CPUs and a 4,294,967,296-byte address-space limit. No model pack was present.
+
+| Model-free service observation | Result |
+|---|---:|
+| Startup to authenticated status | 174.47 ms |
+| Peak resident memory | 39,432 KiB |
+| Idle CPU over 2 seconds | 0 ticks |
+| Explicit Needle request with absent pack | 3.92 ms |
+| Service state, logs, and credential bytes | 132,090 bytes |
+| Model pack bytes | 0 bytes |
+| Idle model children | 0 |
+
+The real CLI reported the absent Needle pack. The install-cactus command rejected a project document with the pinned wheel filename. The typed task operation required approval and returned the actual task after consent. The service released its credential on exit. Its loaded module map contained no GPU library from the checked CUDA, NVIDIA, Vulkan, Torch CUDA, and OpenCL names.
+
+| Capability | Windows | macOS | Linux x86-64 |
+|---|---|---|---|
+| Release pins and installed source | Static check | Static check | Pin and source checks passed |
+| Offline import rejection | Native check pending | Native check pending | Real wrong-media checks passed |
+| Live schemas and forced preview | Native check pending | Native check pending | Typed control checks passed |
+| Process gate and Stop | Native check pending | Native check pending | Real file process checks passed |
+| Parent exit and descendant cleanup | Native job check pending | Native pipe check pending | Real Linux process checks passed |
+| CPU and memory preflight | Native check pending | Native check pending | Model-free resource and rejection checks passed |
+| Positive wheel and weight import | Unverified | Unverified | No authorized model media |
+| Cactus native inference and full schema compatibility | Unverified | Unverified | Host prototype evidence only |
+| Native desktop and acoustic latency | Unverified | Unverified | No native desktop or audio test |
+| ARM64 and frozen interpreter behavior | Unverified | Unverified | No native execution evidence |
+| Accelerator recovery | Unverified | Unverified | No accelerator use authorized |
+
+The remaining dependency is a permitted native test environment with the verified wheel and weight file. Current-tree inference accuracy, CPU instruction compatibility, native library dependencies, actual model memory, and inference latency require that evidence. The earlier service limitation for interpretation of speech during an active paused job also remains.

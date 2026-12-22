@@ -310,6 +310,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             runtime = self.agent.bitnet if self.agent else None
             if isinstance(runtime, BitNetManager):
                 status["active_model_family"] = runtime.active_family
+                status["configured_model_family"] = runtime.config.model_family
+                status["active_model_runtime"] = runtime.active_runtime
                 status["requested_model_backend"] = runtime.active_backend
             self._send_json(200, status)
         except Exception as e:

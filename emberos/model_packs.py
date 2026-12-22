@@ -244,11 +244,17 @@ def main():
     runtime.add_argument("--family", help="Require support for this publisher model family.")
     runtime.add_argument("--sha256", required=True,
                          help="Independent trusted SHA-256 of runtime.json.")
+    cactus = commands.add_parser("install-cactus", help="Import the pinned local Cactus CPU wheel.")
+    cactus.add_argument("source", type=Path)
     args = parser.parse_args()
     try:
         catalog = load_catalog()
         if args.command == "catalog":
             print(json.dumps([vars(entry) for entry in catalog.values()], indent=2))
+        elif args.command == "install-cactus":
+            from emberos.needle import install_engine
+            install_engine(load_config(), args.source)
+            print("Imported the verified Cactus CPU library wheel.")
         elif args.command == "install-runtime":
             release = install_runtime(args.directory, args.sha256, family=args.family)
             print(f"Verified and installed the {release.runtime} {release.backend} release.")
@@ -267,10 +273,12 @@ def main():
                     print(f"GGUF architecture = {architecture}.")
                     print("File type is absent." if file_type is None else f"File type = {file_type}.")
             if entry.runtime == "cactus":
-                print(NEEDLE_DISABLED)
+                print("Needle requires the pinned Cactus CPU wheel. Use install-cactus.")
             else:
                 print("A separately verified native release is required for inference.")
     except (OSError, ModelError, ValueError) as exc:
+        if args.command == "install-cactus" and not isinstance(exc, ModelError):
+            parser.exit(1, "Cannot import the verified Cactus wheel from local media.\n")
         parser.exit(1, f"{exc}\n")
 
 

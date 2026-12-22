@@ -32,6 +32,7 @@
             <StackPanel Orientation="Horizontal">
               <Ellipse Name="Dot" Fill="{StaticResource Accent}" Width="7" Height="7" Margin="0,0,7,0"/>
               <TextBlock Name="Status" Text="Ready" FontSize="12" VerticalAlignment="Center"/>
+              <TextBlock Name="ModelStatus" Text="Local model" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center"/>
             </StackPanel>
           </Border>
         </StackPanel>

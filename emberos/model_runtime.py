@@ -53,11 +53,11 @@ def _read_pin(runtime, backend):
     return digest
 
 
-def _mach_executable(stream, header, machine, file_size):
+def _mach_binary(stream, header, machine, file_size, file_type):
     def thin(value):
         return (len(value) >= 16 and value[:4] == b"\xcf\xfa\xed\xfe"
                 and int.from_bytes(value[4:8], "little") == machine
-                and int.from_bytes(value[12:16], "little") == 2)
+                and int.from_bytes(value[12:16], "little") == file_type)
 
     if thin(header):
         return True
@@ -86,8 +86,8 @@ def _mach_executable(stream, header, machine, file_size):
     return False
 
 
-def check_native_binary(path):
-    """Reject scripts, foreign OS executables and incompatible CPU architectures."""
+def check_native_binary(path, *, shared_library=False):
+    """Reject scripts, foreign OS binaries and incompatible CPU architectures."""
     path, info = regular_file(path)
     arch = native_arch()
     system = system_name()
@@ -98,11 +98,11 @@ def check_native_binary(path):
             if system == "linux":
                 machine = 62 if arch == "x86_64" else 183
                 valid = (header[:6] == b"\x7fELF\x02\x01"
-                         and int.from_bytes(header[16:18], "little") in (2, 3)
+                         and int.from_bytes(header[16:18], "little") in ((3,) if shared_library else (2, 3))
                          and int.from_bytes(header[18:20], "little") == machine)
             elif system == "macos":
                 machine = 0x01000007 if arch == "x86_64" else 0x0100000C
-                valid = _mach_executable(stream, header, machine, info.st_size)
+                valid = _mach_binary(stream, header, machine, info.st_size, 6 if shared_library else 2)
             elif system == "windows" and header[:2] == b"MZ":
                 offset = int.from_bytes(header[60:64], "little")
                 if 64 <= offset <= min(info.st_size - 26, MIB):
@@ -112,10 +112,11 @@ def check_native_binary(path):
                     flags = int.from_bytes(pe[22:24], "little")
                     valid = (pe[:4] == b"PE\0\0"
                              and int.from_bytes(pe[4:6], "little") == machine
-                             and bool(flags & 2) and not flags & 0x2000
+                             and bool(flags & 2) and bool(flags & 0x2000) == shared_library
                              and pe[24:26] == b"\x0b\x02")
     if not valid:
-        raise ModelError("The server must be a native executable for this OS and CPU architecture.")
+        kind = "shared library" if shared_library else "executable"
+        raise ModelError(f"The runtime must be a native {kind} for this OS and CPU architecture.")
 
 
 def _library_name(name):

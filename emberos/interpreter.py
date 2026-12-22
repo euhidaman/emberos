@@ -51,11 +51,14 @@ def validate_steps(steps, offered):
         if (set(params) - set(schema)
                 or any(item["required"] and key not in params for key, item in schema.items())):
             raise PolicyError("Invalid step arguments.")
-        for key, value in params.items():
-            if value is None and schema[key].get("default", False) is None:
+        for key, spec in schema.items():
+            value = params[key] if key in params else spec.get("default")
+            if value is None and not spec["required"] and "default" in spec and spec["default"] is None:
                 continue
-            if not validate_value(value, schema[key]["type"]):
+            if not validate_value(value, spec["type"]):
                 raise PolicyError("Invalid step argument type.")
+            if ("min" in spec and value < spec["min"]) or ("max" in spec and value > spec["max"]):
+                raise PolicyError("Invalid step argument value.")
         seen[ident] = offered[name]
     return steps
 

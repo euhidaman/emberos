@@ -17,6 +17,7 @@ class Job:
         self.state = "running"
         self.voice_id = None
         self.voice_ids = set()
+        self.pause_generation = 0
 
     def checkpoint(self, timeout=None):
         """Wait at a pause boundary. Return True if Stop was requested."""
@@ -44,6 +45,7 @@ class Job:
                 self.state = "stopping"
                 self.voice_id = None
             elif action == "pause" and self.state in ("running", "pausing", "paused"):
+                self.pause_generation += 1
                 if self.state == "running":
                     self.state = "pausing"
                 self.voice_id = None
@@ -52,6 +54,7 @@ class Job:
                 if voice_id in self.voice_ids:
                     return False
                 self.voice_ids.add(voice_id)
+                self.pause_generation += 1
                 self.voice_id = voice_id
                 if self.state == "running":
                     self.state = "pausing"
@@ -150,6 +153,13 @@ class AgentServer(ThreadingHTTPServer):
                     if detail:
                         data.update(detail=response, status="stopped")
                 else:
+                    pending = self.agent.pending_confirmation if self.agent else None
+                    if (pending and "needle_guard" in pending
+                            and pending["needle_guard"]["pause_generation"] != job.pause_generation):
+                        self.agent.pending_confirmation = None
+                        self.approval_id = None
+                        data = {"response": "The interrupted Needle proposal expired. Submit a new request.",
+                                "pending_confirmation": False}
                     job.state = "completed" if code < 400 else "failed"
                 data.update(request_id=job.ident, generation=job.generation,
                             task_state=job.state)

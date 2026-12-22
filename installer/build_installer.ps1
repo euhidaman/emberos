@@ -59,6 +59,7 @@ Section "Install"
     SetOutPath "`$INSTDIR\emberos"
     File "$ROOT\emberos\*.py"
     File "$ROOT\emberos\model_catalog.json"
+    File "$ROOT\emberos\needle_runtimes.json"
 
     SetOutPath "`$INSTDIR\use_cases"
     File "$ROOT\use_cases\*.py"

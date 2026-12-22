@@ -15,7 +15,7 @@ from typing import Any, Callable, Optional
 from emberos.config import ROOT_DIR
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, PolicyError,
                             authorize, normalize_arguments, path_observation,
-                            validate_value, OUTPUT_KEYS, DENIED, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY, ROOT_KEYS, PATH_KEYS, PATH_LIST_KEYS, ARGUMENT_LIMITS, UNREVIEWED_METRICS, REQUEST_ONLY)
+                            validate_value, OUTPUT_KEYS, DENIED, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY, ROOT_KEYS, PATH_KEYS, PATH_LIST_KEYS, ARGUMENT_LIMITS, UNREVIEWED_METRICS, REQUEST_ONLY, VALUE_SCHEMAS)
 
 
 logger = logging.getLogger("emberos.tools")
@@ -109,7 +109,10 @@ class ToolRegistry:
             params = {}
             for key, schema in tool.parameters.items():
                 default = signature.parameters[key].default
-                params[key] = {**schema, "required": default is inspect.Parameter.empty}
+                params[key] = {**schema, **VALUE_SCHEMAS[schema["type"]],
+                               "required": default is inspect.Parameter.empty}
+                if "items" in params[key]:
+                    params[key]["items"] = dict(params[key]["items"])
                 if ROOT_KEYS.get(tool.name) == key:
                     params[key]["required"] = True
                 elif default is not inspect.Parameter.empty:
@@ -135,16 +138,16 @@ class ToolRegistry:
         if not isinstance(params, dict) or set(params) - set(tool.parameters):
             raise PolicyError("Invalid tool arguments.")
         signature = inspect.signature(tool.func)
-        for key, value in params.items():
-            if value is None and signature.parameters[key].default is None:
-                continue
-            if not validate_value(value, tool.parameters[key]["type"]):
-                raise PolicyError(f"Invalid argument: {key}.")
         try:
             bound = signature.bind(**params)
         except TypeError as exc:
             raise PolicyError("Missing or invalid tool arguments.") from exc
         bound.apply_defaults()
+        for key, value in bound.arguments.items():
+            if value is None and signature.parameters[key].default is None:
+                continue
+            if key not in tool.parameters or not validate_value(value, tool.parameters[key]["type"]):
+                raise PolicyError(f"Invalid argument: {key}.")
         args, paths, overwrites = normalize_arguments(name, bound.arguments)
         input_keys = {
             "read_file": "path", "summarize_file": "path", "grep_file": "path",
@@ -487,7 +490,7 @@ class ToolRegistry:
         self.register(
             name="cpu_info",
             group='system',
-            description="Get CPU name, cores, frequency, and current usage",
+            description="Report current CPU details and usage when available. No historical measurements.",
             parameters={},
             func=_tool_cpu_info,
         )

@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Optional
@@ -21,12 +22,21 @@ def _get_root() -> Path:
 ROOT_DIR = _get_root()
 MODEL_CATALOG_PATH = ROOT_DIR / "emberos" / "model_catalog.json"
 MODEL_RUNTIME_TRUST_DIR = ROOT_DIR / "data" / "model-runtimes"
+NEEDLE_TRUST_FILES = tuple(ROOT_DIR / "emberos" / name for name in
+                           ("needle.py", "needle_worker.py", "needle_runtimes.json"))
 
 
 def protected_model_path(path):
     """Model actions cannot change the installed catalog or native approvals."""
     path = Path(path).absolute()
-    return path == MODEL_CATALOG_PATH or path.is_relative_to(MODEL_RUNTIME_TRUST_DIR)
+    files = (MODEL_CATALOG_PATH, *NEEDLE_TRUST_FILES)
+    directory = MODEL_RUNTIME_TRUST_DIR
+    if sys.platform == "darwin":
+        # Protect case variants on case-insensitive macOS volumes too.
+        path = Path(str(path).casefold())
+        files = tuple(Path(str(item).casefold()) for item in files)
+        directory = Path(str(directory).casefold())
+    return path in files or path.is_relative_to(directory)
 
 
 @dataclass

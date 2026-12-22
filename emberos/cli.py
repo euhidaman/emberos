@@ -449,16 +449,22 @@ def _show_status(console, base: str):
             svc = d.get("service", "?")
             _row(t, "Service",        svc,  ok=(svc == "running"))
             runtime = d.get("runtime_server", "?")
-            _row(t, "Runtime server", runtime, ok=(runtime in ("running", "stopped")))
+            _row(t, "Local runtime", runtime, ok=(runtime in ("running", "stopped")))
             _row(t, "Requested GPU mode", d.get("gpu_mode", "?"))
             family = d.get("active_model_family", d.get("model"))
             _row(t, "Model",          family or "Unloaded")
+            _row(t, "Model selection", d.get("configured_model_family", "?"))
+            if d.get("active_model_runtime"):
+                _row(t, "Model runtime", d["active_model_runtime"])
             if d.get("requested_model_backend"):
                 _row(t, "Runtime backend", d["requested_model_backend"])
             _row(t, "Task state",     d.get("task_state", "?"))
             _row(t, "Task ID",        d.get("request_id") or "None")
             _row(t, "Generation",     d.get("generation", "?"))
-            _row(t, "Inference port", d.get("server_port", "?"))
+            if d.get("active_model_runtime") == "cactus":
+                _row(t, "Inference transport", "Private pipe")
+            else:
+                _row(t, "Inference port", d.get("server_port", "?"))
             mem = d.get("memory_entries", 0)
             _row(t, "Memory entries", mem)
             snaps = d.get("has_snapshots", False)

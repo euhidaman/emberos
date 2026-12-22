@@ -17,8 +17,8 @@ CATALOG_PATH = MODEL_CATALOG_PATH
 CAPABILITIES = frozenset(("proposals", "text"))
 SERVER_RUNTIMES = frozenset(("llama.cpp", "llama.cpp-q1_0", "llama.cpp-q2_0", "bitnet"))
 NEEDLE_DISABLED = (
-    "Needle 3 is unavailable. EmberOS has no verified native Cactus .cact runtime "
-    "or proposal API for this platform."
+    "Needle 3 uses the Cactus .cact proposal interface. "
+    "The text runtime requires a verified local text model."
 )
 
 

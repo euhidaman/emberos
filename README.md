@@ -21,7 +21,7 @@ The service starts with no model process. Each text or speech request requires a
 
 CPU execution is the default. The default limit is two inference threads, a context of 4,096 tokens, and 512 output tokens. The model process has a 3,072 MiB memory limit and a 120-second request limit. The service checks available memory before it starts a model.
 
-The publisher catalog supports SmolLM2 360M, Qwen3 0.6B, Bonsai 1.7B, Bonsai 2 2B, BitNet, and Needle 3 data. Each model needs a separately approved native runtime. Needle 3 stays disabled until EmberOS has a verified native Cactus runtime and proposal API. Live inference remains unverified.
+The publisher catalog supports SmolLM2 360M, Qwen3 0.6B, Bonsai 1.7B, Bonsai 2 2B, BitNet, and Needle 3 data. Each model needs a separately approved native runtime. Needle 3 uses the pinned Cactus 4.2.2 CPU library for one-action proposals. Each proposal requires exact user approval. A local text model supplies answers, documents, and conversation context. Live inference in the current tree remains unverified.
 
 Use local Python wheels and model files for offline setup on each OS. Windows setup also accepts local BitNet data and a separately approved runtime release. See the [offline model pack instructions](desktop/README.md#offline-model-packs).
 

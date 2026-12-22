@@ -279,19 +279,30 @@ def authorize(principal, job_id, generation, tool, arguments, target, observatio
     return "allow"
 
 
+VALUE_SCHEMAS = {
+    "string": {"maxLength": 65536},
+    "boolean": {},
+    "integer": {"min": 0, "max": 2**63 - 1},
+    "number": {"min": -1000000, "max": 1000000},
+    "array": {"maxItems": 256, "items": {"type": "string", "maxLength": 4096}},
+}
+
+
 def validate_value(value, kind):
+    schema = VALUE_SCHEMAS.get(kind, {})
     if kind == "string":
-        return isinstance(value, str) and len(value) <= 65536 and "\x00" not in value
+        return isinstance(value, str) and len(value) <= schema["maxLength"] and "\x00" not in value
     if kind == "boolean":
         return type(value) is bool
     if kind == "integer":
-        return type(value) is int and 0 <= value <= 2**63 - 1
+        return type(value) is int and schema["min"] <= value <= schema["max"]
     if kind == "number":
-        return type(value) in (int, float) and abs(value) <= 1000000 and math.isfinite(value)
+        return (type(value) in (int, float) and schema["min"] <= value <= schema["max"]
+                and math.isfinite(value))
     if kind == "array":
-        return (isinstance(value, list) and len(value) <= 256
-                and all(isinstance(item, str) and len(item) <= 4096 and "\x00" not in item
-                        for item in value))
+        return (isinstance(value, list) and len(value) <= schema["maxItems"]
+                and all(isinstance(item, str) and len(item) <= schema["items"]["maxLength"]
+                        and "\x00" not in item for item in value))
     return False
 
 

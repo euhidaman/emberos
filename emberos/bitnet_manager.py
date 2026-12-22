@@ -61,8 +61,10 @@ class BitNetManager:
         self.cancelled = None
         self.paused = None
         self.wait_at_pause = None
+        self.pause_generation = None
         self.active_family = None
         self.active_backend = None
+        self.active_runtime = None
 
     @property
     def server_binary(self) -> Path:
@@ -75,6 +77,10 @@ class BitNetManager:
         return self._server_port
 
     def get_server_status(self):
+        # The private Cactus monitor retains its session leader until cleanup.
+        # A status request must never reap that process.
+        if self.active_runtime == "cactus":
+            return "running" if self._proc is not None else "stopped"
         process = self._proc
         return "running" if process is not None and process.poll() is None else "stopped"
 
@@ -261,6 +267,7 @@ class BitNetManager:
                     start_new_session=os.name != "nt",
                 )
                 self.active_family = pack.family
+                self.active_runtime = release.runtime
                 self.active_backend = "cuda" if layers else "cpu"
                 return supervise(
                     self._proc,
@@ -274,7 +281,7 @@ class BitNetManager:
                 raise RuntimeFailure("Cannot start or inspect the native model process.") from exc
             finally:
                 self._release_process()
-                self.active_family = self.active_backend = None
+                self.active_family = self.active_backend = self.active_runtime = None
 
     def _release_process(self):
         process = self._proc
@@ -286,6 +293,12 @@ class BitNetManager:
         """Check local pack and runtime availability without model startup."""
         self._limits()
         deadline = time.monotonic() + min(5, self.config.model_timeout_seconds)
+        if purpose == "proposals":
+            from emberos.needle import require_ready, select
+            entry = select(self.config)
+            if entry is not None:
+                require_ready(self.config, entry, lambda: self._wait_paused(deadline))
+                return
         discover_packs(self.config, lambda: self._wait_paused(deadline), purpose)
 
     def available(self, purpose="text"):

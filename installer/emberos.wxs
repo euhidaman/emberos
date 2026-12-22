@@ -66,6 +66,10 @@
         <File Id="File_emberos_29" Source="$(var.ProjectRoot)\emberos\voice.py" />
         <File Id="File_emberos_30" Source="$(var.ProjectRoot)\emberos\voice_audio.py" />
         <File Id="File_emberos_31" Source="$(var.ProjectRoot)\emberos\voice_client.py" />
+        <File Id="File_emberos_32" Source="$(var.ProjectRoot)\emberos\interpreter.py" />
+        <File Id="File_emberos_33" Source="$(var.ProjectRoot)\emberos\needle.py" />
+        <File Id="File_emberos_34" Source="$(var.ProjectRoot)\emberos\needle_worker.py" />
+        <File Id="File_emberos_35" Source="$(var.ProjectRoot)\emberos\needle_runtimes.json" />
         <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="emberos" Type="integer" Value="1" KeyPath="yes" />
         <RemoveFolder Id="Remove_emberos" On="uninstall" />
       </Component>

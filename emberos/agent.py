@@ -16,6 +16,7 @@ from emberos.tools import ToolRegistry, RECOVERABLE_OUTPUTS
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, MAX_CALLS,
                             PolicyError, authorize, digest, local_path, READ_ONLY)
 from emberos.interpreter import interpret, validate_steps
+from emberos.needle import route
 
 logger = logging.getLogger("emberos.agent")
 MAX_PREVIEW_BYTES = 512 * 1024
@@ -108,6 +109,7 @@ class EmberAgent:
         self.bitnet.cancelled = self._model_cancelled
         self.bitnet.paused = self._model_paused
         self.bitnet.wait_at_pause = self._model_pause_checkpoint
+        self.bitnet.pause_generation = self._pause_generation
 
     def _model_cancelled(self):
         """Check Stop without blocking a native process at a pause boundary."""
@@ -118,6 +120,9 @@ class EmberAgent:
         job = getattr(self, "job_token", None)
         return job is not None and job.state in ("pausing", "paused")
 
+    def _pause_generation(self):
+        return getattr(getattr(self, "job_token", None), "pause_generation", 0)
+
     def _model_pause_checkpoint(self, timeout):
         job = getattr(self, "job_token", None)
         if job is not None:
@@ -127,7 +132,7 @@ class EmberAgent:
         if self.llm is None:
             raise ModelError("The local model is unavailable. Manual controls remain available.")
         try:
-            self.llm.require_available("proposals")
+            self.llm.require_available("text")
         except ModelError as exc:
             raise ModelError(f"The local model is unavailable. {exc}") from exc
 
@@ -190,8 +195,11 @@ class EmberAgent:
                 return "Preview canceled."
             plan = {"action": pending["action"], "params": pending["params"]}
             approval = pending["approval"]
+            guard = pending.get("needle_guard")
+            if guard is not None:
+                self._check_needle_guard(guard)
             if decision == "approve":
-                result = self._execute_confirmed(plan, approval, identity)
+                result = self._execute_confirmed(plan, approval, identity, needle_guard=guard)
                 self._store_event(result)
                 return result
             if decision != "select" or type(file_index) is not int:
@@ -205,6 +213,8 @@ class EmberAgent:
             selected = ids[file_index - 1]
             result = self._queue_preview("undo_last", {"ids": [selected]},
                                          f"Recover {self.snapshot_mgr.describe(self.snapshot_mgr._load(selected))}?")
+            if guard is not None and self.pending_confirmation:
+                self.pending_confirmation["needle_guard"] = {**guard, "pause_generation": self._pause_generation()}
             self._store_event(result)
             return result
         return self._run(decide, invalidate=False)
@@ -291,13 +301,37 @@ class EmberAgent:
         return self._queue_preview("registry", {"calls": reviewed, "source": source},
                                    "Execute the listed actions.", "\n".join(lines))
 
-    def _execute_confirmed(self, action: dict, approval: Approval, preview_identity) -> str:
+    def _check_needle_guard(self, guard):
+        """Recheck the original offer and exact original action at approval."""
+        if digest(self.tools.list_tools()) != guard["registry_digest"]:
+            raise PolicyError("The available capabilities changed. Request a new preview.")
+        for call, expected in zip(guard["calls"], guard["decisions"]):
+            try:
+                args, observation, decision = self.tools.decision(
+                    call["tool"], call["params"], self._identity(), "proposal")
+            except (PolicyError, OSError, ValueError) as exc:
+                raise PolicyError("The proposed target or permission changed. Request a new preview.") from exc
+            if (args != call["params"] or observation != call["observation"]
+                    or decision != expected or decision == "deny"):
+                raise PolicyError("The proposed target or permission changed. Request a new preview.")
+
+    def _execute_confirmed(self, action: dict, approval: Approval, preview_identity, *, needle_guard=None) -> str:
         """Execute a previously confirmed action."""
         act = action.get("action")
         params = action.get("params", {})
+
+        def cancelled():
+            if self._cancelled():
+                return True
+            if needle_guard is not None and digest(self.tools.list_tools()) != needle_guard["registry_digest"]:
+                raise PolicyError("The available capabilities changed. Request a new preview.")
+            return False
+
         try:
             if self._cancelled():
                 return "Stopped."
+            if needle_guard is not None:
+                self._check_needle_guard(needle_guard)
             observation = self._plan_observation(act, params)
             if (not isinstance(approval, Approval)
                     or not approval.consume(preview_identity, action, observation)):
@@ -311,7 +345,7 @@ class EmberAgent:
                     params["folder"], params["move_plan"],
                     snapshot_mgr=self.snapshot_mgr,
                     operation="organize",
-                    cancelled=self._cancelled, job_id=self._journal_job(),
+                    cancelled=cancelled, job_id=self._journal_job(),
                 )
                 if result.get("interrupted"):
                     return (f"Stopped after {result['total_moved']} moves. "
@@ -334,12 +368,12 @@ class EmberAgent:
                                       approval.expires)
                     reviewed.append((call["id"], plan, permit))
                 for step_id, plan, permit in reviewed:
-                    if self._cancelled():
+                    if cancelled():
                         break
                     result = registry.execute_tool(
                         plan["tool"], plan["params"], identity=self._identity(),
                         source=params["source"], approval=permit,
-                        cancelled=self._cancelled,
+                        cancelled=cancelled,
                         snapshot_mgr=getattr(self, "snapshot_mgr", None),
                         journal_job_id=self._journal_job())
                     output = str(result.result) if result.success else f"Error: {result.error}"
@@ -348,15 +382,17 @@ class EmberAgent:
                         break
                 return "\n".join(results) or "Stopped."
             elif act == "remove_tasks":
+                if cancelled():
+                    return "Stopped."
                 count = self._task_mgr.remove_ids(params["ids"], params["records"])
                 return f"Removed {count} task(s)."
             elif act == "undo_last":
                 results = []
                 for ident in params["ids"]:
-                    if self._cancelled():
+                    if cancelled():
                         results.append("Stopped.")
                         break
-                    results.append(self.snapshot_mgr.rollback_by_id(ident, cancelled=self._cancelled))
+                    results.append(self.snapshot_mgr.rollback_by_id(ident, cancelled=cancelled))
                 return "\n".join(results)
             else:
                 return f"Unknown confirmed action: {act}"
@@ -443,15 +479,25 @@ class EmberAgent:
 
     def _process(self, user_input, attachments=()):
         role = "assistant"
+        identity = self._identity()
+        pause_generation = self._pause_generation()
+        needle = None
         try:
-            self._require_inference()
-            identity = self._identity()
-            proposal = interpret(self, user_input, attachments)
+            needle = route(self, user_input, attachments)
+            if needle is None:
+                self._require_inference()
+                proposal = interpret(self, user_input, attachments)
+            else:
+                proposal = needle.proposal
             if self._cancelled() or identity != self._identity():
                 return "Stopped."
+            if needle is not None and pause_generation != self._pause_generation():
+                raise ModelError("The interrupted Needle proposal expired. Submit a new request.")
             if "steps" in proposal:
-                response = self._dispatch_proposals(proposal["steps"])
-                role = "proposal" if self.pending_confirmation else "tool_result"
+                response = self._dispatch_proposals(
+                    proposal["steps"], force_preview=needle is not None,
+                    expected_registry=needle.registry_digest if needle is not None else None)
+                role = "proposal" if self.pending_confirmation else ("assistant" if needle else "tool_result")
             else:
                 response = proposal.get("answer", proposal.get("clarification"))
         except ModelError as exc:
@@ -460,16 +506,29 @@ class EmberAgent:
             response = "The optional local document reader is unavailable."
         except (PolicyError, OSError, ValueError, RecursionError) as exc:
             self.pending_confirmation = None
-            response = f"The policy stopped the action. {exc}"
-        if not self._cancelled() and isinstance(user_input, str):
+            response = ("The Needle proposal failed target or policy validation." if needle is not None
+                        else f"The policy stopped the action. {exc}")
+        if self._cancelled() or identity != self._identity():
+            self.pending_confirmation = None
+            return "Stopped."
+        if needle is not None and pause_generation != self._pause_generation():
+            self.pending_confirmation = None
+            response = "The interrupted Needle proposal expired. Submit a new request."
+            role = "assistant"
+        if isinstance(user_input, str):
             self._store_turn(user_input, response, role, attachments)
         return response
 
-    def _dispatch_proposals(self, calls):
+    def _dispatch_proposals(self, calls, *, force_preview=False, expected_registry=None):
         """Validate a complete proposal before any action takes effect."""
         registry = self.tools
         if not isinstance(calls, list) or not 1 <= len(calls) <= MAX_CALLS:
             return "Invalid proposal list."
+        descriptors = registry.list_tools() if force_preview else None
+        if force_preview:
+            if len(calls) != 1 or digest(descriptors) != expected_registry:
+                raise PolicyError("The available capabilities changed. Request a new preview.")
+            validate_steps(calls, {item["name"]: item for item in descriptors})
         prepared = []
         decisions = []
         seen_effects = set()
@@ -487,8 +546,31 @@ class EmberAgent:
                 prepared.append({**call, "params": args, "observation": observation})
                 decisions.append(decision)
         except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+            if force_preview:
+                return "The Needle proposal failed target or policy validation."
             return f"Invalid tool proposal. {exc}"
 
+        if not force_preview:
+            return self._dispatch_prepared(prepared, decisions)
+        guard = {"registry_digest": expected_registry, "calls": prepared, "decisions": decisions,
+                 "pause_generation": self._pause_generation()}
+        self._check_needle_guard(guard)
+        response = self._dispatch_prepared(prepared, decisions, force_preview=True)
+        if self.pending_confirmation:
+            self._check_needle_guard(guard)
+            self.pending_confirmation["needle_guard"] = guard
+            description = next(item["description"] for item in descriptors
+                               if item["name"] == prepared[0]["tool"])
+            pending = self.pending_confirmation
+            if (pending["action"] != "registry"
+                    or pending["params"]["calls"][0]["tool"] != prepared[0]["tool"]):
+                scope = json.dumps(prepared[0]["params"], ensure_ascii=True)
+                response = f"Arguments {scope}\n{response}"
+            response = f"Needle action preview.\n{description}\n{response}"
+        return response
+
+    def _dispatch_prepared(self, prepared, decisions, *, force_preview=False):
+        registry = self.tools
         undo = [call for call in prepared if call["tool"] == "undo"]
         if undo:
             if len(prepared) != 1:
@@ -518,7 +600,7 @@ class EmberAgent:
             if len(prepared) != 1:
                 return "Request file organization as a separate action."
             return self._preview_organize(organize[0]["params"]["folder"])
-        if "preview" in decisions:
+        if force_preview or "preview" in decisions:
             return self._preview_tools(prepared, "proposal")
         results = []
         for call in prepared:

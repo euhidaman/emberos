@@ -134,6 +134,7 @@ class EmberGUI:
         self._drag_y = 0
         self.last_tool = ""
         self.agent_status = "Ready"
+        self.model_status = "Unloaded"
 
         self.root = tk.Tk()
         self.root.overrideredirect(os.name == "nt")
@@ -931,6 +932,8 @@ class EmberGUI:
             except queue.Empty:
                 return
             self.has_snapshots = bool(task.get("has_snapshots"))
+            selection = task.get("configured_model_family")
+            self.model_status = task.get("active_model_family") or (f"{selection} (unloaded)" if selection else "Unloaded")
             if task.get("memory_entries") is not None:
                 self.memory_count = task["memory_entries"]
             if self.active_request == task.get("request_id") and self.active_request:
@@ -963,7 +966,7 @@ class EmberGUI:
             except (OSError, psutil.Error):
                 pass
         self.status_label.configure(
-            text=f"Status: {self.agent_status}  •  Model: Local Runtime  •  {metrics}  •  "
+            text=f"Status: {self.agent_status}  •  Model: {self.model_status}  •  {metrics}  •  "
                  f"Memory: {self.memory_count} conversations")
 
         def fetch():

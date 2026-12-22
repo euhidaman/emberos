@@ -15,23 +15,38 @@ from emberos.model_packs import ModelError
 class ProcessMonitor:
     """Inspect only the native child that the service owns."""
 
-    def __init__(self, process):
+    def __init__(self, process, *, retain_leader=False):
         self.process = process
         self.pid = process.pid
+        self.retain_leader = retain_leader and os.name != "nt"
+        self.waitid = self.retain_leader and all(hasattr(os, name) for name in ("waitid", "WNOWAIT"))
         if not sys.platform.startswith("linux"):
             try:
                 import psutil
             except ImportError as exc:
                 raise ModelError("Native model inspection requires the local psutil package.") from exc
             self._native = None
-            if self.is_running():
+            if (self.retain_leader and not self.waitid) or self.is_running():
                 try:
                     self._native = psutil.Process(self.pid)
                 except psutil.Error as exc:
-                    if self.is_running():
+                    if self.retain_leader or self.is_running():
                         raise ModelError("Cannot inspect the native model process.") from exc
 
     def is_running(self):
+        if self.waitid:
+            # Retain the child PID until the private group has been terminated.
+            # No other process can acquire that PID while the child is a zombie.
+            status = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            return status is None or status.si_pid == 0
+        if self.retain_leader:
+            # Some macOS Python builds lack waitid. Inspect the unreaped child
+            # through the required native process package instead.
+            import psutil
+            try:
+                return self._native.status() != psutil.STATUS_ZOMBIE
+            except psutil.Error as exc:
+                raise ModelError("Cannot inspect the private model process.") from exc
         return self.process.poll() is None
 
     def resident_bytes(self):
@@ -152,11 +167,24 @@ def bounded_command(command, capacity_mib):
         "os.execv(sys.argv[3], sys.argv[3:])\n"
     )
     capacity = "" if capacity_mib is None else str(capacity_mib)
-    return [sys.executable, "-B", "-c", code, str(os.getpid()), capacity, *command]
+    if getattr(sys, "frozen", False):
+        raise ModelError("The model runtime requires a separate Python interpreter.")
+    return [sys.executable, "-I", "-B", "-S", "-c", code, str(os.getpid()), capacity, *command]
 
 
 
-def release_process(process):
+def release_process(process, *, private_session=False):
+    if private_session and os.name != "nt":
+        if process.returncode is not None:
+            raise ModelError("The private process identity expired before cleanup.")
+        # The gated worker owns this group from launch. Its leader has not
+        # been reaped, even if it exited before a descendant closed a pipe.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=2)
+        return
     if process.poll() is None:
         # Model launches own a native session on POSIX. Signal only that
         # session when its leader is still the owned child.
@@ -192,7 +220,7 @@ def check_resident(monitor, capacity_bytes):
         raise RuntimeFailure("The local model started an unsupported child process.")
 
 
-def windows_job(process, capacity_bytes):
+def windows_job(process, capacity_bytes, *, cpu_seconds=None):
     """Bind the native child to a Windows job with a memory limit."""
     if os.name != "nt":
         return None
@@ -214,6 +242,9 @@ def windows_job(process, capacity_bytes):
             | win32job.JOB_OBJECT_LIMIT_ACTIVE_PROCESS)
         limits["BasicLimitInformation"]["ActiveProcessLimit"] = 1
         limits["ProcessMemoryLimit"] = capacity_bytes
+        if cpu_seconds is not None:
+            limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_PROCESS_TIME
+            limits["BasicLimitInformation"]["PerProcessUserTimeLimit"] = cpu_seconds * 10_000_000
         win32job.SetInformationJobObject(handle, win32job.JobObjectExtendedLimitInformation, limits)
         child = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE,
                                      False, process.pid)
@@ -230,16 +261,20 @@ def windows_job(process, capacity_bytes):
         raise ModelError("Cannot apply the Windows model process limits.") from exc
 
 
-def supervise(process, operation, checkpoint, capacity_bytes, *, pause=None, wait=None):
+def supervise(process, operation, checkpoint, capacity_bytes, *, pause=None, wait=None,
+              private_session=False, cpu_seconds=None):
     """Wait for real child I/O while the caller checks Stop and memory."""
     results = queue.Queue(maxsize=1)
     worker = None
     job_handle = None
     try:
-        monitor = ProcessMonitor(process)
+        monitor = ProcessMonitor(process, retain_leader=private_session)
+        checkpoint()
         check_resident(monitor, capacity_bytes)
         if monitor.is_running():
-            job_handle = windows_job(process, capacity_bytes)
+            job_handle = windows_job(process, capacity_bytes, cpu_seconds=cpu_seconds)
+        if private_session and os.name == "nt" and job_handle is None:
+            raise ModelError("Cannot contain the private model process.")
 
         def request():
             try:
@@ -247,6 +282,7 @@ def supervise(process, operation, checkpoint, capacity_bytes, *, pause=None, wai
             except Exception as exc:
                 results.put((False, exc))
 
+        checkpoint()
         worker = threading.Thread(target=request, daemon=True)
         worker.start()
         while True:
@@ -270,7 +306,7 @@ def supervise(process, operation, checkpoint, capacity_bytes, *, pause=None, wai
             return result
     finally:
         try:
-            release_process(process)
+            release_process(process, private_session=private_session)
         finally:
             if job_handle is not None:
                 job_handle.Close()

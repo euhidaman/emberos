@@ -121,7 +121,28 @@ internal sealed class EmberChat
             string path = PickFolder();
             if (path != null) await Operation("Organize " + path, "organize_folder", new Dictionary<string,object>{{"folder",path},{"preview_only",false}});
         };
-        window.ContentRendered += (s,e) => Find<TextBox>("Input").Focus();
+        window.ContentRendered += async (s,e) => {
+            Find<TextBox>("Input").Focus();
+            await RefreshModelStatus();
+        };
+    }
+
+    async Task RefreshModelStatus() {
+        var label = Find<TextBlock>("ModelStatus");
+        try {
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
+            using (var response = await client.GetAsync("status", timeout.Token)) {
+                response.EnsureSuccessStatusCode();
+                var data = json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
+                object active, selected;
+                var family = data.TryGetValue("active_model_family", out active) ? active as string : null;
+                var selection = data.TryGetValue("configured_model_family", out selected) ? selected as string : null;
+                label.Text = family ?? (selection == null ? "Unloaded" : selection + " (unloaded)");
+                label.ToolTip = "Local model selection. Needle 3 proposes one action per independent request.";
+            }
+        } catch (Exception) {
+            label.Text = "Model status unavailable";
+        }
     }
 
     string PickFolder() {
@@ -640,6 +661,7 @@ internal sealed class EmberChat
             foreach (string name in buttons) Find<Button>(name).IsEnabled=!voiceCapture;
             if (approval != null) approval.IsEnabled=!voiceCapture;
             Find<TextBox>("Input").Focus();
+            await RefreshModelStatus();
         }
     }
 

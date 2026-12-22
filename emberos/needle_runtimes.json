@@ -1,0 +1,58 @@
+{
+  "repository": "Cactus-Compute/cactus",
+  "revision": "7a7cdaecce37d83bea9060a1b8be81daba02c00c",
+  "version": "4.2.2",
+  "publisher_manifest": "releases/4.2.2/manifest.json",
+  "publisher_manifest_sha256": "bf121e6c66e933b0a310d39e36606509aff1e1aa4ff63aa7544683ee32b5e1a7",
+  "directory": "releases/4.2.2/python",
+  "platforms": {
+    "darwin-arm64": {
+      "wheel": "cactus_runtime-4.2.2-py3-none-macosx_11_0_arm64.whl",
+      "bytes": 824396,
+      "sha256": "093fc9d88ca1794d10a6e8e50435d013e2e18c25be571bdbda3da822a886c5a2",
+      "member": "cactus/libcactus.dylib",
+      "library_bytes": 1585120,
+      "library_sha256": "fdd7b4580bb740ea15fd5407ccfd12e334bbe40d7ed19aef162afb71fadebcd5"
+    },
+    "darwin-x86_64": {
+      "wheel": "cactus_runtime-4.2.2-py3-none-macosx_11_0_x86_64.whl",
+      "bytes": 873420,
+      "sha256": "add603876b4ece34ec82ddc03c08d6f3514f927345f7b29347548e2215b7e2ad",
+      "member": "cactus/libcactus.dylib",
+      "library_bytes": 1772400,
+      "library_sha256": "5a32b7d086615397dadbc5b4356282dab2f496431eece2a66db372df892607af"
+    },
+    "linux-arm64": {
+      "wheel": "cactus_runtime-4.2.2-py3-none-manylinux2014_aarch64.whl",
+      "bytes": 937998,
+      "sha256": "835f97473f618e9c78d0453c71bada103aa67cdae5f7b12b425414cf8e8bed7d",
+      "member": "cactus/libcactus.so",
+      "library_bytes": 2001392,
+      "library_sha256": "ab80d4be971aaded776330ce9a5541c57c99406199ee5c68d48dd7e42e8d2b12"
+    },
+    "linux-x86_64": {
+      "wheel": "cactus_runtime-4.2.2-py3-none-manylinux2014_x86_64.whl",
+      "bytes": 977019,
+      "sha256": "b4dd0d35c755825046cb35590f340d55acdae2b1521dccc571349049446a5944",
+      "member": "cactus/libcactus.so",
+      "library_bytes": 2158144,
+      "library_sha256": "239f2e5d2b7b58c82a6b2a6b2d226847db05b526394b5abe2fa732f798f7f1c9"
+    },
+    "win32-x86_64": {
+      "wheel": "cactus_runtime-4.2.2-py3-none-win_amd64.whl",
+      "bytes": 980129,
+      "sha256": "cedadc582783275ca081971b3d83881bb4636d6e22e6c6311d4f37172f5ff4e2",
+      "member": "cactus/libcactus.dll",
+      "library_bytes": 2068480,
+      "library_sha256": "b0e7cdb1258a7463c450376f642ca235fc630e2472ba1b6bf5585a31f86c5841"
+    },
+    "win32-arm64": {
+      "wheel": "cactus_runtime-4.2.2-py3-none-win_arm64.whl",
+      "bytes": 890974,
+      "sha256": "5d5dbb545690ca4860c9c682ceb5c13b91172f0d004a9455db483d79a22f8e92",
+      "member": "cactus/libcactus.dll",
+      "library_bytes": 1789952,
+      "library_sha256": "9c59ded7267eeb8252cbe8cfcbaac5c431b99faaefb9308c82bf8e1c1bda3666"
+    }
+  }
+}
