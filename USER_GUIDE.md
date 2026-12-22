@@ -2,7 +2,7 @@
 
 Use the [installation instructions](README.md#quick-start) to start the service and your client. Use the current user's account for routine use. Press Ctrl+C in the service terminal to stop the foreground service.
 
-In this guide, `python` refers to the selected Python 3.11 interpreter. On Windows, use `emberos.bat` in place of `python -B -m emberos.cli`.
+In this guide, `python` refers to the selected Python 3.11 interpreter. On Windows, use `.\scripts\windows\emberos.bat` in place of `python -B -m emberos.cli`.
 
 ## Text and speech requests
 
@@ -196,7 +196,7 @@ python -B -m emberos.cli operation observe_desktop
 python -B -m emberos.cli desktop-scope revoke
 ```
 
-In PowerShell, use the environment variable with `$env:EMBER_WINDOW_ID`. The Windows launcher `emberos.bat` accepts the same CLI arguments. The typed read works without a language model. Language requests still require a verified local model.
+In PowerShell, use the environment variable with `$env:EMBER_WINDOW_ID`. The Windows launcher `.\scripts\windows\emberos.bat` accepts the same CLI arguments. The typed read works without a language model. Language requests still require a verified local model.
 
 Use the [desktop guide](desktop/README.md#share-a-window) for native permissions and scope selection. Use the [OCR guide](docs/offline-models.md#cpu-ocr-packs) for an explicitly selected image crop. Revoke the grant with the manual control. Stop and Pause revoke an active task's grant. Discard preview and New conversation also revoke it.
 

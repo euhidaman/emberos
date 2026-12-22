@@ -1,26 +1,26 @@
 @echo off
 REM EmberOS-Windows CLI entry point
-REM Usage: emberos.bat [command]
+REM Usage from the project folder: scripts\windows\emberos.bat [command]
 REM   (no args)  — Start interactive REPL
 REM   desktop    - Launch the native C# desktop chat
 REM   gui        — Launch the Tkinter GUI window
 REM   repl       — Start interactive REPL
 REM   status | start | stop | query "text" | logs | install | uninstall
 
-setlocal
-set "ROOT=%~dp0"
+setlocal DisableDelayedExpansion
+for %%I in ("%~dp0..\..") do set "ROOT=%%~fI"
 if /i "%~1"=="desktop" (
-    call "%ROOT%desktop\launch.cmd"
+    call "%ROOT%\desktop\launch.cmd"
     exit /b
 )
-set "PYTHON=%ROOT%env\python-embed\python.exe"
+set "PYTHON=%ROOT%\env\python-embed\python.exe"
 
 if not exist "%PYTHON%" (
-    set "PYTHON=%ROOT%env\venv\Scripts\python.exe"
+    set "PYTHON=%ROOT%\env\venv\Scripts\python.exe"
 )
 
 if not exist "%PYTHON%" (
-    echo ERROR: Python runtime not found. Run setup.ps1 first.
+    echo ERROR: Python runtime not found. From the project folder, run scripts\windows\setup.ps1 first.
     exit /b 1
 )
 
@@ -33,7 +33,7 @@ popd
 exit /b %EMBER_EXIT%
 
 :gui
-if exist "%ROOT%env\venv\Scripts\python.exe" set "PYTHON=%ROOT%env\venv\Scripts\python.exe"
+if exist "%ROOT%\env\venv\Scripts\python.exe" set "PYTHON=%ROOT%\env\venv\Scripts\python.exe"
 start "" "%PYTHON%" -m emberos.gui
 set "EMBER_EXIT=%ERRORLEVEL%"
 popd

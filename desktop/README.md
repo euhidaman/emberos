@@ -75,11 +75,11 @@ Select Desktop actions in WPF or Review desktop actions in the portable client t
 
 ## Windows shortcuts
 
-Run `desktop\install-shortcuts.cmd` as the intended Windows user. Setup also creates the shortcuts unless you specify `-SkipShortcuts`. Open EmberOS from the Desktop or Start menu.
+Run `.\desktop\install-shortcuts.cmd` as the intended Windows user. Setup also creates the shortcuts unless you specify `-SkipShortcuts`. Open EmberOS from the Desktop or Start menu.
 
 The shortcut reuses the authenticated local API or starts the installed Python service. It supports the embedded interpreter and the virtual environment. It uses the Windows .NET Framework compiler for WPF. The direct WPF launch uses the same configured API port as the service. An SDK is optional.
 
-Closing the chat leaves the backend active. Run `desktop\remove-shortcuts.cmd` to remove the shortcuts. The command keeps your local data.
+Closing the chat leaves the backend active. Run `.\desktop\remove-shortcuts.cmd` to remove the shortcuts that setup creates. Run this command before you uninstall an installed copy. The installer removes its own Start menu entries. The shortcut removal command keeps your local data.
 
 Launcher diagnostics reside in `%LOCALAPPDATA%/EmberOS/logs/launcher.log`. Backend startup output resides in `%LOCALAPPDATA%/EmberOS/logs/backend-startup.log`. Use the foreground service if you need a terminal to stop it.
 
@@ -94,7 +94,7 @@ python -m pip install --isolated --disable-pip-version-check --no-index --only-b
 python -B -m emberos.tray
 ```
 
-On Windows, run `launch.ps1` to start or reuse the local service and request tray access. Select Task control from the tray to open the compact control. Select Stop task to request cancellation.
+On Windows, run `.\scripts\windows\launch.ps1` to start or reuse the local service and request tray access. Select Task control from the tray to open the compact control. Select Stop task to request cancellation.
 
 ## Optional local voice
 

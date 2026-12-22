@@ -17,7 +17,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-$ROOT = $PSScriptRoot
+$ROOT = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 function Invoke-EmberNative([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
@@ -28,7 +28,7 @@ function Invoke-EmberNative([string]$Program, [string[]]$Arguments) {
 
 try {
     if ($RebuildBitNet) {
-        throw "Use a separately verified native BitNet release. See desktop/README.md."
+        throw "Use a separately verified native BitNet release. See docs/offline-models.md."
     }
     if ($InstallBitNet -and (-not $BitNetModel -or -not $RuntimeDirectory -or -not $RuntimeSha256)) {
         throw "Use -BitNetModel, -RuntimeDirectory and -RuntimeSha256 with -InstallBitNet."
@@ -86,7 +86,7 @@ try {
                 'install','--no-index','--only-binary=:all:','--find-links',$wheelDirectory) + $packages)
         }
         Invoke-EmberNative $python @('-m','pip','--disable-pip-version-check','check')
-        Invoke-EmberNative $python @('-B','-c','import pathlib, sys, sysconfig; pathlib.Path(sysconfig.get_path("purelib"), "emberos_root.pth").write_text(sys.argv[1] + chr(10), encoding="utf-8")',$ROOT)
+        Invoke-EmberNative $python @('-B','-c','import pathlib, sys, sysconfig; pathlib.Path(sysconfig.get_path(''purelib''), ''emberos_root.pth'').write_text(sys.argv[1] + chr(10), encoding=''utf-8'')',$ROOT)
         Invoke-EmberNative $python @('-B','-c','import setuptools, psutil, rich, win32api, win32serviceutil, pystray, PIL, pyperclip, pygetwindow, requests, click, prompt_toolkit, emberos.service; assert emberos.service._HAS_WIN32')
         Invoke-EmberNative $python @('-B','-m','emberos.model_packs','catalog')
 
@@ -105,11 +105,11 @@ try {
         if (-not $SkipShortcuts) {
             Invoke-EmberNative cmd.exe @('/d','/c','desktop\install-shortcuts.cmd','/quiet')
         }
-        Write-Host "Setup complete. Start EmberOS with launch.ps1."
+        Write-Host "Setup complete. From the project folder, run scripts\windows\launch.ps1."
     } finally {
         Pop-Location
     }
 } catch {
-    Write-Error "Setup failed. $($_.Exception.Message) Use local Python 3.11 and -OfflineWheels."
+    Write-Error "Setup failed. $($_.Exception.Message) Use local Python 3.11 and -OfflineWheels." -ErrorAction Continue
     exit 1
 }

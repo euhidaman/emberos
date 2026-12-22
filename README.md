@@ -2,19 +2,17 @@
 
 **A Local AI Agentic Layer for your Operating System**
 
-EmberOS is a private desktop assistant for Windows, macOS, and Linux. It uses local models to propose actions from ordinary language. The shared service uses typed operations, exact approval previews, and file recovery. CPU execution is the default.
+EmberOS is a private desktop assistant for Windows, Linux, and macOS. It uses local models to propose actions from ordinary language. The shared service provides exact approval previews, typed operations, and file recovery. CPU execution is the default.
 
 **Caution.** Linux CPU tests with Needle 3 exposed tool selection errors. Check each proposed action and its arguments before approval.
 
-Use the command line or the soft-blue desktop control. Pause, Stop, recovery, and diagnostics work without model packs. Optional speech uses local CPU adapters. The [capability table](docs/verification.md#evidence-and-gaps) identifies tested features and native gaps.
-
 ## Quick start
 
-Use native Python 3.11 and an authorized directory of local wheels for your OS and CPU architecture. Set `EMBER_WHEELS` to that directory. Install Tk from local media for the portable desktop. No model download is necessary for startup.
+Use native Python 3.11 and an authorized directory of local wheels for your OS and CPU architecture. Set `EMBER_WHEELS` to the absolute path of that directory. Install Tk from local media for the portable desktop. Stop the service before setup. No model download is necessary for startup.
 
-### macOS and Linux
+Run the commands from the project directory.
 
-Run these commands from the project directory.
+### Linux and macOS
 
 ```sh
 python3.11 -m venv env/venv
@@ -33,27 +31,27 @@ python -B -m emberos.gui
 
 ### Windows
 
-Run setup from PowerShell in the project directory. Use the existing embedded Python or a native Python 3.11 installation.
+Use PowerShell 5.1 or later. Setup uses an existing embedded Python or native Python 3.11. Shortcut creation requires the Windows .NET Framework compiler.
 
 ```powershell
-.\setup.ps1 -OfflineWheels $env:EMBER_WHEELS -CpuOnly
-.\emberos.bat start
+.\scripts\windows\setup.ps1 -OfflineWheels $env:EMBER_WHEELS -CpuOnly
+.\scripts\windows\emberos.bat start
 ```
 
-In a second terminal, check the service. Open the WPF client or the portable Tk client.
+Use `-PythonExecutable` to specify a native interpreter. Use `-SkipShortcuts` for CLI or Tk setup without the WPF build.
+
+In a second terminal, check the service and open a client.
 
 ```powershell
-.\emberos.bat status
-.\desktop\launch.cmd
-# Alternative with Tk:
-.\emberos.bat gui
+.\scripts\windows\emberos.bat status
+.\scripts\windows\emberos.bat gui
 ```
 
-Use `-PythonExecutable` with setup to specify a native interpreter. Use `-SkipShortcuts` when you only need the CLI or Tk client.
+For WPF, run `.\desktop\launch.cmd`. To start or reuse the service with tray access, run `.\scripts\windows\launch.ps1`. See the [desktop guide](desktop/README.md#windows-shortcuts) for shortcuts and removal.
 
 ## Use EmberOS
 
-Use the selected Python interpreter for the commands below. On Windows, `emberos.bat` accepts the same CLI arguments.
+Use the selected Python interpreter on any OS. On Windows, `.\scripts\windows\emberos.bat` accepts the same CLI arguments.
 
 ```sh
 python -B -m emberos.cli --help
@@ -61,14 +59,21 @@ python -B -m emberos.cli repl
 python -B -m emberos.cli tools
 ```
 
-Use `query` or `repl` for language requests. Use `operation` for explicit typed operations. Use `approval` for exact preview decisions. The CLI also accepts one request per line from standard input in non-interactive REPL mode.
+Use `query` or `repl` for language requests. Import a verified [offline model pack and native runtime](docs/offline-models.md) for inference. Manual operations, approval, Pause, Stop, recovery, and diagnostics remain available without a model.
 
-Import a verified [offline model pack and native runtime](docs/offline-models.md) for language requests. The assistant reports unavailable inference if no compatible pack exists. The service starts without weights and releases the model after each completion.
+See the [user guide](USER_GUIDE.md) for controls, privacy, and recovery. See [desktop and voice](desktop/README.md) for optional local speech and native access.
 
-## Documentation
+## Repository guide
 
-- [User guide](USER_GUIDE.md) — manual controls, approval, privacy, and file recovery.
-- [Desktop and voice](desktop/README.md) — compact control, tray, shortcuts, and optional speech.
-- [Offline model packs](docs/offline-models.md) — publisher catalog, local imports, runtime trust, and CPU limits.
-- [Verification](docs/verification.md) — capability table, native smoke tests, and developer checks.
-- [Historical records](docs/history/README.md) — prior prototype reports and milestone evidence.
+| Directory | Contents |
+| --- | --- |
+| `emberos/` | Shared Python service, CLI, Tk client, and native adapters |
+| `use_cases/` | Typed operations |
+| `config/` | Default configuration |
+| `scripts/` | Python utilities and Windows entry points in `scripts/windows/` |
+| `desktop/` | Windows WPF project, launcher, and shortcut scripts |
+| `installer/` | Windows NSIS and WiX v3 installer definitions |
+| `tests/` | Regression tests and native smoke checks |
+| `docs/` | Offline models, verification, and historical records |
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before a change. See the [capability table and native test gaps](docs/verification.md#evidence-and-gaps) and the [historical records](docs/history/README.md).

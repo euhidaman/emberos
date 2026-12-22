@@ -588,7 +588,7 @@ Run the tests on an authorized computer with disposable copies of actual project
 **Windows**
 
 1. Start the local service with the installed Python interpreter and `-m emberos.service`.
-2. Start the WPF desktop with `desktop\launch.cmd`.
+2. Start the WPF desktop with `.\desktop\launch.cmd`.
 3. Repeat the voice control checks in the portable client with a Tk-capable interpreter and `-m emberos.gui`.
 
 **macOS**

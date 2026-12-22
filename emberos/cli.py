@@ -1,4 +1,4 @@
-"""CLI interface for EmberOS-Windows — Rich-styled REPL with prompt-toolkit."""
+"""CLI interface for EmberOS — Rich-styled REPL with prompt-toolkit."""
 
 from dataclasses import asdict
 import json
@@ -564,7 +564,7 @@ def install():
     import subprocess
     runtime_py = _runtime_python()
     if not runtime_py.exists():
-        click.echo(f"Python runtime not found at {runtime_py}. Run setup.ps1 first.")
+        click.echo(f"Python runtime not found at {runtime_py}. See the setup instructions in README.md.")
         return
     result = subprocess.run(
         [str(runtime_py), "-m", "emberos.service", "install"],
@@ -583,7 +583,7 @@ def uninstall():
     import subprocess
     runtime_py = _runtime_python()
     if not runtime_py.exists():
-        click.echo(f"Python runtime not found at {runtime_py}. Run setup.ps1 first.")
+        click.echo(f"Python runtime not found at {runtime_py}. See the setup instructions in README.md.")
         return
     result = subprocess.run(
         [str(runtime_py), "-m", "emberos.service", "remove"],

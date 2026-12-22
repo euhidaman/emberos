@@ -2,7 +2,7 @@
 
 ## Current policy checks
 
-Use the [current native smoke checks](../verification.md#local-policy-smoke-checks). Start the backend under the signed-in user account. Use `python -B -m emberos.cli status` to check the authenticated API. Use the desktop shortcut or `launch.ps1` for per-user startup.
+Use the [current native smoke checks](../verification.md#local-policy-smoke-checks). Start the backend under the signed-in user account. Use `python -B -m emberos.cli status` to check the authenticated API. See the [current quick start](../../README.md#quick-start) for per-user startup.
 
 The sections below record the earlier prototype and its test procedure. The current per-user backend supersedes the earlier system-service and raw HTTP commands.
 

@@ -118,7 +118,7 @@ The service accepts only releases with an approval record in this directory. Lan
 The Windows setup also accepts local BitNet data and release files.
 
 ```powershell
-.\setup.ps1 -OfflineWheels $env:EMBER_WHEELS -CpuOnly -InstallBitNet -BitNetModel $env:EMBER_MODEL_FILE -RuntimeDirectory $env:EMBER_RUNTIME_RELEASE -RuntimeSha256 $env:EMBER_RUNTIME_SHA256
+.\scripts\windows\setup.ps1 -OfflineWheels $env:EMBER_WHEELS -CpuOnly -InstallBitNet -BitNetModel $env:EMBER_MODEL_FILE -RuntimeDirectory $env:EMBER_RUNTIME_RELEASE -RuntimeSha256 $env:EMBER_RUNTIME_SHA256
 ```
 
 The legacy `-RebuildBitNet` option reports the requirement for a separately verified native release. No setup command downloads weights or builds from an unpinned remote source.

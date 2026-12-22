@@ -94,17 +94,20 @@ Section "Install"
     File "$ROOT\scripts\*.py"
     File "$ROOT\scripts\*.cs"
 
+    SetOutPath "`$INSTDIR\scripts\windows"
+    File "$ROOT\scripts\windows\setup.ps1"
+    File "$ROOT\scripts\windows\launch.ps1"
+    File "$ROOT\scripts\windows\emberos.bat"
+
     SetOutPath `$INSTDIR
-    File "$ROOT\setup.ps1"
-    File "$ROOT\launch.ps1"
-    File "$ROOT\emberos.bat"
     File "$ROOT\README.md"
     File "$ROOT\USER_GUIDE.md"
+    File "$ROOT\CONTRIBUTING.md"
 
     ; Create Start Menu shortcut
     CreateDirectory "`$SMPROGRAMS\EmberOS"
-    CreateShortCut "`$SMPROGRAMS\EmberOS\EmberOS Launch.lnk" "powershell.exe" "-ExecutionPolicy Bypass -File `"`$INSTDIR\launch.ps1`"" "`$INSTDIR\build\desktop\EmberOS.ico"
-    CreateShortCut "`$SMPROGRAMS\EmberOS\EmberOS Setup.lnk" "powershell.exe" "-ExecutionPolicy Bypass -File `"`$INSTDIR\setup.ps1`"" "" "" "" "" "Run first-time setup"
+    CreateShortCut "`$SMPROGRAMS\EmberOS\EmberOS Launch.lnk" "`$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-ExecutionPolicy Bypass -File `$\"`$INSTDIR\scripts\windows\launch.ps1`$\"" "`$INSTDIR\desktop\EmberOS.ico"
+    CreateShortCut "`$SMPROGRAMS\EmberOS\EmberOS Setup.lnk" "`$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-ExecutionPolicy Bypass -File `$\"`$INSTDIR\scripts\windows\setup.ps1`$\"" "`$INSTDIR\desktop\EmberOS.ico" 0 SW_SHOWNORMAL "" "Run first-time setup"
 
     ; Create uninstaller
     WriteUninstaller "`$INSTDIR\Uninstall.exe"
@@ -129,14 +132,15 @@ Section "Uninstall"
     RMDir "`$INSTDIR\docs"
     Delete "`$INSTDIR\README.md"
     Delete "`$INSTDIR\USER_GUIDE.md"
-    Delete "`$INSTDIR\setup.ps1"
-    Delete "`$INSTDIR\launch.ps1"
-    Delete "`$INSTDIR\emberos.bat"
+    Delete "`$INSTDIR\CONTRIBUTING.md"
     Delete "`$INSTDIR\Uninstall.exe"
     RMDir "`$INSTDIR"
 
     ; Remove shortcuts
-    RMDir /r "`$SMPROGRAMS\EmberOS"
+    Delete "`$SMPROGRAMS\EmberOS\EmberOS Launch.lnk"
+    Delete "`$SMPROGRAMS\EmberOS\EmberOS Setup.lnk"
+    Delete "`$SMPROGRAMS\EmberOS\Uninstall.lnk"
+    RMDir "`$SMPROGRAMS\EmberOS"
 SectionEnd
 "@
 

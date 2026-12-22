@@ -7,7 +7,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$ROOT = Split-Path -Parent $MyInvocation.MyCommand.Definition
+$ROOT = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $runtimePython = "$ROOT\env\python-embed\python.exe"
 if (-not (Test-Path $runtimePython)) {
     $runtimePython = "$ROOT\env\venv\Scripts\python.exe"
@@ -23,7 +23,7 @@ $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 # Check runtime exists
 if (-not (Test-Path $runtimePython)) {
     Write-Host "ERROR: Python runtime not found at $runtimePython" -ForegroundColor Red
-    Write-Host "Run setup.ps1 first."
+    Write-Host "From the project folder, run scripts\windows\setup.ps1 first."
     exit 1
 }
 
@@ -31,7 +31,7 @@ if (-not (Test-Path $runtimePython)) {
 Push-Location $ROOT
 try {
     & $runtimePython -B -m desktop.launcher --tray
-    if ($LASTEXITCODE -ne 0) { throw "The local launcher failed." }
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
 }
@@ -41,5 +41,5 @@ Add-Content -Path $launchLog -Value "$timestamp - EmberOS launched"
 
 Write-Host ""
 Write-Host "EmberOS service is ready. Tray launch requested." -ForegroundColor Green
-Write-Host "  - Use 'emberos.bat repl' for terminal interaction"
-Write-Host "  - Use 'emberos.bat status' to check status"
+Write-Host "  - Use 'scripts\windows\emberos.bat repl' from the project folder for terminal interaction"
+Write-Host "  - Use 'scripts\windows\emberos.bat status' from the project folder to check status"

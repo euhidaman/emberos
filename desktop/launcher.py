@@ -203,7 +203,7 @@ def run(tray=False, *, client_only=False):
     command = backend_command(python=Path(sys.executable) if tray else None)
     python = Path(command[0])
     if not python.is_file():
-        raise FileNotFoundError("Local Python is missing. Run setup.ps1 from the EmberOS folder.")
+        raise FileNotFoundError("Local Python is missing. Run scripts\\windows\\setup.ps1 from the EmberOS folder.")
     if os.path.normcase(str(Path(sys.executable).resolve())) != os.path.normcase(str(python.resolve())):
         raise RuntimeError("The launcher must use the installed Python interpreter. "
                            "Current interpreter: %s" % sys.executable)

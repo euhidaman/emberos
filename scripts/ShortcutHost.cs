@@ -66,7 +66,7 @@ internal static class ShortcutHost
             python = Path.Combine(root, @"env\venv\Scripts\python.exe");
         string helper = Path.Combine(root, @"desktop\launcher.py");
         if (!File.Exists(python))
-            throw new FileNotFoundException("Local Python is missing. Run setup from this EmberOS folder.", python);
+            throw new FileNotFoundException(@"Local Python is missing. Run scripts\windows\setup.ps1 from this EmberOS folder.", python);
         if (!File.Exists(helper))
             throw new FileNotFoundException("Launcher files are incomplete. Reapply the update.", helper);
 
