@@ -22,7 +22,7 @@ $ROOT = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 function Invoke-EmberNative([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) {
-        throw "The program failed with exit code $LASTEXITCODE."
+        throw "$Program failed with exit code $LASTEXITCODE."
     }
 }
 
@@ -37,14 +37,22 @@ try {
         throw "Use -InstallBitNet to import the local BitNet files."
     }
 
-    Push-Location $ROOT
+    $wheelDirectory = $null
+    if ($OfflineWheels) {
+        $wheelDirectory = (Resolve-Path -LiteralPath $OfflineWheels).Path
+        if (-not (Test-Path -LiteralPath $wheelDirectory -PathType Container)) {
+            throw "The offline wheel path must be a directory."
+        }
+    }
+
+    Push-Location -LiteralPath $ROOT
     try {
         $embedDir = "$ROOT\env\python-embed"
         $python = "$embedDir\python.exe"
-        if (-not (Test-Path $python -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
             $python = "$ROOT\env\venv\Scripts\python.exe"
         }
-        if (-not (Test-Path $python -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
             if ($PythonExecutable) {
                 $nativePython = (Resolve-Path -LiteralPath $PythonExecutable).Path
             } else {
@@ -55,14 +63,17 @@ try {
                 $nativePython = $nativeCommand.Source
             }
             if ($nativePython -like '*\Microsoft\WindowsApps\*' -or
-                    -not (Test-Path $nativePython -PathType Leaf)) {
+                    -not (Test-Path -LiteralPath $nativePython -PathType Leaf)) {
                 throw "Install native Python 3.11 from local media before setup."
             }
-            Invoke-EmberNative $nativePython @('-c', 'import sys; assert sys.version_info[:2] == (3, 11)')
+            Invoke-EmberNative $nativePython @('-c', 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else ''Native Python 3.11 is required.'')')
+            if (-not $wheelDirectory) {
+                throw "Supply -OfflineWheels or set EMBER_WHEELS to local Python 3.11 wheels."
+            }
             Invoke-EmberNative $nativePython @('-m', 'venv', "$ROOT\env\venv")
         }
 
-        Invoke-EmberNative $python @('-c', 'import sys; assert sys.version_info[:2] == (3, 11)')
+        Invoke-EmberNative $python @('-c', 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else ''Native Python 3.11 is required.'')')
         # Preserve a previously installed embedded Python environment.
         if ($python -eq "$embedDir\python.exe") {
             $pth = Get-ChildItem "$embedDir\*._pth" | Select-Object -First 1
@@ -77,15 +88,17 @@ try {
 
         $packages = @('pywin32','pystray','Pillow','requests','psutil','pyperclip','pygetwindow',
                       'rich','click','prompt-toolkit','setuptools')
-        if ($OfflineWheels) {
-            $wheelDirectory = (Resolve-Path -LiteralPath $OfflineWheels).Path
-            if (-not (Test-Path $wheelDirectory -PathType Container)) {
-                throw "The offline wheel directory is unavailable."
+        $previousPipConfig = $env:PIP_CONFIG_FILE
+        try {
+            $env:PIP_CONFIG_FILE = "nul"
+            if ($wheelDirectory) {
+                Invoke-EmberNative $python (@('-m','pip','--isolated','--disable-pip-version-check',
+                    'install','--no-index','--only-binary=:all:','--find-links',$wheelDirectory) + $packages)
             }
-            Invoke-EmberNative $python (@('-m','pip','--isolated','--disable-pip-version-check',
-                'install','--no-index','--only-binary=:all:','--find-links',$wheelDirectory) + $packages)
+            Invoke-EmberNative $python @('-m','pip','--isolated','--disable-pip-version-check','check')
+        } finally {
+            $env:PIP_CONFIG_FILE = $previousPipConfig
         }
-        Invoke-EmberNative $python @('-m','pip','--disable-pip-version-check','check')
         Invoke-EmberNative $python @('-B','-c','import pathlib, sys, sysconfig; pathlib.Path(sysconfig.get_path(''purelib''), ''emberos_root.pth'').write_text(sys.argv[1] + chr(10), encoding=''utf-8'')',$ROOT)
         Invoke-EmberNative $python @('-B','-c','import setuptools, psutil, rich, win32api, win32serviceutil, pystray, PIL, pyperclip, pygetwindow, requests, click, prompt_toolkit, emberos.service; assert emberos.service._HAS_WIN32')
         Invoke-EmberNative $python @('-B','-m','emberos.model_packs','catalog')

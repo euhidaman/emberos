@@ -101,7 +101,9 @@ class DesktopView(unittest.TestCase):
             alpha = original.convert("RGBA").getchannel("A").tobytes()
         icon = flame_icon()
         self.assertEqual(icon.getchannel("A").tobytes(),alpha)
-        self.assertTrue(all(red <= blue for red, green, blue, a in icon.getdata() if a))
+        rgba = icon.tobytes()
+        self.assertTrue(all(rgba[offset] <= rgba[offset + 2]
+                            for offset in range(0, len(rgba), 4) if rgba[offset + 3]))
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "EmberOS.ico"
             generate_icon(output)

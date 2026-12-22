@@ -59,9 +59,18 @@ class CatalogChecks(unittest.TestCase):
         for name in ("model_catalog.json", "model_catalog.py", "model_runtime.py",
                      "model_packs.py", "bitnet_manager.py"):
             self.assertIn(f"$(var.ProjectRoot)/emberos/{name}", sources)
-        nsis = (ROOT_DIR / "installer" / "build_installer.ps1").read_text()
-        self.assertIn('File "$ROOT\\emberos\\model_catalog.json"', nsis)
-        self.assertIn('File "$ROOT\\emberos\\*.py"', nsis)
+        script = self.root / "emberos.nsi"
+        icon = self.root / "EmberOS Setup.ico"
+        subprocess.run([sys.executable, "-B", str(ROOT_DIR / "scripts/generate_icon.py"), str(icon)],
+                       cwd=self.root, check=True, capture_output=True, timeout=20)
+        subprocess.run([sys.executable, "-B", str(ROOT_DIR / "installer/package.py"),
+                        "nsis", str(script), str(self.root / "EmberOS Setup.exe"), "--icon", str(icon)],
+                       cwd=self.root, check=True, capture_output=True, timeout=20)
+        nsis = script.read_text(encoding="utf-8-sig")
+        resources = [MODEL_CATALOG_PATH, *(ROOT_DIR / "emberos").glob("*.py")]
+        for path in resources:
+            quoted = str(path).replace("$", "$$").replace('"', r'$\"')
+            self.assertIn(f'File "{quoted}"', nsis)
 
     def test_catalog_import_rejects_real_non_model_files_for_all_families(self):
         for entry in self.catalog.values():

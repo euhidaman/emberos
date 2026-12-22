@@ -9,26 +9,36 @@ $ErrorActionPreference = "Stop"
 
 $ROOT = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $runtimePython = "$ROOT\env\python-embed\python.exe"
-if (-not (Test-Path $runtimePython)) {
+if (-not (Test-Path -LiteralPath $runtimePython -PathType Leaf)) {
     $runtimePython = "$ROOT\env\venv\Scripts\python.exe"
 }
 $logDir = "$ROOT\logs"
 $launchLog = "$logDir\launch.log"
 
-# Ensure log dir exists
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-
 $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 
 # Check runtime exists
-if (-not (Test-Path $runtimePython)) {
+if (-not (Test-Path -LiteralPath $runtimePython -PathType Leaf)) {
     Write-Host "ERROR: Python runtime not found at $runtimePython" -ForegroundColor Red
     Write-Host "From the project folder, run scripts\windows\setup.ps1 first."
     exit 1
 }
 
+if (-not (Test-Path -LiteralPath "$ROOT\desktop\launcher.py" -PathType Leaf)) {
+    Write-Host "ERROR: The desktop launcher is missing. Reapply the installation." -ForegroundColor Red
+    exit 1
+}
+# The tray is optional. Check its local dependencies before the service starts.
+& $runtimePython -B -c "import PIL, pystray, psutil"
+$trayExit = $LASTEXITCODE
+if ($trayExit -ne 0) {
+    Write-Host "ERROR: The tray is unavailable. Install the local tray wheels or use the CLI or Tk client." -ForegroundColor Red
+    exit $trayExit
+}
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+
 # Start or reuse the current user's local API.
-Push-Location $ROOT
+Push-Location -LiteralPath $ROOT
 try {
     & $runtimePython -B -m desktop.launcher --tray
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

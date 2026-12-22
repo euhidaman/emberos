@@ -10,14 +10,13 @@ EmberOS is a private desktop assistant for Windows, Linux, and macOS. It uses lo
 
 Use native Python 3.11 and an authorized directory of local wheels for your OS and CPU architecture. Set `EMBER_WHEELS` to the absolute path of that directory. Install Tk from local media for the portable desktop. Stop the service before setup. No model download is necessary for startup.
 
-Run the commands from the project directory.
+Run the commands from the project directory. See the [offline package guide](docs/packaging.md) for installation from local media, upgrades, and removal.
 
 ### Linux and macOS
 
 ```sh
-python3.11 -m venv env/venv
+python3.11 -B scripts/portable.py setup --wheels "$EMBER_WHEELS"
 . env/venv/bin/activate
-python -m pip install --isolated --disable-pip-version-check --no-index --only-binary=:all: --find-links "$EMBER_WHEELS" requests click rich prompt-toolkit psutil
 python -B -m emberos.service
 ```
 
@@ -31,7 +30,9 @@ python -B -m emberos.gui
 
 ### Windows
 
-Use PowerShell 5.1 or later. Setup uses an existing embedded Python or native Python 3.11. Shortcut creation requires the Windows .NET Framework compiler.
+For CLI and Tk with the base wheels, use the [portable setup](docs/packaging.md#windows).
+
+Use PowerShell 5.1 or later. The Windows setup uses an existing embedded Python or native Python 3.11. Shortcut creation requires the Windows .NET Framework compiler.
 
 ```powershell
 .\scripts\windows\setup.ps1 -OfflineWheels $env:EMBER_WHEELS -CpuOnly
@@ -72,7 +73,7 @@ See the [user guide](USER_GUIDE.md) for controls, privacy, and recovery. See [de
 | `config/` | Default configuration |
 | `scripts/` | Python utilities and Windows entry points in `scripts/windows/` |
 | `desktop/` | Windows WPF project, launcher, and shortcut scripts |
-| `installer/` | Windows NSIS and WiX v3 installer definitions |
+| `installer/` | Offline source package, payload manifest, and Windows installer definitions |
 | `tests/` | Regression tests and native smoke checks |
 | `docs/` | Offline models, verification, and historical records |
 

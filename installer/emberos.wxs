@@ -1,15 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="EmberOS-Windows" Language="1033" Version="1.0.0.0"
+  <Product Id="*" Name="EmberOS-Windows" Language="1033" Version="$(var.ProductVersion)"
            Manufacturer="EmberOS" UpgradeCode="A1B2C3D4-E5F6-7890-ABCD-EF1234567890">
     <Package InstallerVersion="200" Compressed="yes" InstallScope="perUser" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of EmberOS is already installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of EmberOS is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="EmberOSIcon.ico" SourceFile="$(var.SetupIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="EmberOSIcon.ico" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
         <Directory Id="INSTALLFOLDER" Name="EmberOS">
           <Directory Id="DIR_emberos" Name="emberos" />
+          <Directory Id="DIR_benchmarks" Name="benchmarks" />
+          <Directory Id="DIR_installer" Name="installer" />
           <Directory Id="DIR_use_cases" Name="use_cases" />
           <Directory Id="DIR_desktop" Name="desktop" />
           <Directory Id="DIR_scripts" Name="scripts">
@@ -128,6 +132,7 @@
         <File Id="File_scripts_2" Source="$(var.ProjectRoot)\scripts\download_model.py" />
         <File Id="File_scripts_3" Source="$(var.ProjectRoot)\scripts\generate_icon.py" />
         <File Id="File_scripts_4" Source="$(var.ProjectRoot)\scripts\patch_bitnet.py" />
+        <File Id="File_scripts_5" Source="$(var.ProjectRoot)\scripts\portable.py" />
         <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="scripts" Type="integer" Value="1" KeyPath="yes" />
         <RemoveFolder Id="Remove_scripts" On="uninstall" />
       </Component>
@@ -147,6 +152,7 @@
       <Component Id="Component_docs" Guid="*">
         <File Id="File_docs_1" Source="$(var.ProjectRoot)\docs\offline-models.md" />
         <File Id="File_docs_2" Source="$(var.ProjectRoot)\docs\verification.md" />
+        <File Id="File_docs_3" Source="$(var.ProjectRoot)\docs\packaging.md" />
         <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="docs" Type="integer" Value="1" KeyPath="yes" />
         <RemoveFolder Id="Remove_docs" On="uninstall" />
       </Component>
@@ -164,6 +170,27 @@
       </Component>
     </ComponentGroup>
 
+    <ComponentGroup Id="Files_benchmarks" Directory="DIR_benchmarks">
+      <Component Id="Component_benchmarks" Guid="*">
+        <File Id="File_benchmarks_1" Source="$(var.ProjectRoot)\benchmarks\README.md" />
+        <File Id="File_benchmarks_2" Source="$(var.ProjectRoot)\benchmarks\__init__.py" />
+        <File Id="File_benchmarks_3" Source="$(var.ProjectRoot)\benchmarks\latency.py" />
+        <File Id="File_benchmarks_4" Source="$(var.ProjectRoot)\benchmarks\metrics.py" />
+        <File Id="File_benchmarks_5" Source="$(var.ProjectRoot)\benchmarks\proposals.py" />
+        <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="benchmarks" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="Remove_benchmarks" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="Files_installer" Directory="DIR_installer">
+      <Component Id="Component_installer" Guid="*">
+        <File Id="File_installer_1" Source="$(var.ProjectRoot)\installer\package.py" />
+        <File Id="File_installer_2" Source="$(var.ProjectRoot)\installer\payload.txt" />
+        <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="installer" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="Remove_installer" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
     <ComponentGroup Id="Files_config" Directory="DIR_config">
       <Component Id="Component_config" Guid="*" NeverOverwrite="yes" Permanent="yes">
         <File Id="File_config_1" Source="$(var.ProjectRoot)\config\default.json" />
@@ -178,11 +205,11 @@
         <Shortcut Id="LaunchShortcut" Name="EmberOS Launch"
                   Target="[SystemFolder]WindowsPowerShell\v1.0\powershell.exe"
                   Arguments="-ExecutionPolicy Bypass -File &quot;[#File_windows_2]&quot;"
-                  WorkingDirectory="INSTALLFOLDER" />
+                  WorkingDirectory="INSTALLFOLDER" Icon="EmberOSIcon.ico" IconIndex="0" />
         <Shortcut Id="SetupShortcut" Name="EmberOS Setup"
                   Target="[SystemFolder]WindowsPowerShell\v1.0\powershell.exe"
                   Arguments="-ExecutionPolicy Bypass -File &quot;[#File_windows_1]&quot;"
-                  WorkingDirectory="INSTALLFOLDER" />
+                  WorkingDirectory="INSTALLFOLDER" Icon="EmberOSIcon.ico" IconIndex="0" />
         <RemoveFolder Id="RemoveMenuFolder" On="uninstall" />
         <RegistryValue Root="HKCU" Key="Software\EmberOS" Name="Installed"
                        Type="integer" Value="1" KeyPath="yes" />
@@ -191,6 +218,8 @@
 
     <Feature Id="MainFeature" Title="EmberOS-Windows" Level="1">
       <ComponentGroupRef Id="Files_Core" />
+      <ComponentGroupRef Id="Files_benchmarks" />
+      <ComponentGroupRef Id="Files_installer" />
       <ComponentGroupRef Id="Files_emberos" />
       <ComponentGroupRef Id="Files_use_cases" />
       <ComponentGroupRef Id="Files_desktop" />

@@ -73,8 +73,19 @@ class NeedleBoundary(unittest.TestCase):
                    wix.findall(".//{http://schemas.microsoft.com/wix/2006/wi}File")]
         for name in ("needle.py", "needle_worker.py", "needle_runtimes.json", "interpreter.py"):
             self.assertIn(f"$(var.ProjectRoot)/emberos/{name}", sources)
-        nsis = (ROOT_DIR / "installer" / "build_installer.ps1").read_text()
-        self.assertIn('File "$ROOT\\emberos\\needle_runtimes.json"', nsis)
+        script = self.root / "emberos.nsi"
+        icon = self.root / "EmberOS Setup.ico"
+        subprocess.run([sys.executable, "-B", str(ROOT_DIR / "scripts/generate_icon.py"), str(icon)],
+                       cwd=self.root, check=True, capture_output=True, timeout=20)
+        subprocess.run([sys.executable, "-B", str(ROOT_DIR / "installer/package.py"),
+                        "nsis", str(script), str(self.root / "EmberOS Setup.exe"), "--icon", str(icon)],
+                       cwd=self.root, check=True, capture_output=True, timeout=20)
+        nsis = script.read_text(encoding="utf-8-sig")
+        resources = [ROOT_DIR / "emberos" / name for name in
+                     ("needle.py", "needle_worker.py", "needle_runtimes.json", "interpreter.py")]
+        for path in resources:
+            quoted = str(path).replace("$", "$$").replace('"', r'$\"')
+            self.assertIn(f'File "{quoted}"', nsis)
 
     def test_worker_substitution_and_links_rejected(self):
         copied = self.root / WORKER.name

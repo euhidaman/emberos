@@ -36,12 +36,74 @@ Use the Python environment from the [quick start](../README.md#quick-start). In 
 | Tray or menu access | Native test pending | Source check passed. Native test pending. | Source check passed. Native test pending. |
 | Compact task control | WPF XML and source checks passed. Native test pending. | Tk source check passed. Native test pending. | Tk source and loopback checks passed. Native window test pending. |
 | CPU latency and Stop evaluation | Native run pending | Native run pending | Real constrained model-free startup, read, Stop, and cleanup measurements passed. |
+| Offline package and installer inventory | NSIS and MSI static inventory and icon checks passed. Native builds and installations pending. | Shared source package checks passed on Linux. Native installation pending. | Real source archive, local wheel installation, upgrade, restart, Undo, and removal passed. |
+| Installed desktop and optional dependencies | Native Tk, WPF, and tray tests pending. | Native Tk and menu tests pending. | No Tk or pystray in the clean test environment. Explicit failure results observed. |
 
 The Linux integration tests use actual loopback services and copies of project files. Windows and macOS native results remain pending. The earlier Windows prototype evidence applies to its original build.
 
 The host reported CPU test 3178897 with Needle 3 and Cactus 4.2.2. It used 47 live capabilities, two CPU threads, and a 768 MiB child limit. The model selected uptime for a request about recent CPU load. No actions ran. The context check blocked a follow-up. Current model comprehension remains unverified.
 
 The registry offers native observation only after an authenticated manual grant. Native execution currently supports enabled two-state checkboxes. The service requires clear placement and an exact approval for each action. Focus, screen capture, clipboard access, and general input injection remain unavailable. Windows, macOS, and Wayland require native tests of permissions and placement.
+
+## Phase 13 offline package
+
+Use the [package guide](packaging.md) for the source archive, native installer commands, and the native validation matrix.
+
+### Phase 13 observed results
+
+The Git base was `09d588f2aa7cb4b622ec33395209bc21a91af54a` with the Phase 13 changes. The host used Python 3.11.4 and Linux x86-64 with kernel `5.14.0-741.37.1.el9_9.0.1.x86_64`. The CPU was an AMD EPYC 9655. Linux reported 810,951,446,528 bytes of system RAM.
+
+The test used two allowed CPU cores and a 4,294,967,296-byte address-space limit per process. It used private temporary directories and local system wheels. The interpreter used the x86-64-v3 CPU variant. Baseline x86-64 without AVX2 and a native 4 GiB computer remain unverified.
+
+The exact source archive had 93 files. The MSI resource inventory and the generated NSIS file inventory matched all destinations. Four WPF XAML resources and the application manifest passed XML and resource-name checks. The actual blue icon generator supplied the native installer icon. Native NSIS and WiX compilation remain unverified.
+
+The clean-install resource test used an archive of 433,768 bytes. Its SHA-256 digest was `32491f2f618ea722e22acbdde1463f5fdfb9fbb4ba6969cef7dbb6c27acda5bc`. Its payload used 1,486,886 bytes. The local Python environment used 53,229,096 regular file bytes, with symbolic links excluded. These values apply to the measured archive before the final evidence text update.
+
+Setup installed requests 2.34.2, click 8.5.1, rich 15.0.0, prompt-toolkit 3.0.53, psutil 7.0.0, and Pillow 12.3.0. The local wheels had the `+computecanada` build suffix. The actual pip dependency check reported no broken requirements. The clean environment had no Tk, pystray, torch, ONNX Runtime, Cactus, or NVIDIA module. The GUI, compact control, and tray commands each returned exit code 1 with the applicable unavailable-capability message.
+
+### Installed CPU measurements
+
+The installed environment ran the actual latency runner with three cold starts and five warm samples per start. Each idle interval was 1 second. The hash seed was 31 and the time zone was UTC. The service copy digest was `2377f0b8b114c186c20d06bd486e7780073f81411a29da9e82f80f269c1b9ee4`.
+
+| Measurement | Samples | Failures | Median | p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Startup to authenticated ready (ms) | 3 | 0 | 203.84 | 214.00 |
+| Warm authenticated status (ms) | 15 | 0 | 1.16 | 2.33 |
+| Approved document read (ms) | 15 | 0 | 8.55 | 29.99 |
+| Active Stop acknowledgement (ms) | 8 | 0 | 1.89 | 2.03 |
+| Active Stop to observed quiescence (ms) | 8 | 0 | 4.01 | 4.16 |
+| Idle CPU seconds per wall second | 3 | 0 | 0 | 0 |
+| Idle resident memory (bytes) | 3 | 0 | 38,981,632 | 39,002,112 |
+| Peak service resident memory (bytes) | 3 | 0 | 42,782,720 | 42,893,312 |
+
+All 15 Stop attempts succeeded. Seven canceled submissions and eight stopped active diagnostics. All three services exited with code 0 and left zero credential files. Six idle and final process checks found zero direct children and zero mapped libraries with the checked accelerator and model prefixes. The runtime remained stopped.
+
+The separate setup trace recorded four IP binds to loopback and zero IP connection attempts. The final prior-version upgrade trace recorded eight loopback binds, eleven loopback connections, and 75 send calls without an explicit IP destination. Both traces found zero non-loopback IP attempts. The resource measurements do not establish that the host has no accelerator drivers.
+
+### Upgrade and recovery
+
+The upgrade test used a source installation of the actual published base. Its Python environment used the previous offline dependency list. The service saved an approved note from the contributor guide and moved a separate copy after an exact approval.
+
+The portable upgrade replaced 91 package files. It preserved six configuration and data files byte for byte. It retained the Python virtual environment. A second offline setup installed Pillow and passed pip checks. The restarted service rejected the old approval. It returned the original note and restored the moved guide to its exact original contents through Undo.
+
+The removal command deleted 91 package files. All six retained configuration and data files matched their state after recovery. The guide and Python environment remained available. Both service processes exited cleanly. A first test request omitted the required memory revision field. The corrected test passed on a fresh prior-version installation.
+
+A separate regression caused a real POSIX directory permission error during an update. The package tool restored every prior payload file and released the update directory. The next update passed. Other checks covered a missing resource, an existing destination, a redirected file, and an active or interrupted update directory.
+
+### Phase 13 verification status
+
+The published base discovers 284 regression tests. This phase adds nine tests. Three constrained full runs passed 293 tests each. The original interpreter used seed 17 and UTC. The clean-installed interpreter used seed 991 and America/Toronto. The reverse-order run used seed 83, America/Toronto, and a 1 ms thread interval. The focused package, guide, catalog, and Needle suites passed 8, 7, 17, and 25 tests. All 82 Python syntax checks and seven XML checks passed.
+
+The original installer source assertions changed to checks of the generated NSIS inventory. The initial clean-installed suite exposed the absent Pillow dependency. The final base setup includes Pillow. The newer Pillow emitted a warning for the prior icon pixel API. The icon generator now uses RGBA bytes and retains the original alpha and blue color checks. The earlier fixture-based regressions remain in the total.
+
+| Native target | Evidence | Pending checks |
+| --- | --- | --- |
+| Windows x86-64 and ARM64 | MSI and NSIS inventory, shortcut, icon, and WPF XML checks | Native compile, installation, upgrade, removal, Python and Tk setup, permissions, desktop, voice, and resource measurements |
+| macOS x86-64 and ARM64 | Shared portable package and entry point checks on Linux | Native installation, upgrade, removal, permissions, desktop, voice, and resource measurements |
+| Linux x86-64 | Actual clean CPU installation, prior-version upgrade, restart, Undo, removal, and latency | Native Tk and tray access, compositor checks for this package, physical audio, absent-driver hardware, and live model inference |
+| Linux ARM64 | Portable resource inventory | Native installation, upgrade, removal, desktop, voice, and resource measurements |
+
+No authorized live model, native Windows system, native macOS system, or ARM64 test system was available for this phase. Complete those checks on authorized native computers. Keep the model and physical audio evidence separate from the model-free software controls.
 
 ## Phase 12 CPU evaluation
 

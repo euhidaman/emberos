@@ -3,6 +3,7 @@ import re
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
+import tempfile
 import unittest
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree
@@ -17,7 +18,8 @@ class RepositoryGuides(unittest.TestCase):
     def guide_paths(self):
         return [ROOT_DIR / name for name in (
             "README.md", "USER_GUIDE.md", "CONTRIBUTING.md", "desktop/README.md",
-            "docs/offline-models.md", "docs/verification.md", "docs/history/README.md",
+            "docs/offline-models.md", "docs/verification.md", "docs/packaging.md",
+            "benchmarks/README.md", "docs/history/README.md",
             "docs/history/PROTOTYPE-AUDIT.md", "docs/history/PROTOTYPE-STATUS.md",
             "docs/history/WINDOWS-VERIFY.md", "docs/history/desktop-milestones.md",
         )]
@@ -63,6 +65,7 @@ class RepositoryGuides(unittest.TestCase):
     def test_wix_destinations_and_shortcuts(self):
         tree = ElementTree.parse(ROOT_DIR / "installer" / "emberos.wxs")
         ns = {"w": "http://schemas.microsoft.com/wix/2006/wi"}
+        self.assertEqual(tree.find(".//w:Package", ns).get("InstallScope"), "perUser")
         root = tree.find(".//w:Directory[@Id='INSTALLFOLDER']", ns)
         directories = {root.attrib["Id"]: PurePosixPath(".")}
 
@@ -90,12 +93,18 @@ class RepositoryGuides(unittest.TestCase):
                         self.assertEqual(relative, destination)
                     files[node.attrib["Id"]] = destination
                     installed.add(destination)
+                if directories.get(group.attrib["Directory"]) == PurePosixPath("config"):
+                    self.assertEqual(component.get("Permanent"), "yes")
+                    self.assertEqual(component.get("NeverOverwrite"), "yes")
                 if directories.get(group.attrib["Directory"]) == PurePosixPath("scripts/windows"):
                     self.assertIsNotNone(component.find("w:RemoveFolder[@On='uninstall']", ns))
                     self.assertNotEqual(component.get("Permanent"), "yes")
 
         self.assert_installed_paths(installed)
 
+        icon = tree.find(".//w:Icon[@Id='EmberOSIcon.ico']", ns)
+        self.assertEqual(icon.attrib["SourceFile"], "$(var.SetupIcon)")
+        self.assertEqual(tree.find(".//w:Property[@Id='ARPPRODUCTICON']", ns).get("Value"), icon.get("Id"))
         menu = tree.find(".//w:ComponentGroup[@Id='StartMenuShortcuts']", ns)
         self.assertEqual(menu.attrib["Directory"], "AppMenuFolder")
         component = menu.find("w:Component", ns)
@@ -107,51 +116,87 @@ class RepositoryGuides(unittest.TestCase):
             self.assertEqual(shortcut.attrib["Target"],
                              r"[SystemFolder]WindowsPowerShell\v1.0\powershell.exe")
             self.assertEqual(shortcut.attrib["WorkingDirectory"], "INSTALLFOLDER")
+            self.assertEqual(shortcut.attrib["Icon"], icon.attrib["Id"])
             argument = re.search(r'-File "\[#(\w+)\]"', shortcut.attrib["Arguments"])
             self.assertIsNotNone(argument)
             self.assertEqual(files[argument[1]], PurePosixPath("scripts/windows") / script)
 
     def assert_installed_paths(self, installed):
+        manifest = ROOT_DIR / "installer/payload.txt"
+        entries = manifest.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(entries), len(set(entries)))
+        self.assertEqual(installed, {PurePosixPath(entry) for entry in entries})
         required = self.guide_paths() + [ROOT_DIR / "scripts/windows" / name
                                          for name in WINDOWS_SCRIPTS]
+        for pattern in ("emberos/*.py", "emberos/*.json", "use_cases/*.py",
+                        "desktop/*.py", "desktop/*.cs", "desktop/*.xaml", "desktop/*.cmd",
+                        "desktop/*.ico", "desktop/*.csproj", "desktop/*.manifest",
+                        "scripts/*.py", "scripts/*.cs", "benchmarks/*.py",
+                        "config/default.json", "config/emberos.toml",
+                        "installer/package.py", "installer/payload.txt"):
+            required.extend(ROOT_DIR.glob(pattern))
         for path in required:
             with self.subTest(path=path):
                 self.assertIn(PurePosixPath(path.relative_to(ROOT_DIR).as_posix()), installed)
         for name in WINDOWS_SCRIPTS:
             self.assertNotIn(PurePosixPath(name), installed)
+        self.assertTrue(all(path.parts[0] not in {"env", "models", "data", "logs", "build", "tests"}
+                            for path in installed))
 
     def test_nsis_destinations_and_shortcuts(self):
-        script = (ROOT_DIR / "installer" / "build_installer.ps1").read_text(encoding="utf-8")
-        # PowerShell escapes NSIS dollar signs in its expandable here-string.
-        script = script.replace(chr(96) + "$", "$")
+        with tempfile.TemporaryDirectory(prefix="emberos NSIS ") as directory:
+            script_path = Path(directory) / "emberos.nsi"
+            output = Path(directory) / "EmberOS Setup.exe"
+            icon = Path(directory) / "EmberOS Setup.ico"
+            subprocess.run([sys.executable, "-B", str(ROOT_DIR / "scripts/generate_icon.py"), str(icon)],
+                           cwd=directory, check=True, capture_output=True, timeout=20)
+            from PIL import Image
+            with Image.open(icon) as generated:
+                rgba = generated.convert("RGBA").tobytes()
+                self.assertTrue(all(rgba[offset] <= rgba[offset + 2]
+                                    for offset in range(0, len(rgba), 4) if rgba[offset + 3]))
+            subprocess.run([sys.executable, "-B", str(ROOT_DIR / "installer/package.py"),
+                            "nsis", str(script_path), str(output), "--icon", str(icon)], cwd=directory,
+                           check=True, capture_output=True, timeout=20)
+            script = script_path.read_text(encoding="utf-8-sig")
+            quoted = str(icon.resolve()).replace("$", "$$").replace('"', r'$\"')
+            for define in ("MUI_ICON", "MUI_UNICON"):
+                self.assertIn(f'!define {define} "{quoted}"', script)
+
+        self.assertIn("RequestExecutionLevel user", script)
         install = script.split('Section "Install"\n', 1)[1].split("SectionEnd", 1)[0]
         uninstall = script.split('Section "Uninstall"\n', 1)[1].split("SectionEnd", 1)[0]
         installed = set()
         destination = None
+        overwrite = True
+        preserved = set()
         for line in install.splitlines():
             out = re.fullmatch(r'\s*SetOutPath "?(\$INSTDIR(?:\\[^"]+)?)"?', line)
             if out:
                 destination = PurePosixPath(out[1].removeprefix("$INSTDIR").lstrip("\\").replace("\\", "/"))
-            source = re.fullmatch(r'\s*File "\$ROOT\\([^"]+)"', line)
+            mode = re.fullmatch(r"\s*SetOverwrite (on|off)", line)
+            if mode:
+                overwrite = mode[1] == "on"
+            source = re.fullmatch(r'\s*File "([^"]+)"', line)
             if source:
-                matches = list(ROOT_DIR.glob(source[1].replace("\\", "/")))
-                self.assertTrue(matches, source[1])
+                path = Path(source[1].replace("$$", "$"))
+                self.assertTrue(path.is_file(), str(path))
+                relative = PurePosixPath(path.relative_to(ROOT_DIR).as_posix())
                 self.assertIsNotNone(destination)
-                for path in matches:
-                    relative = PurePosixPath(path.relative_to(ROOT_DIR).as_posix())
-                    target = destination / path.name
-                    self.assertEqual(relative, target)
-                    installed.add(target)
+                target = destination / path.name
+                self.assertEqual(relative, target)
+                self.assertNotIn(target, installed)
+                installed.add(target)
+                if not overwrite:
+                    preserved.add(target)
 
         self.assert_installed_paths(installed)
+        self.assertEqual(preserved, {PurePosixPath("config/default.json"),
+                                     PurePosixPath("config/emberos.toml")})
         deleted = {PurePosixPath(path.replace("\\", "/")) for path in
                    re.findall(r'(?m)^\s*Delete "\$INSTDIR\\([^"]+)"', uninstall)}
-        removed = {PurePosixPath(path.replace("\\", "/")) for path in
-                   re.findall(r'(?m)^\s*RMDir /r "\$INSTDIR\\([^"]+)"', uninstall)}
-        for path in installed:
-            if path.parts[0] != "config":
-                with self.subTest(uninstall=path):
-                    self.assertTrue(path in deleted or any(parent in removed for parent in path.parents))
+        self.assertEqual(deleted, installed - preserved | {PurePosixPath("Uninstall.exe")})
+        self.assertNotRegex(uninstall, r"(?im)^\s*RMDir /r ")
 
         # Resolve the quoted script and icon paths against the actual package.
         links = dict(re.findall(r'(?m)^\s*CreateShortCut "([^"]+)" (.+)$', install))
@@ -164,9 +209,9 @@ class RepositoryGuides(unittest.TestCase):
             target = PurePosixPath(argument[1].replace("\\", "/"))
             self.assertEqual(target, PurePosixPath("scripts/windows") / script_name)
             self.assertIn(target, installed)
-            icon = re.search(r'"\$INSTDIR\\([^"]+\.ico)"', command)
-            self.assertIsNotNone(icon)
-            self.assertIn(PurePosixPath(icon[1].replace("\\", "/")), installed)
+            self.assertIn(r'"$INSTDIR\Uninstall.exe"', command)
+            self.assertLess(install.index(r'WriteUninstaller "$INSTDIR\Uninstall.exe"'),
+                            install.index(f'CreateShortCut "{link}"'))
 
         self.assertIn(r'"$INSTDIR\Uninstall.exe"', links[r"$SMPROGRAMS\EmberOS\Uninstall.lnk"])
         self.assertIn(r'WriteUninstaller "$INSTDIR\Uninstall.exe"', install)
@@ -178,7 +223,8 @@ class RepositoryGuides(unittest.TestCase):
     def test_current_script_references(self):
         active = [path for path in self.guide_paths() if "history" not in path.parts]
         wix = ROOT_DIR / "installer/emberos.wxs"
-        active.extend((wix, ROOT_DIR / "installer/build_installer.ps1"))
+        active.extend((wix, ROOT_DIR / "installer/build_installer.ps1",
+                       ROOT_DIR / "installer/emberos.nsi.in"))
         for node in ElementTree.parse(wix).findall(".//{*}File"):
             source = node.attrib["Source"].removeprefix("$(var.ProjectRoot)\\")
             path = ROOT_DIR / source.replace("\\", "/")
@@ -189,6 +235,25 @@ class RepositoryGuides(unittest.TestCase):
             for match in re.finditer(r"\b(?:setup\.ps1|launch\.ps1|emberos\.bat)\b", content):
                 with self.subTest(path=path.relative_to(ROOT_DIR), reference=match[0]):
                     self.assertTrue(content[:match.start()].endswith("scripts/windows/"))
+
+    def test_wpf_resource_manifests(self):
+        desktop = ROOT_DIR / "desktop"
+        project = ElementTree.parse(desktop / "EmberOS.Desktop.csproj")
+        resources = set(project.find(".//EmbeddedResource").attrib["Include"].split(";"))
+        self.assertEqual(resources, {path.name for path in desktop.glob("*.xaml")})
+        command = (desktop / "launch.cmd").read_text(encoding="utf-8")
+        compiler_resources = dict(re.findall(r"/resource:desktop\\([^, ]+),([^ ]+)", command))
+        self.assertEqual(compiler_resources, {name: name for name in resources})
+        chat = (desktop / "Chat.cs").read_text(encoding="utf-8")
+        loaded = set(re.findall(r'Load<[^>]+>\("([^"]+\.xaml)"\)', chat))
+        self.assertEqual(loaded, resources)
+        for name in resources:
+            ElementTree.parse(desktop / name)
+        manifest = project.find(".//ApplicationManifest").text
+        self.assertIn(f"/win32manifest:desktop\\{manifest}", command)
+        tree = ElementTree.parse(desktop / manifest)
+        permission = tree.find(".//{*}requestedExecutionLevel")
+        self.assertEqual(permission.attrib, {"level": "asInvoker", "uiAccess": "false"})
 
     def test_documented_cli_commands(self):
         # Exercise the actual CLI from the checkout without starting a service.

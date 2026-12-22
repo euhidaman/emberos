@@ -159,7 +159,9 @@ def flame_icon():
     with Image.open(source) as original:
         icon = original.convert("RGBA")
     pixels = []
-    for red, green, blue, alpha in icon.getdata():
+    rgba = icon.tobytes()
+    for offset in range(0, len(rgba), 4):
+        red, green, blue, alpha = rgba[offset:offset + 4]
         if red > blue + 12 and red > green:
             # The orange flame has a range of highlights in the original.
             mix = min(1, green / max(red, 1))

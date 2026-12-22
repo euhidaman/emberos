@@ -1,0 +1,47 @@
+Unicode true
+!include "MUI2.nsh"
+!define MUI_ICON "@ICON@"
+!define MUI_UNICON "@ICON@"
+
+Name "EmberOS-Windows"
+OutFile "@OUTPUT@"
+InstallDir "$LOCALAPPDATA\EmberOS"
+InstallDirRegKey HKCU "Software\EmberOS\NSIS" "InstallDir"
+RequestExecutionLevel user
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+
+!insertmacro MUI_LANGUAGE "English"
+
+Section "Install"
+    SetShellVarContext current
+    SetOverwrite on
+@INSTALL_PAYLOAD@
+
+    SetOutPath "$INSTDIR"
+    CreateDirectory "$SMPROGRAMS\EmberOS"
+    WriteUninstaller "$INSTDIR\Uninstall.exe"
+    CreateShortCut "$SMPROGRAMS\EmberOS\EmberOS Launch.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-ExecutionPolicy Bypass -File $\"$INSTDIR\scripts\windows\launch.ps1$\"" "$INSTDIR\Uninstall.exe"
+    CreateShortCut "$SMPROGRAMS\EmberOS\EmberOS Setup.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-ExecutionPolicy Bypass -File $\"$INSTDIR\scripts\windows\setup.ps1$\"" "$INSTDIR\Uninstall.exe" 0 SW_SHOWNORMAL "" "Run first-time setup"
+    WriteRegStr HKCU "Software\EmberOS\NSIS" "InstallDir" "$INSTDIR"
+    CreateShortCut "$SMPROGRAMS\EmberOS\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
+SectionEnd
+
+Section "Uninstall"
+    SetShellVarContext current
+    ; Remove only package resources. Keep configuration and local user files.
+@UNINSTALL_PAYLOAD@
+    Delete "$INSTDIR\Uninstall.exe"
+    Delete "$SMPROGRAMS\EmberOS\EmberOS Launch.lnk"
+    Delete "$SMPROGRAMS\EmberOS\EmberOS Setup.lnk"
+    Delete "$SMPROGRAMS\EmberOS\Uninstall.lnk"
+    RMDir "$SMPROGRAMS\EmberOS"
+    DeleteRegKey HKCU "Software\EmberOS\NSIS"
+    RMDir "$INSTDIR"
+SectionEnd

@@ -27,14 +27,14 @@ if not exist "%PYTHON%" (
 pushd "%ROOT%"
 if errorlevel 1 exit /b 1
 if /i "%~1"=="gui" goto gui
-"%PYTHON%" -m emberos.cli %*
+"%PYTHON%" -B -m emberos.cli %*
 set "EMBER_EXIT=%ERRORLEVEL%"
 popd
 exit /b %EMBER_EXIT%
 
 :gui
 if exist "%ROOT%\env\venv\Scripts\python.exe" set "PYTHON=%ROOT%\env\venv\Scripts\python.exe"
-start "" "%PYTHON%" -m emberos.gui
+"%PYTHON%" -B -m emberos.gui
 set "EMBER_EXIT=%ERRORLEVEL%"
 popd
 exit /b %EMBER_EXIT%

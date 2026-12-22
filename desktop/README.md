@@ -2,7 +2,7 @@
 
 EmberOS has a portable Tk client for Windows, macOS, and Linux. Windows also has a WPF client. Both clients use the shared local service and task state.
 
-See the [quick start](../README.md#quick-start) for installation and launch commands.
+See the [quick start](../README.md#quick-start) and [offline package guide](../docs/packaging.md) for installation and launch commands.
 
 ## Compact task control
 
@@ -79,13 +79,13 @@ Run `.\desktop\install-shortcuts.cmd` as the intended Windows user. Setup also c
 
 The shortcut reuses the authenticated local API or starts the installed Python service. It supports the embedded interpreter and the virtual environment. It uses the Windows .NET Framework compiler for WPF. The direct WPF launch uses the same configured API port as the service. An SDK is optional.
 
-Closing the chat leaves the backend active. Run `.\desktop\remove-shortcuts.cmd` to remove the shortcuts that setup creates. Run this command before you uninstall an installed copy. The installer removes its own Start menu entries. The shortcut removal command keeps your local data.
+Closing the chat leaves the backend active. Run `.\desktop\remove-shortcuts.cmd` to remove the shortcuts that setup creates. Run this command before you uninstall an installed copy. The installer removes its own Start menu entries. The shortcut removal command keeps your local data. See the [package upgrade and removal procedure](../docs/packaging.md#upgrade-and-removal).
 
 Launcher diagnostics reside in `%LOCALAPPDATA%/EmberOS/logs/launcher.log`. Backend startup output resides in `%LOCALAPPDATA%/EmberOS/logs/backend-startup.log`. Use the foreground service if you need a terminal to stop it.
 
 ## Tray and menu
 
-Use the EmberOS menu in the portable client. For optional tray access, install Pillow and pystray from the local wheel directory. Use the native tray backend for your OS.
+Use the EmberOS menu in the portable client. For optional tray access, use the local Pillow and pystray wheels. Base setup includes Pillow. Use the native tray backend for your OS.
 
 On macOS and Linux, activate the same Python environment as the service.
 
