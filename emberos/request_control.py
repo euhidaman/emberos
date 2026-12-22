@@ -152,7 +152,7 @@ class AgentServer(ThreadingHTTPServer):
         self._revision = None
         self._events = threading.Condition()
         self._event_sequence = 0
-        self._event_epoch = uuid4().hex
+        self.service_epoch = uuid4().hex
         self._event_slots = threading.BoundedSemaphore(4)
         from emberos.suggestions import SuggestionScheduler
         self.suggestions = SuggestionScheduler(self)
@@ -180,10 +180,10 @@ class AgentServer(ThreadingHTTPServer):
         try:
             with self._events:
                 self._events.wait_for(
-                    lambda: self._closing or epoch != self._event_epoch
+                    lambda: self._closing or epoch != self.service_epoch
                     or after != self._event_sequence, timeout=10)
                 sequence = self._event_sequence
-            return {"epoch": self._event_epoch, "sequence": sequence,
+            return {"epoch": self.service_epoch, "sequence": sequence,
                     "task": self.task_status()}
         finally:
             self._event_slots.release()
@@ -247,7 +247,8 @@ class AgentServer(ThreadingHTTPServer):
             self._generation += 1
             self._conversation_generation += 1
             self.task_changed()
-            return {"generation": self._generation, "session_id": self.agent.session_id}
+            return {"generation": self._generation, "session_id": self.agent.session_id,
+                    "service_epoch": self.service_epoch}
 
     def reset_memory_context(self, job):
         """Publish a fresh conversation after an exclusive memory control."""
@@ -383,12 +384,12 @@ class AgentServer(ThreadingHTTPServer):
                     job.state = ("failed" if code >= 400 or job.failed or expired_needle
                                  or expired_language or expired_preview else "completed")
                 data.update(request_id=job.ident, generation=job.generation,
-                            task_state=job.state)
+                            task_state=job.state, service_epoch=self.service_epoch)
                 self.agent.interrupt_flag = False
                 self.agent.job_token = None
                 self._last_task = {"request_id": job.ident, "generation": job.generation,
                                    "task_state": job.state, "progress": job.view_progress(),
-                                   "action_title": job.action_title}
+                                   "action_title": job.action_title, "service_epoch": self.service_epoch}
                 data["progress"] = self._last_task["progress"]
                 data["action_title"] = job.action_title
                 if job.background_suggestion is not None:
@@ -438,7 +439,7 @@ class AgentServer(ThreadingHTTPServer):
                 result["revision_id"] = dialogue_id
             result.update(request_id=job.ident, generation=job.generation,
                           dialogue_id=dialogue_id, pause_generation=pause_generation,
-                          task_state="paused", pending_confirmation=False)
+                          task_state="paused", pending_confirmation=False, service_epoch=self.service_epoch)
             return result
 
     def finish_dialogue(self, ticket):
@@ -463,8 +464,10 @@ class AgentServer(ThreadingHTTPServer):
                 self.approval_id = None
                 self._last_task = {**self._last_task, "preview_discarded": True}
                 self.task_changed()
-                return {"pause_generation": None}
+                return {"request_id": ident, "generation": generation, "task_state": "discarded",
+                        "pause_generation": None, "service_epoch": self.service_epoch}
             if (job is None or ident != job.ident or generation != job.generation
+                    or (action == "resume" and self._dialogue is not None)
                     or (pause_generation is not None and pause_generation != job.pause_generation)
                     or not job.control(action, voice_id)):
                 return False
@@ -475,7 +478,9 @@ class AgentServer(ThreadingHTTPServer):
                 if job.background_suggestion is not None:
                     self.suggestions.invalidate(job.background_suggestion)
             self.agent.interrupt_flag = job.cancelled.is_set()
-            return {"pause_generation": job.pause_generation, "voice_id": job.voice_id}
+            return {"request_id": job.ident, "generation": job.generation,
+                    "task_state": job.state, "pause_generation": job.pause_generation,
+                    "voice_id": job.voice_id, "service_epoch": self.service_epoch}
 
     def revoke_desktop_scope(self):
         """Revoke the grant and discard idle previews that depend on it."""
@@ -523,6 +528,7 @@ class AgentServer(ThreadingHTTPServer):
                 status = {"busy": job is not None,
                     "request_id": job.ident if job else None,
                     "generation": self._generation,
+                    "service_epoch": self.service_epoch,
                     "conversation_generation": self._conversation_generation,
                     "task_state": job.state if job else "idle",
                     "pause_generation": job.pause_generation if job else None,

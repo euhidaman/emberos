@@ -7,7 +7,7 @@ import math
 import struct
 import threading
 from uuid import uuid4
-from emberos.local_access import verify_connection
+from emberos.local_access import read_token, verify_connection
 
 SAMPLE_RATE = 16000
 FRAME_MS = 20
@@ -70,23 +70,30 @@ class VoiceResult:
 class LocalTaskClient:
     """Use loopback directly, without a proxy or a model request."""
 
-    def __init__(self, port):
+    def __init__(self, port, *, authorization=None):
         if not 0 < port < 65536:
             raise ValueError("Invalid service port.")
         self.port = port
+        self._authorization = authorization
+
+    def for_turn(self):
+        # A service restart can reuse a task generation and an empty task ID.
+        return LocalTaskClient(self.port, authorization="Bearer " + read_token(self.port))
 
     def _request(self, method, path, data=None):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=2)
         try:
             body = json.dumps(data) if data is not None else None
             headers = verify_connection(conn, self.port)
+            if self._authorization is not None and headers["Authorization"] != self._authorization:
+                raise VoiceServiceChanged("The service changed. Select Talk or Listen again.")
             headers["Content-Type"] = "application/json"
             conn.request(method, path, body, headers)
-            response = conn.getresponse()
-            payload = response.read(16385)
-            if len(payload) > 16384:
-                raise ValueError("Invalid task response.")
-            return response.status, json.loads(payload)
+            with conn.getresponse() as response:
+                payload = response.read(16385)
+                if len(payload) > 16384:
+                    raise ValueError("Invalid task response.")
+                return response.status, json.loads(payload)
         finally:
             conn.close()
 
@@ -99,10 +106,17 @@ class LocalTaskClient:
     def control_reply(self, action, target, voice_id, *, pause_generation=None):
         fields = {"action": action, "request_id": target["request_id"],
                   "generation": target["generation"], "voice_id": voice_id}
+        if "service_epoch" in target:
+            fields["service_epoch"] = target["service_epoch"]
         if pause_generation is not None:
             fields["pause_generation"] = pause_generation
         code, data = self._request("POST", "/control", fields)
-        return data if code == 200 else None
+        if (code == 200 and data.get("request_id") == fields["request_id"]
+                and data.get("generation") == fields["generation"]
+                and ("service_epoch" not in fields
+                     or data.get("service_epoch") == fields["service_epoch"])):
+            return data
+        return None
 
     def control(self, action, target, voice_id, *, pause_generation=None):
         if pause_generation is None:
@@ -111,6 +125,10 @@ class LocalTaskClient:
 
 
 class VoiceControlError(RuntimeError):
+    pass
+
+
+class VoiceServiceChanged(VoiceControlError):
     pass
 
 
@@ -128,6 +146,7 @@ class VoiceTurn:
         self.held = False
         self.preview_invalidated = False
         self.observed_generation = None
+        self.service_epoch = None
         self.pause_generation = None
         self.closed = False
         self.lock = threading.Lock()
@@ -142,8 +161,10 @@ class VoiceTurn:
         if not self.current():
             return False
         self.flush()
+        self.client = self.client.for_turn()
         task = self.client.status()
         self.observed_generation = task["generation"]
+        self.service_epoch = task["service_epoch"]
         self.active = bool(task["busy"])
         self.has_preview = bool(task["has_preview"])
         self.target = task if self.active else task["last_task"]
@@ -230,4 +251,7 @@ class VoiceTurn:
                 return
             self.closed = True
             if self.held:
-                self.client.control("voice_keep", self.target, self.voice_id)
+                try:
+                    self.client.control("voice_keep", self.target, self.voice_id)
+                except VoiceServiceChanged:
+                    pass

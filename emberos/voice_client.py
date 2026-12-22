@@ -320,6 +320,7 @@ class VoiceClient:
                             request_id=turn.target["request_id"] if turn.target else None,
                             task_generation=turn.target["generation"] if turn.target else None,
                             observed_generation=turn.observed_generation,
+                            service_epoch=turn.service_epoch,
                             pause_generation=turn.pause_generation)
         except AudioReleaseError as exc:
             self._device_failed(exc)

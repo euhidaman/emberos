@@ -1,73 +1,138 @@
-<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-  <Color x:Key="BaseColor">#0B1933</Color>
-  <Color x:Key="AccentColor">#82C9FF</Color>
-  <Color x:Key="LightColor">#BCEBFF</Color>
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Color x:Key="BaseColor">#101F39</Color>
+  <Color x:Key="AccentColor">#8CCAFF</Color>
+  <Color x:Key="LightColor">#D4E9FF</Color>
   <Color x:Key="WarmColor">#172C50</Color>
   <SolidColorBrush x:Key="Ink" Color="{StaticResource BaseColor}"/>
   <SolidColorBrush x:Key="Accent" Color="{StaticResource AccentColor}"/>
-  <SolidColorBrush x:Key="Text" Color="#F3F8FF"/>
-  <SolidColorBrush x:Key="Muted" Color="#B9CDE9"/>
-  <SolidColorBrush x:Key="Surface" Color="#F5172C50"/>
-  <SolidColorBrush x:Key="Control" Color="#203D66"/>
-  <SolidColorBrush x:Key="Outline" Color="#4D92C6FF"/>
-  <SolidColorBrush x:Key="SkyBlue" Color="#89ABFF"/>
-  <SolidColorBrush x:Key="Danger" Color="#FF8CA3"/>
-  <LinearGradientBrush x:Key="WarmBackground" StartPoint="0,0" EndPoint="1,1">
-    <GradientStop Color="{StaticResource BaseColor}" Offset="0.28"/><GradientStop Color="{StaticResource WarmColor}" Offset="1"/>
-  </LinearGradientBrush>
-  <LinearGradientBrush x:Key="Flame" StartPoint="0,0" EndPoint="1,1">
-    <GradientStop Color="{StaticResource LightColor}" Offset="0"/><GradientStop Color="{StaticResource AccentColor}" Offset="0.52"/>
-    <GradientStop Color="#89ABFF" Offset="1"/>
-  </LinearGradientBrush>
-  <DropShadowEffect x:Key="Shadow" BlurRadius="16" Direction="270" ShadowDepth="3" Opacity="0.2"/>
+  <SolidColorBrush x:Key="Text" Color="#F4F8FF"/>
+  <SolidColorBrush x:Key="Muted" Color="#C4D5EE"/>
+  <SolidColorBrush x:Key="Surface" Color="#172C50"/>
+  <SolidColorBrush x:Key="Control" Color="#29466D"/>
+  <SolidColorBrush x:Key="Outline" Color="#647FA5"/>
+  <SolidColorBrush x:Key="SkyBlue" Color="#86B6F5"/>
+  <SolidColorBrush x:Key="Danger" Color="#FFD0D9"/>
+  <SolidColorBrush x:Key="WarmBackground" Color="#F2F6FC"/>
+  <SolidColorBrush x:Key="Flame" Color="{StaticResource LightColor}"/>
+  <SolidColorBrush x:Key="WorkspaceText" Color="#152B49"/>
+  <SolidColorBrush x:Key="WorkspaceMuted" Color="#425B7B"/>
+  <SolidColorBrush x:Key="WorkspaceSurface" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="WorkspaceControl" Color="#E8F0FC"/>
+  <SolidColorBrush x:Key="WorkspaceOutline" Color="#B7C9E2"/>
+  <SolidColorBrush x:Key="Cobalt" Color="#2459D6"/>
+  <SolidColorBrush x:Key="FocusRing" Color="#5789E8"/>
+  <DropShadowEffect x:Key="Shadow" BlurRadius="12" Direction="270" ShadowDepth="2" Opacity="0.12"/>
+
   <Style TargetType="Window">
     <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
-    <Setter Property="FontSize" Value="14"/><Setter Property="Foreground" Value="{StaticResource Text}"/>
+    <Setter Property="FontSize" Value="14"/>
+    <Setter Property="Foreground" Value="{StaticResource Text}"/>
     <Setter Property="Background" Value="{StaticResource Ink}"/>
+    <Setter Property="UseLayoutRounding" Value="True"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
   </Style>
+
   <Style x:Key="Card" TargetType="Border">
     <Setter Property="Background" Value="{StaticResource Surface}"/>
-    <Setter Property="CornerRadius" Value="20"/><Setter Property="Padding" Value="18"/>
-    <Setter Property="Effect" Value="{StaticResource Shadow}"/>
+    <Setter Property="CornerRadius" Value="12"/>
+    <Setter Property="Padding" Value="16"/>
   </Style>
-  <Style TargetType="TextBox">
-    <Setter Property="Foreground" Value="{StaticResource Text}"/><Setter Property="Background" Value="{StaticResource Control}"/>
-    <Setter Property="CaretBrush" Value="{StaticResource Accent}"/><Setter Property="Padding" Value="12,9"/>
-    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox">
-      <Border x:Name="Box" CornerRadius="12" BorderThickness="1" BorderBrush="Transparent" Background="{TemplateBinding Background}">
-        <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"/>
-      </Border><ControlTemplate.Triggers><Trigger Property="IsKeyboardFocusWithin" Value="True">
-        <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource Accent}"/>
-      </Trigger></ControlTemplate.Triggers>
-    </ControlTemplate></Setter.Value></Setter>
-  </Style>
-  <Style TargetType="Button">
-    <Setter Property="Foreground" Value="{StaticResource Text}"/><Setter Property="Background" Value="{StaticResource Control}"/>
-    <Setter Property="MinHeight" Value="38"/>
-    <Setter Property="Margin" Value="0,0,6,0"/><Setter Property="Padding" Value="13,8"/><Setter Property="Cursor" Value="Hand"/>
-    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-      <Grid><VisualStateManager.VisualStateGroups><VisualStateGroup x:Name="CommonStates">
 
-        <VisualState x:Name="Normal"/><VisualState x:Name="MouseOver"><Storyboard>
-          <DoubleAnimation Storyboard.TargetName="Halo" Storyboard.TargetProperty="Opacity" To="0.10" Duration="0"/>
-        </Storyboard></VisualState><VisualState x:Name="Pressed"><Storyboard>
-          <DoubleAnimation Storyboard.TargetName="Halo" Storyboard.TargetProperty="Opacity" To="0.18" Duration="0"/>
-        </Storyboard></VisualState><VisualState x:Name="Disabled"><Storyboard>
-          <DoubleAnimation Storyboard.TargetName="Face" Storyboard.TargetProperty="Opacity" To="0.45" Duration="0"/>
-        </Storyboard></VisualState></VisualStateGroup></VisualStateManager.VisualStateGroups>
-        <Border x:Name="Face" CornerRadius="12" BorderThickness="2" BorderBrush="Transparent" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
-          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
-        <Border x:Name="Halo" Background="White" Opacity="0" IsHitTestVisible="False" CornerRadius="12"/>
-      </Grid>
-      <ControlTemplate.Triggers>
-        <Trigger Property="IsKeyboardFocused" Value="True">
-          <Setter TargetName="Face" Property="BorderBrush" Value="{StaticResource SkyBlue}"/>
-        </Trigger>
-      </ControlTemplate.Triggers>
-    </ControlTemplate></Setter.Value></Setter>
+  <Style TargetType="TextBox">
+    <Setter Property="Foreground" Value="{StaticResource Text}"/>
+    <Setter Property="Background" Value="{StaticResource Control}"/>
+    <Setter Property="CaretBrush" Value="{StaticResource Text}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource Outline}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Padding" Value="10,8"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="TextBox">
+          <Border x:Name="Box" CornerRadius="8" BorderThickness="{TemplateBinding BorderThickness}"
+                  BorderBrush="{TemplateBinding BorderBrush}" Background="{TemplateBinding Background}">
+            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+              <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource FocusRing}"/>
+              <Setter TargetName="Box" Property="BorderThickness" Value="2"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="Box" Property="Opacity" Value="0.62"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+      <Trigger Property="IsReadOnly" Value="True">
+        <Setter Property="BorderBrush" Value="Transparent"/>
+      </Trigger>
+    </Style.Triggers>
   </Style>
+
+  <Style x:Key="WorkspaceTextBox" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+    <Setter Property="Foreground" Value="{StaticResource WorkspaceText}"/>
+    <Setter Property="Background" Value="{StaticResource WorkspaceSurface}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource WorkspaceOutline}"/>
+    <Setter Property="CaretBrush" Value="{StaticResource Cobalt}"/>
+  </Style>
+
+  <Style TargetType="Button">
+    <Setter Property="Foreground" Value="{StaticResource Text}"/>
+    <Setter Property="Background" Value="{StaticResource Control}"/>
+    <Setter Property="BorderBrush" Value="Transparent"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="MinHeight" Value="36"/>
+    <Setter Property="Margin" Value="0,0,6,0"/>
+    <Setter Property="Padding" Value="12,7"/>
+    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Grid>
+            <Border x:Name="Face" CornerRadius="8" BorderThickness="{TemplateBinding BorderThickness}"
+                    BorderBrush="{TemplateBinding BorderBrush}" Background="{TemplateBinding Background}"
+                    Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                RecognizesAccessKey="True"/>
+            </Border>
+            <Border x:Name="Halo" Background="{TemplateBinding Foreground}" Opacity="0"
+                    IsHitTestVisible="False" CornerRadius="8"/>
+            <Border x:Name="Focus" BorderBrush="{StaticResource FocusRing}" BorderThickness="2"
+                    CornerRadius="8" IsHitTestVisible="False" Visibility="Collapsed"/>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="Halo" Property="Opacity" Value="0.09"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="Halo" Property="Opacity" Value="0.17"/>
+            </Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True">
+              <Setter TargetName="Focus" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="Face" Property="Opacity" Value="0.55"/>
+              <Setter TargetName="Halo" Property="Opacity" Value="0"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="WorkspaceButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+    <Setter Property="Foreground" Value="{StaticResource WorkspaceText}"/>
+    <Setter Property="Background" Value="{StaticResource WorkspaceControl}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource WorkspaceOutline}"/>
+  </Style>
+
   <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-    <Setter Property="Background" Value="#215AB7"/><Setter Property="Foreground" Value="{StaticResource Text}"/>
+    <Setter Property="Background" Value="{StaticResource Cobalt}"/>
+    <Setter Property="Foreground" Value="White"/>
     <Setter Property="FontWeight" Value="SemiBold"/>
   </Style>
 </ResourceDictionary>

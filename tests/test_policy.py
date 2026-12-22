@@ -195,6 +195,20 @@ class PolicyIntegration(unittest.TestCase):
         self.assert_originals()
 
         preview = cli("operation", "delete_file", arguments)
+        review = approval_args(preview.stdout)
+        canceled = cli("task-control", "interrupt", review[3])
+        self.assertIn("Preview canceled", canceled.stdout)
+        self.assertNotEqual(cli(*review, check=False).returncode, 0)
+        self.assert_originals()
+
+        preview = cli("operation", "delete_file", arguments)
+        review = approval_args(preview.stdout)
+        subprocess.run([sys.executable, "-B", "-c", "from emberos.tray import _stop_task; _stop_task()"],
+                       cwd=client_root, capture_output=True, text=True, timeout=20, check=True)
+        self.assertNotEqual(cli(*review, check=False).returncode, 0)
+        self.assert_originals()
+
+        preview = cli("operation", "delete_file", arguments)
         cli(*approval_args(preview.stdout))
         self.assertFalse(target.exists())
         recovery = cli("recover")

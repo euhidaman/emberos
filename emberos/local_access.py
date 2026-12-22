@@ -151,12 +151,12 @@ def verify_connection(connection, port):
     token = read_token(port)
     challenge = challenge_headers(token)
     connection.request("GET", "/health", headers=challenge)
-    response = connection.getresponse()
-    valid = response.status == 200 and verify_proof(token, challenge, response.headers)
-    if not valid or response.will_close:
-        raise PermissionError("The local listener did not prove its identity.")
-    if len(response.read(1025)) > 1024:
-        raise PermissionError("Invalid local listener response.")
+    with connection.getresponse() as response:
+        valid = response.status == 200 and verify_proof(token, challenge, response.headers)
+        if not valid or response.will_close:
+            raise PermissionError("The local listener did not prove its identity.")
+        if len(response.read(1025)) > 1024:
+            raise PermissionError("Invalid local listener response.")
     return {"Authorization": "Bearer " + token}
 
 
@@ -227,6 +227,9 @@ def api_language(base, text, *, timeout):
         return api_post(f"{base}/dialogue", json={
             "input": text, "request_id": task["request_id"], "generation": task["generation"],
             "pause_generation": task["pause_generation"], "dialogue_id": uuid4().hex,
+            "service_epoch": task["service_epoch"],
         }, timeout=timeout)
-    return api_post(f"{base}/query", json={"input": text, "expected_generation": task["generation"]},
-                    timeout=timeout)
+    return api_post(f"{base}/query", json={
+        "input": text, "expected_generation": task["generation"],
+        "service_epoch": task["service_epoch"],
+    }, timeout=timeout)

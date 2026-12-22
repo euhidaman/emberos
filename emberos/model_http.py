@@ -98,13 +98,14 @@ def owned_request(process, port, method, path, *, deadline, token=None, payload=
         body = None if payload is None else json.dumps(payload, ensure_ascii=False,
                                                        allow_nan=False).encode("utf-8")
         connection.request(method, path, body, headers)
-        response = connection.getresponse()
-        if response.status not in (200, 401, 403, 503):
-            raise RuntimeFailure("The local runtime rejected the request.")
-        content = response.read(MAX_RESPONSE_BYTES + 1)
-        if len(content) > MAX_RESPONSE_BYTES:
-            raise ModelError("The local model response exceeds its size limit.")
-        return response.status, content
+        # A response with Connection: close owns its socket independently.
+        with connection.getresponse() as response:
+            if response.status not in (200, 401, 403, 503):
+                raise RuntimeFailure("The local runtime rejected the request.")
+            content = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(content) > MAX_RESPONSE_BYTES:
+                raise ModelError("The local model response exceeds its size limit.")
+            return response.status, content
     except (OSError, HTTPException) as exc:
         raise RuntimeFailure("The local model connection failed.") from exc
     finally:

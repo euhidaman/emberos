@@ -6,11 +6,13 @@ See the [quick start](../README.md#quick-start) and [offline package guide](../d
 
 ## Compact task control
 
-The compact control appears during an active task. Select Pause, Stop, or Details. Press F6 in the main panel to open the control. Press Escape twice to request Stop.
+Start the local service. Run `python -B -m emberos.gui --compact` to open the portable launcher. The Windows desktop client also accepts `--compact`.
 
-Move the control with its flame mark or the native window frame. The client saves its location locally. WPF uses a translucent surface when Windows permits it. Tk uses an opaque surface. On Wayland, the compositor manages the window.
+Select the blue flame to enter a request. Press F6 in the main window to open the task control. Select **Details** to open the full window. The desktop can restrict placement and transparency. The default position is near the top center of the available work area.
 
-Select Details for the main panel. Review the exact preview there. The compact control has no approval buttons. The progress track shows verified outcomes when the total is available. A static dot appears when the total is unknown.
+Type a request or select **Talk** for local voice input. The microphone stays off until you activate it. Select **Mute** to end capture. Review the draft before you select **Send**. Select **Read reply** to hear a response when local speech output is available. Voice input and output require local speech components and device access.
+
+Use **Pause** or **Stop** to control an active task. Press Escape twice to request Stop. Select **Details** to review a proposed operation. The compact control cannot approve an operation. Stop also cancels a pending preview.
 
 Select History for recent results and exceptions. Select Undo for recovery. Select New conversation when the service is idle to start a separate local context.
 

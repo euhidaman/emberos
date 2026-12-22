@@ -158,7 +158,10 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         elif self.path == "/restart":
             data = self._read_request() if self.headers.get("Content-Length", "0") != "0" else {}
             if data is not None:
-                self._exclusive(self._handle_restart, data.get("request_id"), interruptible=False)
+                if set(data) - {"request_id", "service_epoch"}:
+                    self._send_json(400, {"error": "Invalid restart fields."})
+                elif self._check_service_epoch(data):
+                    self._exclusive(self._handle_restart, data.get("request_id"), interruptible=False)
         elif self.path == "/status":
             self._handle_status()
         elif self.path == "/control":
@@ -229,6 +232,18 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "Invalid request."})
             return None
 
+    def _check_service_epoch(self, data, *, required=False):
+        epoch = data.get("service_epoch")
+        if epoch is None and not required:
+            return True
+        if not isinstance(epoch, str) or len(epoch) != 32:
+            self._send_json(400, {"error": "The request requires a valid service identity."})
+            return False
+        if epoch != self.server.service_epoch:
+            self._send_json(409, {"error": "The service changed. Request a new task status."})
+            return False
+        return True
+
     def _valid_text(self, data):
         user_input = data.get("input", "")
         attached_files = data.get("attached_files", [])
@@ -242,7 +257,7 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         data = self._read_request()
         if data is None:
             return
-        if set(data) - {"input", "attached_files", "request_id", "expected_generation", "voice"}:
+        if set(data) - {"input", "attached_files", "request_id", "expected_generation", "voice", "service_epoch"}:
             self._send_json(400, {"error": "Unknown query field."})
             return
         generation = data.get("expected_generation")
@@ -254,6 +269,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             return
         if data.get("voice") and generation is None:
             self._send_json(400, {"error": "A voice request requires its observed generation."})
+            return
+        if not self._check_service_epoch(data, required=data.get("voice", False)):
             return
         self._exclusive(lambda: self._query(data), data.get("request_id"),
                         expected_generation=generation)
@@ -284,12 +301,14 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         if data is None:
             return
         required = {"request_id", "generation", "pause_generation", "dialogue_id", "input"}
-        if (not required <= set(data) or set(data) - (required | {"voice", "attached_files"})
+        if (not required <= set(data) or set(data) - (required | {"voice", "attached_files", "service_epoch"})
                 or not data["request_id"] or not data["dialogue_id"]
                 or type(data["generation"]) is not int or data["generation"] < 1
                 or type(data["pause_generation"]) is not int or data["pause_generation"] < 1
                 or not self._valid_text(data)):
             self._send_json(400, {"error": "Invalid dialogue fields."})
+            return
+        if not self._check_service_epoch(data, required=data.get("voice", False)):
             return
         ticket = self.server.start_dialogue(data["request_id"], data["generation"],
                                             data["pause_generation"], data["dialogue_id"])
@@ -341,23 +360,27 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         if data is None:
             return
         ident = data.get("request_id")
-        if (set(data) != {"request_id"} or not isinstance(ident, str) or len(ident) != 32
+        if (set(data) - {"request_id", "service_epoch"} or not isinstance(ident, str) or len(ident) != 32
                 or any(char not in "0123456789abcdef" for char in ident)):
             self._send_json(400, {"error": "Invalid submission identity."})
+            return
+        if not self._check_service_epoch(data):
             return
         result = self.server.cancel_submission(ident)
         if result is None:
             self._send_json(409, {"error": "The submission is no longer current."})
         else:
-            self._send_json(200, result)
+            self._send_json(200, {**result, "service_epoch": self.server.service_epoch})
 
     def _handle_new_conversation(self):
         data = self._read_request()
         if data is None:
             return
-        if (set(data) != {"generation"} or type(data["generation"]) is not int
+        if (set(data) - {"generation", "service_epoch"} or type(data.get("generation")) is not int
                 or data["generation"] < 0):
             self._send_json(400, {"error": "Invalid conversation control."})
+            return
+        if not self._check_service_epoch(data):
             return
         result = self.server.new_conversation(data["generation"])
         if result is None:
@@ -542,10 +565,12 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         if data is None:
             return
         required = {"revision_id", "task_request_id", "task_generation"}
-        if (not required <= set(data) or set(data) - (required | {"request_id"})
+        if (not required <= set(data) or set(data) - (required | {"request_id", "service_epoch"})
                 or not data["revision_id"] or not data["task_request_id"]
                 or type(data["task_generation"]) is not int or data["task_generation"] < 1):
             self._send_json(400, {"error": "Invalid revision fields."})
+            return
+        if not self._check_service_epoch(data):
             return
         self._exclusive(self._revision, data.get("request_id"), revision=data)
 
@@ -610,8 +635,10 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         data = self._read_request()
         if data is None:
             return
-        if set(data) - {"steps", "request_id"} or "steps" not in data:
+        if set(data) - {"steps", "request_id", "service_epoch"} or "steps" not in data:
             self._send_json(400, {"error": "Invalid operation fields."})
+            return
+        if not self._check_service_epoch(data):
             return
         self._exclusive(lambda: self._operations(data), data.get("request_id"))
 
@@ -625,7 +652,7 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         if data is None:
             return
         required = {"decision", "approval_id", "preview_request_id", "preview_generation"}
-        if (set(data) - (required | {"request_id", "file_index"}) or not required <= set(data)
+        if (set(data) - (required | {"request_id", "file_index", "service_epoch"}) or not required <= set(data)
                 or not data["approval_id"] or not data["preview_request_id"]
                 or type(data["preview_generation"]) is not int or data["preview_generation"] < 1
                 or data["decision"] not in ("approve", "cancel", "select")
@@ -633,6 +660,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                 or ("file_index" in data and (type(data["file_index"]) is not int
                                              or data["file_index"] < 1))):
             self._send_json(400, {"error": "Invalid approval fields."})
+            return
+        if not self._check_service_epoch(data):
             return
         self._exclusive(lambda: self._approval(data), data.get("request_id"), preview=data)
 
@@ -695,6 +724,7 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                 status["configured_model_family"] = runtime.config.model_family
                 status["active_model_runtime"] = runtime.active_runtime
                 status["requested_model_backend"] = runtime.active_backend
+                status["active_model_backend"] = runtime.active_backend
             self._send_json(200, status)
         except Exception as e:
             self._send_json(500, {"error": str(e)})
@@ -703,8 +733,10 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         data = self._read_request()
         if data is None:
             return
-        if set(data) - {"action", "request_id", "generation", "voice_id", "pause_generation"}:
+        if set(data) - {"action", "request_id", "generation", "voice_id", "pause_generation", "service_epoch"}:
             self._send_json(400, {"error": "Unknown control field."})
+            return
+        if not self._check_service_epoch(data):
             return
         action = data.get("action")
         if action in ("interrupt", "pause", "resume", "voice_pause",
@@ -729,7 +761,7 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(409, {"error": "No matching task or invalid task state."})
         elif action == "rollback":
-            if set(data) - {"action", "request_id"}:
+            if set(data) - {"action", "request_id", "service_epoch"}:
                 self._send_json(400, {"error": "Invalid recovery fields."})
                 return
             self._exclusive(self._preview_undo, data.get("request_id"))

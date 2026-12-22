@@ -48,11 +48,21 @@ def _control_action(action: str, base: str, request_id=None) -> dict:
             return {"error": "Task controls require the local loopback service."}
         with local_session() as session:
             session.trust_env = False
-            task = local_request("GET", f"{base}/task-status", session=session, timeout=3).json()
-            if task.get("request_id") != request_id or not request_id:
+            status = local_request("GET", f"{base}/task-status", session=session, timeout=3)
+            status.raise_for_status()
+            task = status.json()
+            target = task if task["busy"] else task["last_task"]
+            if not request_id or not target or target["request_id"] != request_id:
                 return {"error": "No matching task."}
-            resp = local_request("POST", f"{base}/control", session=session, json={"action": action, "request_id": request_id,
-                                                        "generation": task["generation"]}, timeout=5)
+            if not task["busy"]:
+                if action != "interrupt" or not task["has_preview"]:
+                    return {"error": "The task ended."}
+                action = "discard_preview"
+            fields = {"action": action, "request_id": request_id,
+                      "generation": target["generation"], "service_epoch": task["service_epoch"]}
+            if action in ("pause", "resume"):
+                fields["pause_generation"] = task["pause_generation"]
+            resp = local_request("POST", f"{base}/control", session=session, json=fields, timeout=5)
             return resp.json() if resp.status_code == 200 else {"error": resp.text}
     except requests.ConnectionError:
         return {"error": "Cannot connect to EmberOS service."}
@@ -171,7 +181,8 @@ def talk(request_id, listen):
         try:
             task = api_get(f"{api_base()}/task-status", timeout=3).json()
             expected = transcript_result["observed_generation"]
-            if task.get("generation") != expected:
+            epoch = transcript_result["service_epoch"]
+            if task.get("generation") != expected or task.get("service_epoch") != epoch:
                 raise click.ClickException("The voice request expired.")
             if task.get("busy"):
                 if (task.get("request_id") != transcript_result["request_id"]
@@ -180,12 +191,12 @@ def talk(request_id, listen):
                 _typed_request("dialogue", {"input": transcript_result["draft"], "voice": True,
                                             "request_id": task["request_id"], "generation": expected,
                                             "pause_generation": task["pause_generation"],
-                                            "dialogue_id": uuid4().hex})
+                                            "dialogue_id": uuid4().hex, "service_epoch": epoch})
             else:
                 if transcript_result.get("pause_generation") is not None:
                     raise click.ClickException("The voice pause expired.")
                 _typed_request("query", {"input": transcript_result["draft"], "voice": True,
-                                         "expected_generation": expected})
+                                         "expected_generation": expected, "service_epoch": epoch})
         except (requests.RequestException, ValueError) as exc:
             raise click.ClickException(str(exc)) from exc
 
@@ -221,8 +232,10 @@ def new_conversation_cmd():
     try:
         status = api_get(f"{base}/task-status", timeout=3)
         status.raise_for_status()
+        task = status.json()
         response = api_post(f"{base}/new-conversation",
-                            json={"generation": status.json()["generation"]}, timeout=5)
+                            json={"generation": task["generation"],
+                                  "service_epoch": task["service_epoch"]}, timeout=5)
         data = response.json()
         if response.status_code != 200:
             raise click.ClickException(data.get("error", "Conversation control failed."))
@@ -243,7 +256,7 @@ def dialogue_cmd(request_id, text):
         _typed_request("dialogue", {"input": text, "request_id": request_id,
                                     "generation": task["generation"],
                                     "pause_generation": task["pause_generation"],
-                                    "dialogue_id": uuid4().hex})
+                                    "dialogue_id": uuid4().hex, "service_epoch": task["service_epoch"]})
     except (requests.RequestException, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -729,8 +742,8 @@ def _show_status(console, base: str):
             _row(t, "Model selection", d.get("configured_model_family", "?"))
             if d.get("active_model_runtime"):
                 _row(t, "Model runtime", d["active_model_runtime"])
-            if d.get("requested_model_backend"):
-                _row(t, "Runtime backend", d["requested_model_backend"])
+            if d.get("active_model_backend"):
+                _row(t, "Runtime backend", d["active_model_backend"])
             _row(t, "Task state",     d.get("task_state", "?"))
             _row(t, "Task ID",        d.get("request_id") or "None")
             _row(t, "Generation",     d.get("generation", "?"))

@@ -1,5 +1,6 @@
 """Separate legacy control fixtures from real service and file checks."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from http.client import HTTPConnection
 import json
 import os
@@ -173,17 +174,24 @@ class RealRequestControl(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.enterContext(patch.dict(os.environ, {"EMBEROS_RUNTIME_DIR": str(self.root / "runtime")}))
         self.enterContext(patch.object(snapshot, "BACKUP_DIR", self.root / "journal"))
-        self.agent = EmberAgent(Config(memory_db_path=str(self.root / "memory.db"),
-                                       model_path=str(self.root / "absent.gguf"),
-                                       model_pack_dir=str(self.root / "packs")))
-        self.addCleanup(self.agent.stop)
-        self.server = AgentServer(("127.0.0.1", 0), AgentAPIHandler, self.agent)
+        self.config = Config(memory_db_path=str(self.root / "memory.db"),
+                             model_path=str(self.root / "absent.gguf"),
+                             model_pack_dir=str(self.root / "packs"))
+        self.service_cleanup = ExitStack()
+        self.addCleanup(self.service_cleanup.close)
+        self.start_service()
+
+    def start_service(self, port=0):
+        self.agent = EmberAgent(self.config)
+        self.service_cleanup.callback(self.agent.stop)
+        self.server = AgentServer(("127.0.0.1", port), AgentAPIHandler, self.agent)
         thread = threading.Thread(target=self.server.serve_forever, args=(0.02,))
         thread.start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(thread.join, 5)
-        self.addCleanup(self.server.shutdown)
-        self.addCleanup(self.server.stop_for_shutdown)
+        self.service_thread = thread
+        self.service_cleanup.callback(self.server.server_close)
+        self.service_cleanup.callback(thread.join, 5)
+        self.service_cleanup.callback(self.server.shutdown)
+        self.service_cleanup.callback(self.server.stop_for_shutdown)
 
     def post(self, path, **fields):
         client = HTTPConnection(*self.server.server_address, timeout=5)
@@ -273,6 +281,172 @@ class RealRequestControl(unittest.TestCase):
                     self.post("/control", action="interrupt", request_id="move", generation=2)
                     release.set()
         self.assertEqual(sum(path.is_file() for path in folder.rglob("*") if path.parent != folder), 2)
+
+    def test_resume_rejects_active_dialogue_at_real_file_boundary(self):
+        folder = self.root / "dialogue-boundary"
+        files = self.project_files(folder)
+        original = {path.name: path.read_bytes() for path in files}
+        _, preview = self.preview(folder)
+        committed, release = threading.Event(), threading.Event()
+        commit = self.agent.snapshot_mgr.commit
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+
+        def commit_at_boundary(ident):
+            commit(ident)
+            if not committed.is_set():
+                committed.set()
+                self.assertTrue(release.wait(5))
+
+        with patch.object(self.agent.snapshot_mgr, "commit", side_effect=commit_at_boundary):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                answer = pool.submit(self.decide, preview, request_id="dialogue-move")
+                try:
+                    self.assertTrue(committed.wait(2))
+                    job = self.agent.job_token
+                    target = {"request_id": job.ident, "generation": job.generation}
+                    self.assertEqual(self.post("/control", action="pause", **target)[0], 200)
+                    pause = self.server.task_status()["pause_generation"]
+                    dialogue = pool.submit(self.post, "/dialogue", input=text,
+                                           pause_generation=pause, dialogue_id="correction", **target)
+                    deadline = time.monotonic() + 2
+                    while not self.server.task_status()["dialogue_busy"] and time.monotonic() < deadline:
+                        threading.Event().wait(0.01)
+                    task = self.server.task_status()
+                    self.assertTrue(task["dialogue_busy"])
+                    self.assertFalse(task["display"]["can_resume"])
+                    self.assertEqual(self.post("/control", action="resume",
+                                               pause_generation=task["pause_generation"], **target)[0], 409)
+                    self.assertEqual(self.post("/restart")[0], 409)
+                    self.assertEqual(self.decide(preview)[0], 409)
+                    release.set()
+                    code, result = dialogue.result(timeout=5)
+                    self.assertEqual(code, 200)
+                    self.assertIn("unavailable", result["response"])
+                    self.assertEqual(self.server.task_status()["task_state"], "paused")
+                    self.assertFalse(answer.done())
+                    self.assertEqual(self.post("/control", action="resume", pause_generation=pause,
+                                               **target)[0], 409)
+                    stop_code, stop = self.post("/control", action="interrupt", **target)
+                    self.assertEqual(stop_code, 200)
+                    self.assertEqual(stop["task_state"], "stopping")
+                    self.assertEqual((stop["request_id"], stop["generation"]),
+                                     (target["request_id"], target["generation"]))
+                    self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
+                finally:
+                    release.set()
+                    if not answer.done():
+                        self.server.stop_for_shutdown()
+        self.assertEqual(sum(path.is_file() for path in folder.iterdir()), 1)
+        self.assertEqual({path.name: path.read_bytes() for path in folder.rglob("*") if path.is_file()},
+                         original)
+        _, recovery = self.post("/control", action="rollback")
+        self.assertEqual(self.decide(recovery)[0], 200)
+        self.assertEqual({path.name: path.read_bytes() for path in folder.iterdir()}, original)
+
+    def test_stop_during_move_and_recover_conflict_after_service_restart(self):
+        folder = self.root / "interrupted"
+        originals = {path.name: path.read_bytes() for path in self.project_files(folder)}
+        _, preview = self.preview(folder)
+        moved, release = threading.Event(), threading.Event()
+        move = snapshot.move_exclusive
+        paths = []
+
+        def move_at_boundary(source, target):
+            move(source, target)
+            paths.append((source, target))
+            if not moved.is_set():
+                moved.set()
+                self.assertTrue(release.wait(5))
+
+        with patch.object(snapshot, "move_exclusive", side_effect=move_at_boundary):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                answer = pool.submit(self.decide, preview, request_id="partial-move")
+                try:
+                    self.assertTrue(moved.wait(2))
+                    task = self.post("/status")[1]
+                    target = {"request_id": task["request_id"], "generation": task["generation"],
+                              "service_epoch": task["service_epoch"]}
+                    self.assertEqual(task["request_id"], "partial-move")
+                    self.assertEqual(self.post("/restart")[0], 409)
+                    self.assertEqual(self.decide(preview)[0], 409)
+                    self.assertEqual(self.post("/control", action="interrupt",
+                                               **{**target, "generation": task["generation"] - 1})[0], 409)
+                    self.assertEqual(self.post("/control", action="pause", **target)[0], 200)
+                    readers = [pool.submit(self.post, "/status") for _ in range(2)]
+                    started = time.monotonic_ns()
+                    code, reply = self.post("/control", action="interrupt", **target)
+                    elapsed = (time.monotonic_ns() - started) / 1_000_000
+                    self.assertEqual(code, 200)
+                    self.assertEqual(reply["task_state"], "stopping")
+                    self.assertEqual({key: reply[key] for key in target}, target)
+                    self.assertFalse(answer.done())
+                    for reader in readers:
+                        self.assertTrue(reader.result(timeout=2)[1]["busy"])
+                    self.assertEqual(self.post("/control", action="resume", **target)[0], 409)
+                    self.assertEqual(self.post("/control", action="interrupt", **target)[0], 200)
+                    released = time.monotonic_ns()
+                    release.set()
+                    result = answer.result(timeout=5)[1]
+                    quiescence = (time.monotonic_ns() - released) / 1_000_000
+                    self.assertEqual(result["task_state"], "stopped")
+                    self.assertEqual(result["request_id"], task["request_id"])
+                    self.assertFalse(self.post("/status")[1]["busy"])
+                finally:
+                    release.set()
+                    if not answer.done():
+                        self.server.stop_for_shutdown()
+        print(f"Stop acknowledgement during a real file move: {elapsed:.3f} ms")
+        print(f"Time from file barrier release to stopped reply: {quiescence:.3f} ms")
+        (source, destination), = paths
+        self.assertFalse(source.exists())
+        self.assertEqual(destination.read_bytes(), originals[source.name])
+        self.assertEqual(sum(path.is_file() for path in folder.iterdir()), 1)
+        record, = self.agent.snapshot_mgr.list_snapshots()
+        self.assertEqual(record["state"], "committed")
+        self.assertEqual(self.post("/operations", steps=[], request_id="partial-move")[0], 409)
+        self.assertEqual(self.decide(preview)[0], 409)
+        self.assertEqual(self.post("/restart")[0], 200)
+        status = self.post("/status")[1]
+        self.assertEqual(status["gpu_mode"], "cpu")
+        self.assertEqual(status["runtime_server"], "stopped")
+        self.assertIsNone(status["active_model_backend"])
+
+        # Open a fresh service on the same port with the same durable journal.
+        port = self.server.server_port
+        credential = self.server.access.path
+        self.service_cleanup.close()
+        self.assertFalse(self.service_thread.is_alive())
+        self.assertFalse(credential.exists())
+        self.start_service(port)
+        self.assertEqual(self.decide(preview)[0], 409)
+        self.assertEqual(self.post("/control", action="interrupt", **target)[0], 409)
+        self.assertEqual(self.post("/new-conversation", generation=0,
+                                   service_epoch=target["service_epoch"])[0], 409)
+        self.assertEqual(self.post("/operations", steps=[
+            {"id": "ram", "depends_on": [], "tool": "ram_status", "params": {}}],
+            request_id="partial-move", service_epoch=target["service_epoch"])[0], 409)
+        self.assertEqual(self.post("/control", action="rollback",
+                                   service_epoch=target["service_epoch"])[0], 409)
+        self.assertEqual(self.post("/restart", service_epoch=target["service_epoch"])[0], 409)
+        self.assertEqual(self.post("/status")[1]["generation"], 0)
+        # A real same-name file prevents recovery. Its bytes and the moved
+        # original must survive until the user resolves the conflict.
+        neighbor = ROOT_DIR / "config" / "default.json"
+        shutil.copy2(neighbor, source)
+        replacement = source.read_bytes()
+        _, conflict = self.post("/control", action="rollback")
+        code, result = self.decide(conflict)
+        self.assertEqual(code, 200)
+        self.assertIn("Conflict", result["response"])
+        self.assertEqual(source.read_bytes(), replacement)
+        self.assertEqual(destination.read_bytes(), originals[source.name])
+        self.assertEqual(self.decide(conflict)[0], 409)
+        source.unlink()
+        _, recovery = self.post("/control", action="rollback")
+        self.assertEqual(self.decide(recovery)[0], 200)
+        self.assertFalse(destination.exists())
+        self.assertEqual({path.name: path.read_bytes() for path in folder.iterdir()}, originals)
+        self.assertEqual(self.agent.snapshot_mgr._load(record["id"])["state"], "undone")
 
     def test_desktop_preview_history_and_new_conversation(self):
         from emberos.desktop_control import TaskEvents

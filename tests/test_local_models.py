@@ -155,9 +155,65 @@ class LocalModels(unittest.TestCase):
             for source in (ROOT_DIR / "emberos" / "tools.py", ROOT_DIR / "emberos" / "snapshot.py"):
                 output.write(source, source.name)
         self.assertGreater(archive.stat().st_size, MAX_RESPONSE_BYTES)
-        with self.assertRaisesRegex(ModelError, "size limit"):
-            owned_request(monitor, port, "GET", "/source.zip",
-                          deadline=time.monotonic() + 2)
+        self.assert_http_error_releases_socket(
+            port, lambda: owned_request(monitor, port, "GET", "/source.zip", deadline=time.monotonic() + 2),
+            ModelError, "size limit")
+        self.assertIsNone(child.poll())
+
+    def assert_http_error_releases_socket(self, port, request, error_type, message):
+        def sockets():
+            if not sys.platform.startswith("linux"):
+                import psutil
+                # A closed socket can remain in the TCP table until teardown ends.
+                return {connection.laddr for connection in psutil.Process().net_connections(kind="tcp")
+                        if connection.raddr and connection.raddr.port == port
+                        and connection.status in (psutil.CONN_ESTABLISHED, psutil.CONN_CLOSE_WAIT)}
+            # Match descriptors only to this child server's connected port.
+            loopback = int.from_bytes(socket.inet_aton("127.0.0.1"), sys.byteorder)
+            remote = f"{loopback:08X}:{port:04X}"
+            with Path("/proc/self/net/tcp").open(encoding="ascii") as table:
+                next(table)
+                inodes = {f"socket:[{fields[9]}]" for line in table
+                          if (fields := line.split())[2] == remote}
+            result = set()
+            for descriptor in Path("/proc/self/fd").iterdir():
+                try:
+                    target = str(descriptor.readlink())
+                except FileNotFoundError:
+                    continue
+                if target in inodes:
+                    result.add(target)
+            return result
+
+        before = sockets()
+        try:
+            request()
+        except error_type as error:
+            # Keep the traceback alive while the native socket check runs.
+            self.assertIn(message, str(error))
+            self.assertEqual(sockets(), before)
+        else:
+            self.fail("The HTTP request did not fail as expected.")
+
+    def test_rejected_http_response_releases_socket_with_live_exception(self):
+        child, port, monitor, _ = self.local_server()
+        self.assert_http_error_releases_socket(
+            port, lambda: owned_request(monitor, port, "GET", "/missing.gguf", deadline=time.monotonic() + 2),
+            RuntimeFailure, "rejected the request")
+        self.assertIsNone(child.poll())
+
+    def test_unverified_control_listener_releases_socket_with_live_exception(self):
+        from emberos.local_access import LocalAccess
+        from emberos.voice import LocalTaskClient
+        from unittest.mock import patch
+        child, port, _, _ = self.local_server()
+        with patch.dict(os.environ, {"EMBEROS_RUNTIME_DIR": str(self.root / "runtime")}):
+            access = LocalAccess(port)
+            try:
+                self.assert_http_error_releases_socket(
+                    port, LocalTaskClient(port).status, PermissionError, "did not prove its identity")
+            finally:
+                access.close()
         self.assertIsNone(child.poll())
 
     def test_unrelated_listener_receives_no_request(self):

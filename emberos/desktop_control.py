@@ -1,21 +1,66 @@
 """Shared desktop protocol and the portable, opaque compact control."""
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 
-from emberos.local_access import access_directory, api_post
+from emberos.local_access import api_post
 
-BASE = "#0B1933"
-PANEL = "#172C50"
-TEXT = "#F3F8FF"
-MUTED = "#B9CDE9"
-ACCENT = "#82C9FF"
-PRIMARY = "#215AB7"
-DANGER = "#FF8CA3"
+BASE = "#0b1933"
+PANEL = "#12233d"
+TEXT = "#f3f8ff"
+ACCENT = "#82c9ff"
+PRIMARY = "#215ab7"
+MUTED = "#b9cde9"
+RIM = "#7399c1"
+SEND_FILL = "#a9d6ff"
+
+
+def draw_flame(canvas, size, background, flame, inner):
+    """Draw the same small flame on each desktop surface."""
+    canvas.configure(bg=background)
+    canvas.delete("all")
+    try:
+        from PIL import ImageTk
+        canvas.flame_image = ImageTk.PhotoImage(flame_icon().resize((size, size)), master=canvas)
+        canvas.create_image(int(canvas.cget("width")) / 2, int(canvas.cget("height")) / 2,
+                            image=canvas.flame_image)
+        return
+    except (ImportError, OSError):
+        pass
+    width = int(canvas.cget("width"))
+    height = int(canvas.cget("height"))
+    scale = size / 48
+    left = (width - size) / 2
+    top = (height - size) / 2
+
+    def shape(points, color):
+        vertices = [coordinate * scale + (left if index % 2 == 0 else top)
+                    for index, coordinate in enumerate(points)]
+        canvas.create_polygon(*vertices, fill=color, smooth=True, splinesteps=24)
+
+    shape((27, 1, 29, 12, 39, 20, 44, 31, 38, 42, 27, 47,
+           13, 44, 5, 35, 7, 23, 15, 15, 19, 26, 25, 17), flame)
+    shape((28, 23, 28, 30, 34, 36, 30, 43, 22, 45,
+           16, 39, 18, 32, 23, 35, 25, 29), inner)
+
+
+def style_button(button, theme, role="secondary"):
+    """Use native focus and active states with the desktop palette."""
+    background = button.master.cget("bg")
+    if role == "primary":
+        fill, text, hover = theme["btn_bg"], theme["btn_text"], theme["primary_hover"]
+        disabled = "#dde8ff"
+    elif role == "stop":
+        fill, text, hover = theme["stop_bg"], theme["stop_text"], theme["stop_hover"]
+        disabled = theme["placeholder"]
+    else:
+        fill, text, hover = background, theme["text"], theme["hover"]
+        disabled = theme["placeholder"]
+    button.configure(bg=fill, fg=text, activebackground=hover, activeforeground=text,
+                     disabledforeground=disabled, highlightthickness=2,
+                     highlightbackground=background, highlightcolor=theme["accent"])
 
 
 def escape_sequence(previous, current):
@@ -32,6 +77,7 @@ def dialogue_matches(reply, current, request_id, generation, pause_generation, d
             and type(reply.get("generation")) is int and reply["generation"] == generation
             and type(reply.get("pause_generation")) is int
             and reply["pause_generation"] == pause_generation + 1
+            and reply.get("service_epoch") == current.get("service_epoch")
             and current.get("busy") is True and current.get("task_state") == "paused"
             and current.get("request_id") == request_id
             and current.get("generation") == generation
@@ -59,7 +105,8 @@ class TaskEvents:
                 or not isinstance(task.get("display"), dict) or "request_id" not in task
                 or "task_state" not in task or "last_task" not in task
                 or type(task.get("conversation_generation")) is not int
-                or type(task.get("has_preview")) is not bool):
+                or type(task.get("has_preview")) is not bool
+                or task.get("service_epoch") != data["epoch"]):
             raise ValueError("Invalid task state.")
         self.epoch, self.sequence = data["epoch"], data["sequence"]
         return data
@@ -77,13 +124,13 @@ def progress_view(progress):
     return total, reported, verified, exceptions, progress["unit"]
 
 
-def clamp_position(area, width, height, position=None, margin=24):
+def clamp_position(area, width, height, position=None, margin=8):
     """Return a position in one work area, or None if the control cannot fit."""
     left, top, right, bottom = area
     if width > right - left or height > bottom - top:
         return None
     x, y = position if position is not None else (
-        left + (right - left - width) // 2, bottom - height - margin)
+        left + (right - left - width) // 2, top + margin)
     return max(left, min(x, right - width)), max(top, min(y, bottom - height))
 
 
@@ -147,6 +194,8 @@ def work_area(root, point):
                     areas.append(area)
             if areas:
                 return _nearest(areas, point)
+            if w > 0 and h > 0:
+                return x, y, x + w, y + h
     except (ImportError, OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError):
         pass
     return None
@@ -174,266 +223,374 @@ def flame_icon():
 
 
 class CompactControl:
-    """A separate control with the same callbacks as the main task panel."""
+    """A task control and text launcher with an independent, unsaved draft."""
 
     def __init__(self, gui):
         import tkinter as tk
-        from tkinter import ttk
+
         self.gui = gui
         self.tk_error = tk.TclError
         self.root = gui.root
-        self.window = tk.Toplevel(self.root)
+        self.window = tk.Toplevel(self.root, name="compact")
         self.window.withdraw()
         self.window.title("EmberOS task control")
-        self.window.configure(bg=ACCENT, padx=1, pady=1)
+        self.window.configure(bg=RIM, padx=1, pady=1)
         self.window.resizable(False, False)
         self.window.protocol("WM_DELETE_WINDOW", gui._expand_task)
-        self.window.bind("<Escape>", gui._on_escape)
+        self.window.bind("<Escape>", self._escape)
         self.window.bind("<KeyRelease-Escape>", gui._release_escape)
         self.window.bind("<F6>", lambda event: gui._expand_task())
+        self.window.bind("<Control-q>", lambda event: gui._on_close())
         self.scale = max(1.0, float(self.root.tk.call("tk", "scaling")) / (96 / 72))
-        self.position_file = access_directory() / "compact-tk.json"
-        self.position = self._load_position()
         self.area = None
-        self.drag = None
         self.visible = False
-        self.topmost = False
-        self.dismiss = None
+        self.mode = "idle"
         self.terminal = None
-        self.tooltip = None
-        self.tooltip_timer = None
+        self.geometry = None
+        self.position = None
+        self.drag = None
+        self.dragged = False
 
-        self.panel = panel = tk.Frame(self.window, bg=PANEL, padx=8, pady=5)
+        panel = self.panel = tk.Frame(self.window, name="panel", bg=BASE, padx=7, pady=5)
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(1, weight=1)
-        mark = tk.Canvas(panel, width=round(26 * self.scale), height=round(32 * self.scale),
-                         bg=PANEL, highlightthickness=0, takefocus=True)
-        def shape(points, color):
-            mark.create_polygon(*(coord * self.scale for coord in points),
-                                fill=color, smooth=True, splinesteps=12)
-        shape((12, 0, 12, 8, 5, 13, 0, 20, 9, 27, 6, 21, 13, 16, 19, 11), "#BCEBFF")
-        shape((19, 9, 21, 14, 15, 19, 11, 22, 13, 28, 26, 24), ACCENT)
-        mark.grid(row=0, column=0, rowspan=2, padx=(0, 6))
-        mark.bind("<ButtonPress-1>", self._start_drag)
-        mark.bind("<B1-Motion>", self._move)
-        mark.bind("<ButtonRelease-1>", self._end_drag)
-        mark.bind("<Return>", lambda event: gui._expand_task())
+        self.mark = self._flame()
+        self.trigger = self._button("trigger", "Ask", self._activate)
+        self.trigger.configure(image=self.mark, compound="left", cursor="hand2")
+        self.trigger.bind("<ButtonPress-1>", self._start_drag)
+        self.trigger.bind("<B1-Motion>", self._move)
+        self.trigger.bind("<ButtonRelease-1>", self._end_drag)
+        self.draft = tk.StringVar(self.window)
+        self.composer = tk.Entry(panel, name="composer", textvariable=self.draft,
+                                 width=32, takefocus=True, font=(gui.font_family, 12), bg=BASE, fg=TEXT,
+                                 insertbackground=ACCENT, selectbackground=PRIMARY,
+                                 selectforeground=TEXT, relief="flat", bd=6,
+                                 highlightthickness=1, highlightbackground=BASE,
+                                 highlightcolor=ACCENT, exportselection=False)
+        self.composer.bind("<Return>", self._send)
+        self.composer.bind("<FocusIn>", lambda event: self.refresh_submission())
+        self.send = self._button("send", "Send", self._send, role="primary")
+        self.title = tk.Label(panel, name="status", text="", bg=BASE, fg=TEXT,
+                              font=(gui.font_family, 10), anchor="w", padx=5)
+        self.pause = self._button("pause", "Pause", gui._on_pause)
+        self.pause.configure(state="disabled")
+        self.stop = self._button("stop", "Stop", gui._on_interrupt, role="stop")
+        self.talk = self._button("talk", "Talk", self._talk, role="voice")
+        self.detail = self._button("mute", "Mute", lambda: gui._voice_command("mute"), role="voice")
+        self.read = self._button("read_reply", "Read reply", gui._read_reply)
+        self.expand = self._button("details", "Details", gui._expand_task)
+        self.hint = tk.Label(panel, name="hint", text="", bg=BASE, fg=MUTED,
+                             font=(gui.font_family, 9), anchor="w")
+        self.voice_hint = tk.Label(panel, name="voice_status", bg=BASE, fg=ACCENT,
+                                   font=(gui.font_family, 9), anchor="w", justify="left",
+                                   wraplength=round(460 * self.scale))
+        for widget, column in ((self.trigger, 0), (self.composer, 1), (self.title, 1),
+                               (self.send, 2), (self.pause, 2), (self.talk, 3),
+                               (self.detail, 4), (self.stop, 5), (self.read, 6), (self.expand, 7)):
+            widget.grid(row=0, column=column, sticky="ew", padx=1)
+        self.hint.grid(row=1, column=1, columnspan=7, sticky="w", padx=6)
+        self.voice_hint.grid(row=2, column=1, columnspan=7, sticky="ew", padx=6, pady=(3, 0))
+        self.draft.trace_add("write", self._draft_changed)
+        self._layout()
 
-        self.title = tk.Label(panel, text="Task active", bg=PANEL, fg=TEXT,
-                              font=(gui.font_family, 11, "bold"), anchor="w",
-                              wraplength=round(144 * self.scale), justify="left",height=1)
-        self.title.grid(row=0, column=1, sticky="ew")
-        self.detail = tk.Button(panel, text="", bg=PANEL, fg=MUTED, anchor="w",
-                                font=(gui.font_family, 9), bd=0, padx=0, pady=0,
-                                highlightthickness=1, highlightbackground=PANEL, highlightcolor=ACCENT,
-                                disabledforeground=MUTED, command=lambda: gui._voice_command("mute"),
-                                wraplength=round(156 * self.scale), justify="left",height=2)
-        self.detail.grid(row=1, column=1, sticky="ew")
-        self.buttons = tk.Frame(panel, bg=PANEL)
-        self.buttons.grid(row=0, column=2, rowspan=2, sticky="e")
-        self.pause = self._button(self.buttons, "Pause", gui._on_pause)
-        self.pause.pack(side="left", padx=2)
-        self.stop = self._button(self.buttons, "Stop", gui._on_interrupt, danger=True)
-        self.stop.pack(side="left", padx=2)
-        self.expand = self._button(self.buttons, "Details", gui._expand_task)
-        self.expand.pack(side="left", padx=2)
-        for widget, help_text in ((self.pause,"Pause or resume the current task."),
-                                  (self.stop,"Stop the task. Press Escape twice."),
-                                  (self.expand,"Open task details and review."),
-                                  (self.detail,"Mute the microphone or silence speech."),
-                                  (mark,"Drag to move the control.")):
-            widget.bind("<Enter>",lambda event,w=widget,t=help_text:self._schedule_tip(w,t),add="+")
-            widget.bind("<Leave>",lambda event:self._dismiss_tip(),add="+")
-            widget.bind("<ButtonPress-1>",lambda event:self._dismiss_tip(),add="+")
-        style = ttk.Style(self.window)
-        style.configure("Ember.Compact.Horizontal.TProgressbar", background=ACCENT, troughcolor=BASE)
-        self.track = ttk.Progressbar(panel, style="Ember.Compact.Horizontal.TProgressbar",
-                                     mode="determinate", length=8)
-        self.track.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(3, 0))
-        self.track.grid_remove()
-        panel.rowconfigure(3,minsize=4)
+    def apply_theme(self):
+        # The edge control has a fixed high-contrast palette.
+        pass
 
-    def _button(self, parent, text, command, danger=False):
+    def _draft_changed(self, *_):
+        if not self.draft.get().strip():
+            self.gui.voice_reviews.pop("compact", None)
+        self.refresh_submission()
+
+    def _talk(self):
+        self.gui._talk(compact=True)
+
+    def review_voice_draft(self, text):
+        previous = self.draft.get()
+        self.draft.set(previous + " " + text if previous else text)
+        self._set_mode("composer")
+        self.show()
+
+    def _flame(self):
         import tkinter as tk
-        return tk.Button(parent, text=text, command=command, takefocus=True,
-                         bg=DANGER if danger else PRIMARY, fg=BASE if danger else TEXT,
-                         activebackground=ACCENT, activeforeground=BASE, padx=4, pady=5,
-                         width=5 if danger else 7 if text == "Details" else 6,
-                         bd=0, highlightthickness=2, highlightbackground=PANEL,
-                         highlightcolor=ACCENT)
 
-    def _schedule_tip(self, widget, text):
-        self._dismiss_tip()
-        if self.area is None:
-            # The compositor owns placement. Keep the labeled controls visible.
-            return
-        self.tooltip_timer = self.window.after(700,lambda:self._show_tip(widget,text))
-
-    def _show_tip(self, widget, text):
-        import tkinter as tk
-        self.tooltip_timer = None
-        if not self.visible or self.area is None or self.drag is not None:
-            return
-        tip = self.tooltip = tk.Toplevel(self.window)
-        tip.withdraw()
-        tip.overrideredirect(True)
-        tk.Label(tip,text=text,bg=BASE,fg=TEXT,padx=8,pady=4).pack()
-        tip.update_idletasks()
-        width,height=tip.winfo_reqwidth(),tip.winfo_reqheight()
-        position=clamp_position(self.area,width,height,
-                                (widget.winfo_rootx(),self.window.winfo_rooty()-height-4))
-        if position is None:
-            self._dismiss_tip()
-            return
-        tip.geometry(f"{width}x{height}+{position[0]}+{position[1]}")
-        tip.deiconify()
-
-    def _dismiss_tip(self):
-        if self.tooltip_timer is not None:
-            self.window.after_cancel(self.tooltip_timer)
-            self.tooltip_timer=None
-        if self.tooltip is not None:
-            self.tooltip.destroy()
-            self.tooltip=None
-
-    def _load_position(self):
         try:
-            with self.position_file.open() as stream:
-                data = json.loads(stream.read(256))
-            if isinstance(data, list) and len(data) == 2 and all(type(v) is int for v in data):
-                return tuple(data)
-        except (OSError, ValueError):
+            from PIL import ImageTk
+            size = round(26 * self.scale)
+            return ImageTk.PhotoImage(flame_icon().resize((size, size)), master=self.window)
+        except (ImportError, OSError, tk.TclError):
             pass
-        return None
 
-    def _save_position(self):
-        name = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=self.position_file.parent,
-                                             delete=False) as stream:
-                name = stream.name
-                json.dump(self.position, stream)
-            os.replace(name, self.position_file)
-        except OSError:
-            if name is not None:
-                Path(name).unlink(missing_ok=True)
+        # A blue flame for installations without Pillow.
+        rows = (
+            ".......o........",
+            ".......oo.......",
+            ".......ooo......",
+            "......ooooo.....",
+            ".....ooooooo....",
+            "....oooooooo....",
+            "...ooooooooo....",
+            "..oooooo.oooo...",
+            "..ooooo..ooooo..",
+            ".ooooo..oooooo..",
+            ".oooo...ooooooo.",
+            ".oooo..ooiooooo.",
+            ".oooo.oiiiooooo.",
+            ".oooooiiiiioooo.",
+            "..ooooiiiiiooo..",
+            "...oooiiiiioo...",
+            "....oooiiioo....",
+            "......oooo......",
+        )
+        size = max(1, round(self.scale))
+        mark = tk.PhotoImage(master=self.window, width=16 * size, height=len(rows) * size)
+        for y, row in enumerate(rows):
+            for x, pixel in enumerate(row):
+                if pixel != ".":
+                    mark.put(ACCENT if pixel == "o" else "#D2EDFF",
+                             to=(x * size, y * size, (x + 1) * size, (y + 1) * size))
+        return mark
+
+    def _button(self, name, text, command, role="secondary"):
+        import tkinter as tk
+
+        fill, foreground, hover = BASE, MUTED, "#233b58"
+        if role == "primary":
+            fill, foreground, hover = SEND_FILL, BASE, "#d1e9ff"
+        elif role == "stop":
+            fill, foreground, hover = "#47283e", "#ffd0dc", "#653a50"
+        elif role == "voice":
+            foreground = ACCENT
+        elif name == "trigger":
+            foreground = TEXT
+        weight = "bold" if role != "secondary" or name == "trigger" else "normal"
+        button = tk.Button(self.panel, name=name, text=text, command=command, takefocus=True,
+                           bg=fill, fg=foreground, activebackground=hover, activeforeground=foreground,
+                           disabledforeground="#9db3cf", font=(self.gui.font_family, 10, weight),
+                           padx=9, pady=5, bd=0, relief="flat", highlightthickness=1,
+                           highlightbackground=BASE, highlightcolor=ACCENT)
+        button.bind("<Return>", lambda event: button.invoke())
+        return button
+
+    def _start_drag(self, event):
+        if self.area is None or not self.window.overrideredirect():
+            return
+        self.drag = (event.x_root, event.y_root, self.window.winfo_x(), self.window.winfo_y())
+        self.dragged = False
+        return "break"
+
+    def _move(self, event):
+        if self.drag is None:
+            return
+        start_x, start_y, left, top = self.drag
+        dx, dy = event.x_root - start_x, event.y_root - start_y
+        if not self.dragged and max(abs(dx), abs(dy)) < round(4 * self.scale):
+            return "break"
+        self.dragged = True
+        width, height = self.window.winfo_width(), self.window.winfo_height()
+        if self.area is not None:
+            position = clamp_position(self.area, width, height, (left + dx, top + dy))
+            if position is not None:
+                self.position = (position[0] + width // 2, position[1])
+                self._place()
+        return "break"
+
+    def _end_drag(self, event):
+        if self.drag is None:
+            return
+        self._move(event)
+        self.drag = None
+        if (not self.dragged and 0 <= event.x < self.trigger.winfo_width()
+                and 0 <= event.y < self.trigger.winfo_height()):
+            self.trigger.invoke()
+        self.dragged = False
+        return "break"
+
+    def _layout(self):
+        for widget in (self.composer, self.send, self.title, self.pause, self.talk,
+                       self.detail, self.stop, self.read, self.expand, self.hint, self.voice_hint):
+            widget.grid_remove()
+        self.trigger.configure(text="Ask" if self.mode == "idle" else "")
+        if self.mode == "composer":
+            self.composer.grid()
+            self.send.grid()
+        elif self.mode == "task":
+            self.title.grid()
+            self.stop.grid()
+        elif self.mode == "result":
+            self.title.grid()
+        if self.mode != "idle":
+            self.expand.grid()
+        self.refresh_submission()
+
+    def _set_mode(self, mode):
+        if mode != self.mode:
+            self.mode = mode
+            self._layout()
+            if self.visible:
+                self._place(refresh=True)
+
+    def refresh_submission(self):
+        reason = self.gui._compact_blocker()
+        can_send = not reason and bool(self.draft.get().strip())
+        self.send.configure(state="normal" if can_send else "disabled",
+                            bg=SEND_FILL if can_send else PANEL)
+        if self.mode == "task":
+            if self.pause.cget("state") != "disabled":
+                self.pause.grid()
+            else:
+                self.pause.grid_remove()
+        if self.mode == "composer":
+            self.hint.configure(text=reason)
+            if reason:
+                self.hint.grid()
+            else:
+                self.hint.grid_remove()
+        if self.mode != "idle":
+            mode = self.gui.voice_mode
+            if mode in ("idle", "speech"):
+                self.talk.grid()
+            else:
+                self.talk.grid_remove()
+            if mode == "idle":
+                self.detail.grid_remove()
+            else:
+                self.detail.grid()
+                self.detail.configure(state="disabled" if mode == "muting" else "normal")
+            self.read.configure(state=self.gui.voice_read.cget("state"), text=self.gui.voice_read.cget("text"))
+            if mode != "speech" and (mode != "idle" or not self.gui.last_reply):
+                self.read.grid_remove()
+            else:
+                self.read.grid()
+            self.voice_hint.configure(text=self.gui.voice_status.cget("text"))
+            self.voice_hint.grid()
+        if self.visible:
+            self._place()
+
+    def _send(self, _event=None):
+        text = self.draft.get()
+        if self.mode == "composer" and self.gui._send_message(compact_text=text):
+            self.draft.set("")
+        self.refresh_submission()
+        return "break"
+
+    def _escape(self, event):
+        if self.mode == "task" or self.gui.voice_mode != "idle":
+            return self.gui._on_escape(event)
+        if self.mode in ("composer", "result"):
+            self._set_mode("idle")
+            self.trigger.focus_set()
+        return "break"
+
+    def _activate(self):
+        if self.mode == "task":
+            self.gui._expand_task()
+        elif self.mode == "composer" and self.gui.voice_mode == "idle":
+            self._set_mode("idle")
+        else:
+            self.gui._open_compact()
+
+    def open_composer(self):
+        self._set_mode("composer")
+        self.show()
+        self.refresh_submission()
+        self._focus(self.composer)
+
+    def _focus(self, widget):
+        # Only an explicit launcher action can move focus to this window.
+        if self.window.overrideredirect():
+            widget.focus_force()
+        else:
+            widget.focus_set()
 
     def _size(self):
         self.window.update_idletasks()
-        return (max(round(420 * self.scale), self.window.winfo_reqwidth()),
-                max(round(72 * self.scale), self.window.winfo_reqheight()))
+        width = self.window.winfo_reqwidth()
+        if self.mode == "composer":
+            width = max(round(480 * self.scale), width)
+        return width, self.window.winfo_reqheight()
 
-    def _place(self):
-        self.buttons.grid(row=0,column=2,rowspan=2,columnspan=1,sticky="e")
+    def _place(self, *, refresh=False):
         width, height = self._size()
-        center = self.root.winfo_pointerxy()
-        if self.position is not None:
-            center = self.position[0] + width // 2, self.position[1] + height // 2
-        self.area = work_area(self.root, center)
-        if self.area is not None and self.area[2] - self.area[0] < width:
-            self.buttons.grid(row=2, column=0, columnspan=3, rowspan=1, sticky="ew")
-            self.window.update_idletasks()
+        if refresh:
+            center = self.position if self.position is not None else self.root.winfo_pointerxy()
+            self.area = work_area(self.root, center)
+            if (self.area is None and self.root.tk.call("tk", "windowingsystem") == "x11"
+                    and not os.environ.get("WAYLAND_DISPLAY")
+                    and os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland"):
+                self.area = (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        if self.area is not None:
             width = min(width, self.area[2] - self.area[0])
-            height = max(height, self.window.winfo_reqheight())
-        position = (clamp_position(self.area, width, height, self.position, round(24 * self.scale))
-                    if self.area is not None else None)
-        self.window.overrideredirect(position is not None)
-        if position is None:
-            # Managed windows preserve the compositor's placement and move controls.
-            self.window.geometry(f"{width}x{height}")
+            anchor = None if self.position is None else (self.position[0] - width // 2, self.position[1])
+            position = clamp_position(self.area, width, height, position=anchor,
+                                      margin=round(8 * self.scale))
         else:
-            self.window.geometry(f"{width}x{height}+{position[0]}+{position[1]}")
+            position = None
+        geometry = f"{width}x{height}"
+        if position is not None:
+            geometry += f"+{position[0]}+{position[1]}"
+        if bool(self.window.overrideredirect()) != (position is not None):
+            self.window.overrideredirect(position is not None)
+        if geometry != self.geometry:
+            self.window.geometry(geometry)
+            self.geometry = geometry
 
-    def show(self, active, *, keyboard=False):
-        if self.dismiss is not None:
-            self.window.after_cancel(self.dismiss)
-            self.dismiss = None
+    def show(self):
         if not self.visible:
-            self._place()
+            self._place(refresh=True)
+            try:
+                self.window.attributes("-topmost", True)
+            except self.tk_error:
+                pass
             self.window.deiconify()
             self.visible = True
-        if self.topmost != active:
-            try:
-                self.window.attributes("-topmost", active)
-                self.topmost = active
-            except self.tk_error:
-                pass
-        if keyboard:
-            self.stop.focus_force()
 
     def hide(self):
-        self._dismiss_tip()
-        if self.dismiss is not None:
-            self.window.after_cancel(self.dismiss)
-            self.dismiss = None
         if self.visible:
-            try:
-                self.window.attributes("-topmost", False)
-                self.topmost = False
-            except self.tk_error:
-                pass
             self.window.withdraw()
             self.visible = False
 
     def update(self, title, state, progress, microphone, can_pause, can_resume, can_stop,
                *, active, review, terminal, pending_control, keyboard=False):
+        # Only the service state and bounded progress appear in the overlay.
+        mute_visible = microphone in ("Mic on", "Mic request", "Speech output", "Mute requested")
+        status = state
         view = progress_view(progress)
-        self.title.configure(text=("• " if active and view is None else "") + title)
-        detail = state + " · " + microphone
         if view:
             total, reported, verified, exceptions, unit = view
-            detail += f" · {verified}/{total} {unit}"
-            self.track.configure(maximum=total, value=verified)
-            self.track.grid()
-        else:
-            self.track.grid_remove()
-        mute_enabled = microphone in ("Mic on", "Mic request", "Speech output")
-        self.detail.configure(text=detail if not mute_enabled else detail + " (Mute)",
-                              state="normal" if mute_enabled else "disabled")
-        self.pause.configure(text="Resume" if can_resume else "Pause",
-                             state="normal" if (can_pause or can_resume) and not pending_control else "disabled")
-        self.stop.configure(state="normal" if can_stop else "disabled")
-        if self.visible and self.drag is None:
-            self.window.update_idletasks()
-            required = max(round(72 * self.scale), self.window.winfo_reqheight())
-            if required != self.window.winfo_height():
-                self.window.geometry(f"{self.window.winfo_width()}x{required}")
-        if active or review or keyboard:
+            status += f" · {verified}/{total} {unit}"
+        if mute_visible:
+            status += f" · {microphone}"
+
+        if active or review:
             self.terminal = None
+            self.title.configure(text=status)
+            self.pause.configure(text="Resume" if can_resume else "Pause",
+                                 state="normal" if (can_pause or can_resume) and not pending_control else "disabled")
+            self.stop.configure(state="normal" if can_stop else "disabled")
             if not self.gui.compact_collapsed or keyboard:
-                self.show(active, keyboard=keyboard)
-        elif terminal is not None and terminal != self.terminal and self.visible:
+                self._set_mode("task")
+                self.show()
+            if keyboard:
+                self._focus(self.stop if can_stop else self.expand)
+        elif keyboard:
+            self.open_composer()
+        elif self.mode == "task":
+            if terminal is not None:
+                self.terminal = terminal
+                self.title.configure(text=status)
+                self._set_mode("result")
+            else:
+                self._set_mode("idle")
+        elif self.mode == "result" and terminal is not None:
+            # Acknowledgement and final state can share one request ID.
             self.terminal = terminal
-            self.show(False)
-            self.dismiss = self.window.after(1800, self.hide)
-        elif terminal is None:
-            self.hide()
+            self.title.configure(text=status)
+        elif mute_visible and self.mode == "idle" and not self.gui.compact_collapsed:
+            self._set_mode("composer")
 
-    def _start_drag(self, event):
-        if self.area is not None:
-            self.drag = (event.x_root - self.window.winfo_x(),
-                         event.y_root - self.window.winfo_y())
-
-    def _move(self, event):
-        if self.drag is None:
-            return
-        # Clamp on the current monitor during a drag. On release, refresh
-        # the monitor geometry and persist only the control location.
-        width, height = self._size()
-        position = clamp_position(self.area, width, height,
-                                  (event.x_root - self.drag[0], event.y_root - self.drag[1]))
-        if position is not None:
-            self.window.geometry(f"+{position[0]}+{position[1]}")
-        self.position = (event.x_root - self.drag[0], event.y_root - self.drag[1])
-
-    def _end_drag(self, event):
-        if self.drag is None:
-            return
-        self.drag = None
-        self._place()
-        self.window.update_idletasks()
-        self.position = self.window.winfo_x(), self.window.winfo_y()
-        self._save_position()
+        self.refresh_submission()
+        self.show()
 
     def close(self):
         self.hide()

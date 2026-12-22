@@ -157,7 +157,7 @@ class VoiceServiceTests(unittest.TestCase):
         self.assertEqual(result.draft, text)
         turn.close()
         code, data = self.post("/query", input=result.draft, voice=True,
-                               expected_generation=turn.observed_generation)
+                               expected_generation=turn.observed_generation, service_epoch=turn.service_epoch)
         self.assertEqual(code, 200)
         self.assertIn("unavailable", data["response"])
         self.assertFalse(data["pending_confirmation"])
@@ -270,7 +270,7 @@ class VoiceServiceTests(unittest.TestCase):
             turn.close()
             fields = {"input": result.draft, "voice": True, "request_id": task["request_id"],
                       "generation": task["generation"], "pause_generation": turn.pause_generation,
-                      "dialogue_id": uuid4().hex}
+                      "dialogue_id": uuid4().hex, "service_epoch": turn.service_epoch}
             start = time.monotonic_ns()
             code, data = self.post("/dialogue", **fields)
             elapsed = (time.monotonic_ns() - start) / 1_000_000
@@ -382,7 +382,15 @@ class VoiceServiceTests(unittest.TestCase):
                 result = self.agent.interpret_dialogue(ticket[0], text,
                                                       lambda: self.server.dialogue_obsolete(ticket))
                 self.assertIn("unavailable", result["response"])
-                self.assertTrue(self.tasks.control("resume", task, None))
+                self.assertFalse(self.tasks.control("resume", task, None))
+                # A new manual pause invalidates the reply. Resume can proceed
+                # only after the dialogue has released the model boundary.
+                self.assertTrue(self.tasks.control("pause", task, None))
+                self.assertTrue(self.server.dialogue_obsolete(ticket))
+                self.server.finish_dialogue(ticket)
+                current = self.tasks.status()
+                self.assertTrue(self.tasks.control("resume", current, None,
+                                                   pause_generation=current["pause_generation"]))
                 self.assertIsNone(self.server.settle_dialogue(ticket, result))
                 self.assertEqual(answer.result(timeout=5)[1]["task_state"], "completed")
             finally:
@@ -596,6 +604,106 @@ class VoiceServiceTests(unittest.TestCase):
         self.assertIsNone(turn.finish("correct"))
         self.assertFalse(self.events[-1]["microphone_open"])
         self.assertEqual(self.server.approval_id, preview["approval_id"])
+        self.assert_originals()
+
+    def restart_listener(self):
+        port = self.server.server_port
+        self.server.shutdown()
+        self.server.server_close()
+        self.server = AgentServer(("127.0.0.1", port), AgentAPIHandler, self.agent)
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.02,))
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.stop_for_shutdown)
+
+    def test_service_restart_rejects_old_idle_voice_turn(self):
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        turn = self.new_turn()
+        self.assertTrue(turn.begin())
+        turn.on_speech()
+        self.restart_listener()
+
+        self.assertEqual(self.tasks.status()["generation"], turn.observed_generation)
+        with self.assertRaisesRegex(VoiceControlError, "The service changed"):
+            turn.finish(text)
+        self.assertFalse(self.tasks.status()["busy"])
+        self.voice.command({"action": "mute", "generation": 1})
+        self.assertIsNone(turn.finish(text))
+        next_turn = self.new_turn()
+        self.assertTrue(next_turn.begin())
+        next_turn.on_speech()
+        self.assertEqual(next_turn.finish(text).draft, text)
+        self.assertIsNone(self.voice.device)
+        self.assert_originals()
+
+    def test_service_restart_rejects_old_held_voice_cleanup(self):
+        with self.paused_move() as (turn, task, answer):
+            self.assertTrue(self.tasks.control("interrupt", task, None))
+            self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
+        self.restart_listener()
+        preview = self.preview()
+        # Reuse the old IDs deliberately. The new listener must never receive
+        # the old turn's cleanup, even if every task field matches.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with self.agent._lock:
+                    answer = pool.submit(self.decide, preview, request_id=task["request_id"])
+                    deadline = time.monotonic() + 2
+                    while self.tasks.status()["request_id"] != task["request_id"] and time.monotonic() < deadline:
+                        threading.Event().wait(0.01)
+                    current = self.tasks.status()
+                    self.assertEqual(current["request_id"], task["request_id"])
+                    self.assertEqual(current["generation"], task["generation"])
+                    self.assertTrue(self.tasks.control("voice_pause", current, turn.voice_id))
+                    held = self.tasks.status()
+                    self.assertEqual(held["voice_id"], turn.voice_id)
+                    self.assertFalse(self.tasks.control("interrupt", task, None))
+                    code, _ = self.post("/dialogue", voice=True,
+                                        input=(ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8"),
+                                        request_id=task["request_id"], generation=task["generation"],
+                                        pause_generation=held["pause_generation"], dialogue_id=uuid4().hex,
+                                        service_epoch=turn.service_epoch)
+                    self.assertEqual(code, 409)
+                    self.assertFalse(self.tasks.status()["dialogue_busy"])
+                    with self.assertRaisesRegex(VoiceControlError, "The service changed"):
+                        turn.finish((ROOT_DIR / "README.md").read_text(encoding="utf-8"))
+                    turn.close()
+                    self.assertEqual(self.tasks.status()["voice_id"], turn.voice_id)
+                    self.assertTrue(self.tasks.control("interrupt", current, None))
+                self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
+            finally:
+                self.server.stop_for_shutdown()
+        self.assert_originals()
+
+    def test_finished_idle_draft_cannot_cross_service_restart(self):
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        turn = self.new_turn()
+        self.assertTrue(turn.begin())
+        turn.on_speech()
+        draft = turn.finish(text).draft
+        turn.close()
+        self.restart_listener()
+        self.assertEqual(self.tasks.status()["generation"], turn.observed_generation)
+        code, _ = self.post("/query", input=draft, voice=True,
+                            expected_generation=turn.observed_generation, service_epoch=turn.service_epoch)
+        self.assertEqual(code, 409)
+        self.assertEqual(self.post("/query", input=draft, voice=True,
+                                   expected_generation=turn.observed_generation)[0], 400)
+        self.assertEqual(self.tasks.status()["generation"], turn.observed_generation)
+        self.assertFalse(self.tasks.status()["busy"])
+        next_turn = self.new_turn()
+        self.assertTrue(next_turn.begin())
+        next_turn.on_speech()
+        fresh = next_turn.finish(text)
+        next_turn.close()
+        code, result = self.post("/query", input=fresh.draft, voice=True,
+                                 expected_generation=next_turn.observed_generation,
+                                 service_epoch=next_turn.service_epoch)
+        self.assertEqual(code, 200)
+        self.assertIn("unavailable", result["response"])
+        self.assertFalse(result["pending_confirmation"])
         self.assert_originals()
 
     def test_missing_packs_do_not_open_audio_or_change_task(self):

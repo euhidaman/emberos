@@ -573,6 +573,14 @@ Each plan step has a unique ID, earlier dependencies, a registered tool, and typ
 
 The authenticated `/query` route accepts language only. The authenticated `/operations` route accepts explicit program steps. The authenticated `/approval` route requires a decision, approval token, preview request ID, and preview generation. An approval expires after 300 seconds. A model reply cannot approve a plan.
 
+Task status includes the identity of the service instance in `service_epoch`.
+A voice request must include this identity with its observed task generation.
+A service restart invalidates voice requests from the previous instance.
+Stop returns the task ID, generation, and current state.
+Wait for the stopped state before recovery.
+Wait for the dialogue to end before Resume.
+The authenticated status includes the active model backend in `active_model_backend`.
+
 Use `python -B -m emberos.cli tools` to inspect the available schemas. Use `python -B -m emberos.cli approval` with the exact fields that the CLI displays. Use the desktop review panel for approvals.
 
 Each registry permit identifies one job and its generation. The pending preview identifies its original job. After the user approves the preview, the service issues permits for the approval request. A file preview identifies the selected paths and their observed state. The policy rejects a changed target, a canceled preview, or a replayed approval. For a task removal, the preview lists the exact task IDs. A later task cannot enter that removal plan.
