@@ -68,6 +68,7 @@
         <File Id="File_emberos_33" Source="$(var.ProjectRoot)\emberos\needle.py" />
         <File Id="File_emberos_34" Source="$(var.ProjectRoot)\emberos\needle_worker.py" />
         <File Id="File_emberos_35" Source="$(var.ProjectRoot)\emberos\needle_runtimes.json" />
+        <File Id="File_emberos_36" Source="$(var.ProjectRoot)\emberos\desktop_control.py" />
         <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="emberos" Type="integer" Value="1" KeyPath="yes" />
         <RemoveFolder Id="Remove_emberos" On="uninstall" />
       </Component>
@@ -103,6 +104,9 @@
         <File Id="File_desktop_9" Source="$(var.ProjectRoot)\desktop\launch.cmd" />
         <File Id="File_desktop_10" Source="$(var.ProjectRoot)\desktop\launcher.py" />
         <File Id="File_desktop_11" Source="$(var.ProjectRoot)\desktop\remove-shortcuts.cmd" />
+        <File Id="File_desktop_12" Source="$(var.ProjectRoot)\desktop\Compact.xaml" />
+        <File Id="File_desktop_13" Source="$(var.ProjectRoot)\desktop\CompactControl.cs" />
+        <File Id="File_desktop_14" Source="$(var.ProjectRoot)\desktop\EmberOS.manifest" />
         <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="desktop" Type="integer" Value="1" KeyPath="yes" />
         <RemoveFolder Id="Remove_desktop" On="uninstall" />
       </Component>

@@ -96,15 +96,18 @@ class LocalTaskClient:
             raise RuntimeError("Task status unavailable.")
         return data
 
-    def control_reply(self, action, target, voice_id):
-        code, data = self._request("POST", "/control", {
-            "action": action, "request_id": target["request_id"],
-            "generation": target["generation"], "voice_id": voice_id,
-        })
+    def control_reply(self, action, target, voice_id, *, pause_generation=None):
+        fields = {"action": action, "request_id": target["request_id"],
+                  "generation": target["generation"], "voice_id": voice_id}
+        if pause_generation is not None:
+            fields["pause_generation"] = pause_generation
+        code, data = self._request("POST", "/control", fields)
         return data if code == 200 else None
 
-    def control(self, action, target, voice_id):
-        return self.control_reply(action, target, voice_id) is not None
+    def control(self, action, target, voice_id, *, pause_generation=None):
+        if pause_generation is None:
+            return self.control_reply(action, target, voice_id) is not None
+        return self.control_reply(action, target, voice_id, pause_generation=pause_generation) is not None
 
 
 class VoiceControlError(RuntimeError):

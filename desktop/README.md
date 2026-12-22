@@ -1,6 +1,6 @@
 # EmberOS desktop chat
 
-EmberOS has a WPF client for Windows and a portable Tk client for Windows, macOS, and Linux. Both clients use the shared local agent API. The agent holds one pending confirmation. Keep one client open for approval.
+EmberOS has a WPF client for Windows and a portable Tk client for Windows, macOS, and Linux. Both clients use the shared local agent API. The agent holds one pending confirmation. Open Details or Review preview to inspect the current proposal in the main panel.
 
 ## Windows shortcuts
 
@@ -14,15 +14,15 @@ The icon verifies the local agent API if it is ready. It waits for a backend tha
 
 Launcher diagnostics, including the first port probe and the exact Python executable used to spawn the backend, are in **%LOCALAPPDATA%\EmberOS\logs\launcher.log**. Backend startup output is in **%LOCALAPPDATA%\EmberOS\logs\backend-startup.log**. Service and model logs remain under **logs** in the project. The manual Windows test procedure is in WINDOWS-VERIFY.md.
 
-For the original client-only path, start the backend yourself and run **desktop\launch.cmd**. This remains the path verified with the 20261210 update on real Windows.
+For the original client-only path, start the backend yourself and run **desktop\launch.cmd**. The 20261210 version passed this check on Windows. The current WPF build still requires a native check.
 
 ## What to check on screen
 
 1. Open the client. Check rounded edges, readable text, and the dark background on your Windows theme. The client requests Mica when DWM supports it and otherwise uses a soft-blue gradient. Drag the title bar, resize, maximize, restore, minimize, restore from the taskbar, then close and reopen. Check at your usual display scaling.
-2. Choose **Check RAM**. The status should pulse while waiting and return to **Ready** after a reply. Check the color and wrapping of both chat bubbles.
+2. Choose **Check RAM**. Check the static activity indicator and the verified task state after a reply. Check the color and wrapping of both chat bubbles.
 3. Choose **Choose folder…**. Test Up, double-check the selected path, enter a path with spaces, and try an unavailable path. Cancel should close the picker without sending a request. **Use this folder** should request a preview.
 4. In the preview, check every source and destination, type icons, long path wrapping, and the two buttons. Confirm and Cancel must only act on the current preview. Scroll up to check older previews have no active buttons.
-5. Choose **Undo…**. Review the prompt and confirm. If the service is stopped, a query should show a readable error and re-enable input. The Tk fallback still launches with the existing Tk-capable runtime. Its unsupported minimize button was removed.
+5. Choose **Undo…**. Review the prompt and confirm. If the service is stopped, a query should show a readable error and re-enable input. Use the Tk client with a Tk-capable Python installation. Use the native window controls to minimize and restore.
 
 
 ## Optional local voice
@@ -265,7 +265,8 @@ The automated policy suite uses actual loopback services and copies of project f
 | Acoustic echo cancellation | Native audio unverified | Native audio unverified | Native filter lifecycle passed. Acoustic effect unverified. |
 | ARM64 execution | Unverified | Unverified | Unverified |
 | Native permission checks | Unverified | Unverified | Unverified |
-| Tray or menu access | Native test pending | Planned | Planned |
+| Tray or menu access | Native test pending | Source check passed. Native test pending. | Source check passed. Native test pending. |
+| Compact task control | WPF XML and source checks passed. Native test pending. | Tk source check passed. Native test pending. | Tk source and loopback checks passed. Native window test pending. |
 
 The phase 03 Linux integration checks use Python 3.11.4 on x86-64. The kernel is `5.14.0-741.37.1.el9_9.0.1.x86_64`. This interpreter has no sounddevice, Sherpa-ONNX, Piper, or Tk packages. The installed SpeexDSP library initialized and released a 16 kHz filter. No test supplied audio to the filter or opened a device. No test started a model or the desktop monitor.
 
@@ -962,3 +963,116 @@ Use an authorized CPU test computer and disposable project copies. Keep the user
 13. Record actual startup, CPU, memory, disk, inference, and acoustic measurements.
 
 Run the native checks on Windows, macOS, and Linux with x86-64 and ARM64 configurations when available. Use the platform permission prompts. Record denied permissions and unavailable capabilities. The next dependency is authorized native execution with the verified text and speech packs.
+
+
+## Phase 07-desktop evidence and native acceptance
+
+The WPF and Tk clients use the same authenticated task state. The service permits four concurrent task observers. Each wait returns an event or a current snapshot within 10 seconds. The event contains task identity, state, pause generation, and progress. It contains no task paths or user text.
+
+The compact control shows the current action, state, microphone state, Pause, Stop, and Details. The progress bar uses verified outcomes and the actual total for the current batch. A static dot shows activity if the total is unknown. The main panel shows the reported outcomes and exceptions. History contains the actual results.
+
+The WPF control uses a 420 by 72 DIP target and a 22 DIP corner radius. Its surface has 86% opacity when Windows permits transparency. It uses a solid surface for high contrast, remote sessions, and disabled transparency. The executable requests per-monitor DPI support and runs as the current user.
+
+The Tk control uses an opaque surface. It uses the native work area when available. On Wayland or when work-area data is unavailable, the compositor manages the window. Move the control with its mark or the native window frame. Each client saves only its control coordinates in the local runtime directory.
+
+The soft-blue icon uses the original flame and alpha channel. The Windows build creates its icon in the ignored build directory. The tray and Tk client use the same color conversion in RAM. The build includes the compact XAML, native manifest, and portable source.
+
+Stop uses the task ID and generation after the service accepts a task. Before acceptance, Stop cancels the exact submission ID. The service refuses a later request with that ID. Pause and Resume use the observed pause generation. A dialogue reply must match its four identifiers and the current pause. Speech onset clears the old reply. The microphone shows its release state until the audio process confirms release or exit.
+
+Select Details to open the main panel. Select Review preview to retrieve the exact current proposal. The approval ID and task generation must match. The compact control has no approval controls. History shows up to 20 recent records across conversations within a 1 MiB content limit. Undo requests a new recovery preview. New conversation creates a separate local context when the service is idle. It invalidates the old preview and keeps prior records. Desktop text requests include the observed generation.
+
+### Offline entry points
+
+Use the service and desktop from the same project installation. Use a CPU-capable Python 3.11 environment. Install Tk from an authorized local package for the portable client. Install Pillow and pystray from local media for tray access. Use an installed native tray backend. The portable menu remains available when the tray backend is unavailable.
+
+On macOS and Linux, open separate terminals.
+
+~~~sh
+env/venv/bin/python -B -m emberos.service
+env/venv/bin/python -B -m emberos.gui
+env/venv/bin/python -B -m emberos.tray
+~~~
+
+Use the local setup and speech pack instructions in this guide. On Windows, use **desktop/launch.cmd** for WPF or a Tk-capable interpreter with **-m emberos.gui**. Select Task control from the tray or press F6 in the main panel. The portable client also accepts **--compact**. The service remains local and uses CPU defaults.
+
+### Linux regression evidence
+
+Three final runs passed 219 tests with zero skips. The suite includes eight new tests. It extends the existing real file-boundary and API authorization checks. Each run used separate copies of project files with the phase changes. Each run used two CPU cores and a 4 GiB address-space limit.
+
+| Hash seed | Time zone | Order | Result |
+| --- | --- | --- | --- |
+| 31 | America/Toronto | Standard | 219 passed in 8.794 s |
+| 83 | Europe/Berlin | Standard | 219 passed in 8.577 s |
+| 57 | Pacific/Auckland | Reverse, 1 ms thread switch interval | 219 passed in 8.780 s |
+
+All 61 Python syntax checks, seven XML checks, and 69 WiX source-path checks passed. The new checks exercise real loopback services, exact previews, independent conversations, bounded event waits, early Stop, and stale pause generations. The file checks compare restored project bytes. The geometry arithmetic and XAML checks are static evidence. The private Xvfb display reported 1280 by 1024 pixels and Tk 8.6.12. The installed wish runtime accepted geometry with a negative horizontal coordinate. This check did not start the Python desktop.
+
+An earlier service measurement in this phase used Linux x86-64, kernel 5.14.0-741.37.1.el9_9.0.1.x86_64, and Python 3.11.4. The process used CPU cores 0 and 1, two configured inference threads, and a 4,294,967,296-byte address-space limit. The copy had no model packs.
+
+| Model-free service observation | Result |
+| --- | ---: |
+| Startup to authenticated status | 198.60 ms |
+| Initial resident memory | 38,708 KiB |
+| Peak resident memory | 40,032 KiB |
+| Idle CPU with one event wait over 2 seconds | 0 ticks at 100 ticks/s |
+| Idle service threads with one event wait | 2 |
+| Event wake after typed RAM request | 2.75 ms |
+| Stop before submission acknowledgement | 1.46 ms |
+| Project copy before startup | 1,201,361 bytes |
+| Added service data and log bytes | 66,540 bytes |
+| Idle model state | Stopped |
+| Service child processes | 0 |
+| Service exit code | 0 |
+| Credential files after exit | 0 |
+
+The final regression runs measured manual Stop acknowledgements of 0.59, 0.60, and 0.60 ms. Paused dialogue acknowledgement took 0.71, 0.77, and 0.75 ms. These checks measure the local HTTP control boundary. The login node has no Python Tk package, WPF compiler, or pystray package. Native desktop startup, desktop memory use, focus, and acoustic latency remain unverified.
+
+| Capability | Windows | macOS | Linux x86-64 |
+| --- | --- | --- | --- |
+| Compact control, progress, approval view and history | WPF source and XML checks passed | Tk source check passed | Tk source and real loopback checks passed |
+| Native monitor placement, transparency and accessibility | Pending | Pending | Pending |
+| Tray or menu access | Source check passed. Native check pending. | Source check passed. Native check pending. | Source check passed. Native check pending. |
+| Stop, pause, new conversation and recovery | Native check pending | Native check pending | Real loopback and file checks passed |
+| Native capture, voice packs and model comprehension | Pending | Pending | Pending |
+| ARM64 and accelerator recovery | Pending | Pending | Pending |
+
+The registry still disables exact-window observation, focus, screen capture, and automated window input. The next native observation and execution phases must exclude all EmberOS windows. They must recheck the target and suspend effects under the compact control.
+
+### Native acceptance procedure
+
+Use an authorized test computer for each OS. Use disposable project copies and the CPU defaults. Keep personal files, accounts, and the real microphone outside automated tests. Use authorized recordings for acoustic measurements.
+
+1. Run the full Python 3.11 suite.
+2. Start the service without model packs.
+3. Open WPF on Windows and Tk on each OS.
+4. Check the local flame, text contrast, focus ring, and status colors.
+5. Open a folder preview from a disposable project copy.
+6. Check the exact source and destination paths in the main panel.
+7. Cancel the preview and compare the original bytes.
+8. Approve a new preview.
+9. Check the compact control during file moves.
+10. Minimize and restore the main panel.
+11. Open the compact control from F6 and the tray or menu.
+12. Check two monitors at 100%, 150%, and 200% scale.
+13. Move the control between monitors.
+14. Restart the client and check the saved coordinates.
+15. Disconnect one monitor and check the visible work area.
+16. Check the distance from the taskbar or Dock.
+17. Check light and dark desktop backgrounds.
+18. Check that clicks outside the visible control reach the desktop.
+19. Check that state changes leave focus with the current application.
+20. Check Stop, Pause, and Details with the keyboard.
+21. Press Escape once.
+22. Press Escape twice and check the stopped state.
+23. Check high contrast, disabled transparency, remote sessions, and reduced motion.
+24. Check Narrator on Windows, VoiceOver on macOS, and Orca on Linux.
+25. Check the managed control and permission denial on Wayland.
+26. Check that closing details does not cancel the task.
+27. Check that the stopped task remains recoverable in History.
+28. Select Undo and approve the exact recovery preview.
+29. Compare the restored bytes.
+30. Select New conversation and check that the old approval expires.
+31. Repeat the voice, Stop, and revision checks with authorized local packs.
+32. Record startup, idle CPU, peak memory, disk size, and acoustic latency.
+
+Check x86-64 and ARM64 on each available OS. Record the OS, scale, monitor geometry, CPU, and memory for each native run. Native behavior, actual model comprehension, and accelerator recovery require separate evidence.

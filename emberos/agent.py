@@ -148,6 +148,15 @@ class EmberAgent:
         except ModelError as exc:
             raise ModelError(f"The local model is unavailable. {exc}") from exc
 
+    def new_conversation(self):
+        """Start independent local context after the server reserves the idle state."""
+        with self._lock:
+            self.session_id = str(uuid.uuid4())
+            self.pending_confirmation = None
+            self._voice_context = False
+            self._private_turn = False
+            self._outcomes = []
+
     def stop(self) -> None:
         """Stop all agent components."""
         logger.info("Stopping EmberOS agent...")
@@ -404,6 +413,10 @@ class EmberAgent:
         if len(json.dumps(plan, ensure_ascii=True).encode("ascii")) > MAX_PREVIEW_BYTES:
             raise PolicyError("The preview exceeds the size limit. Select fewer targets.")
         identity = self._identity()
+        job = getattr(self, "job_token", None)
+        if job is not None:
+            job.set_title({"organize_folder": "File review", "undo_last": "Recovery review",
+                           "remove_tasks": "Task review", "registry": "Action review"}.get(action, "Review"))
         self.pending_confirmation = {
             **plan, "description": description, "identity": identity,
             "approval": Approval.issue(identity, plan, observation),
@@ -481,11 +494,14 @@ class EmberAgent:
                 return self._failed("The policy denied the confirmed action.")
             if act == "organize_folder":
                 from use_cases.file_ops import execute_move_plan
+                if job is not None:
+                    job.begin_progress("files", len(params["move_plan"]))
                 result = execute_move_plan(
                     params["folder"], params["move_plan"],
                     snapshot_mgr=self.snapshot_mgr,
                     operation="organize",
                     cancelled=cancelled, job_id=self._journal_job(),
+                    on_move=(lambda: job.report_progress("settled")) if job is not None else None,
                 )
                 incomplete = result.get("interrupted") or "error" in result
                 if incomplete and result["completed"]:
@@ -498,6 +514,8 @@ class EmberAgent:
                     return (f"Stopped after {result['total_moved']} moves. "
                             f"{result['remaining']} moves remain. Request a new preview to continue.")
                 if "error" in result:
+                    if job is not None:
+                        job.report_progress("failed")
                     return result["error"]
                 moved = result.get("moved", {})
                 lines = [f"Done! Moved {result.get('total_moved', 0)} file(s):"]
@@ -516,6 +534,8 @@ class EmberAgent:
                                      {"removed": count})
                 return f"Removed {count} task(s)."
             elif act == "undo_last":
+                if job is not None:
+                    job.begin_progress("records", len(params["ids"]))
                 results = []
                 for ident in params["ids"]:
                     if cancelled():
@@ -530,6 +550,8 @@ class EmberAgent:
                     self._record_outcome("undo", {"record_id": ident},
                                          "settled" if state == "undone" else "incomplete",
                                          {"state": state, "detail": result})
+                    if job is not None:
+                        job.report_progress("settled" if state == "undone" else "incomplete")
                 return "\n".join(results)
             else:
                 return self._failed(f"Unknown confirmed action: {act}")
@@ -825,6 +847,9 @@ class EmberAgent:
         return self._execute_steps(prepared, "proposal", self._cancelled)
 
     def _execute_steps(self, calls, source, cancelled, *, approval=None):
+        job = getattr(self, "job_token", None)
+        if job is not None:
+            job.begin_progress("steps", len(calls))
         results = []
         for call in calls:
             if cancelled():
@@ -840,6 +865,8 @@ class EmberAgent:
                     raise PolicyError("The target or permission changed. Request a new preview.")
             except (PolicyError, OSError, ValueError, RuntimeError) as exc:
                 self._record_outcome(call["tool"], call["params"], "failed", str(exc), call=call)
+                if job is not None:
+                    job.report_progress("failed")
                 results.append(str(exc))
                 break
             result = self.tools.execute_tool(
@@ -851,6 +878,8 @@ class EmberAgent:
                           "model_answer" if call["tool"] in ("analyze_files", "summarize_file") else "settled")
             output = result.result if result.success else result.error
             recorded = self._record_outcome(call["tool"], call["params"], status, output, call=call)
+            if job is not None:
+                job.report_progress(recorded["status"])
             if recorded["status"] == "incomplete":
                 results.append(recorded["detail"])
                 break

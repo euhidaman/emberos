@@ -129,6 +129,12 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self._handle_dialogue()
         elif self.path == "/revision":
             self._handle_revision()
+        elif self.path == "/task-events":
+            self._handle_task_events()
+        elif self.path == "/new-conversation":
+            self._handle_new_conversation()
+        elif self.path == "/cancel-submission":
+            self._handle_cancel_submission()
         elif self.path == "/approval":
             self._handle_approval()
         elif self.path == "/restart":
@@ -167,6 +173,14 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                 self._send_json(409, {"error": "A task is active."})
             else:
                 self._send_json(200, {"records": self.agent.conv_store.get_recent(self.agent.session_id, n=20)})
+        elif self.path == "/desktop-history":
+            self._desktop_history()
+        elif self.path == "/preview":
+            preview = self.server.preview_status()
+            if preview is None:
+                self._send_json(409, {"error": "No current preview."})
+            else:
+                self._send_json(200, preview)
         elif self.path == "/capabilities":
             self._send_json(200, {"capabilities": self.agent.tools.list_tools()})
         elif self.path == "/task-status":
@@ -289,6 +303,66 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self.server.finish_dialogue(ticket)
         self._send_json(code, result)
 
+    def _handle_task_events(self):
+        data = self._read_request()
+        if data is None:
+            return
+        if (set(data) != {"epoch", "after"} or not isinstance(data["epoch"], str)
+                or len(data["epoch"]) > 80 or type(data["after"]) is not int
+                or data["after"] < -1):
+            self._send_json(400, {"error": "Invalid task event cursor."})
+            return
+        event = self.server.task_event(data["epoch"], data["after"])
+        if event is None:
+            self._send_json(429, {"error": "Too many task viewers."})
+        else:
+            self._send_json(200, event)
+
+    def _handle_cancel_submission(self):
+        data = self._read_request()
+        if data is None:
+            return
+        ident = data.get("request_id")
+        if (set(data) != {"request_id"} or not isinstance(ident, str) or len(ident) != 32
+                or any(char not in "0123456789abcdef" for char in ident)):
+            self._send_json(400, {"error": "Invalid submission identity."})
+            return
+        result = self.server.cancel_submission(ident)
+        if result is None:
+            self._send_json(409, {"error": "The submission is no longer current."})
+        else:
+            self._send_json(200, result)
+
+    def _handle_new_conversation(self):
+        data = self._read_request()
+        if data is None:
+            return
+        if (set(data) != {"generation"} or type(data["generation"]) is not int
+                or data["generation"] < 0):
+            self._send_json(400, {"error": "Invalid conversation control."})
+            return
+        result = self.server.new_conversation(data["generation"])
+        if result is None:
+            self._send_json(409, {"error": "The task changed or a dialogue is active."})
+        else:
+            self._send_json(200, result)
+
+    def _desktop_history(self):
+        # Preserve complete records within a bounded response. History never
+        # grants approval. Recovery still requires a new typed preview.
+        records = []
+        remaining = 1024 * 1024
+        omitted = 0
+        for row in reversed(self.agent.conv_store.get_recent(None, n=20)):
+            record = {key: row[key] for key in ("session_id", "timestamp", "role", "content")}
+            size = len(json.dumps(record, ensure_ascii=True))
+            if size > remaining:
+                omitted += 1
+                continue
+            remaining -= size
+            records.append(record)
+        self._send_json(200, {"records": list(reversed(records)), "omitted": omitted})
+
     def _handle_revision(self):
         data = self._read_request()
         if data is None:
@@ -357,6 +431,7 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         pending = self.agent.pending_confirmation
         result = {"response": response, "pending_confirmation": bool(pending)}
         if pending:
+            pending["display_response"] = response
             self.server.approval_id = uuid4().hex
             approval = pending.get("approval")
             self.server.approval_deadline = (approval.expires if isinstance(approval, Approval)
@@ -409,7 +484,7 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         data = self._read_request()
         if data is None:
             return
-        if set(data) - {"action", "request_id", "generation", "voice_id"}:
+        if set(data) - {"action", "request_id", "generation", "voice_id", "pause_generation"}:
             self._send_json(400, {"error": "Unknown control field."})
             return
         action = data.get("action")
@@ -420,7 +495,12 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                     and (not isinstance(voice_id, str) or not 1 <= len(voice_id) <= 80)):
                 self._send_json(400, {"error": "Invalid or missing voice ID."})
                 return
-            control = self.server.control(action, data.get("request_id"), data.get("generation"), voice_id)
+            pause = data.get("pause_generation")
+            if pause is not None and (type(pause) is not int or pause < 0):
+                self._send_json(400, {"error": "Invalid pause generation."})
+                return
+            control = self.server.control(action, data.get("request_id"), data.get("generation"),
+                                          voice_id, pause)
             if control:
                 status = {"interrupt": "Stop requested.", "pause": "Pause requested.",
                           "resume": "Resume requested.", "voice_pause": "Pause requested.",

@@ -4,7 +4,11 @@ pushd "%~dp0.."
 set "FX=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319"
 if not exist "%FX%\csc.exe" set "FX=%SystemRoot%\Microsoft.NET\Framework\v4.0.30319"
 if not exist "build\desktop" mkdir "build\desktop"
-"%FX%\csc.exe" /nologo /langversion:5 /lib:"%FX%\WPF" /codepage:65001 /target:winexe /out:"build\desktop\EmberOS-Chat.exe" /resource:desktop\Chat.xaml,Chat.xaml /resource:desktop\Picker.xaml,Picker.xaml /resource:desktop\Theme.xaml,Theme.xaml /r:"%FX%\WPF\PresentationFramework.dll" /r:"%FX%\WPF\PresentationCore.dll" /r:"%FX%\WPF\WindowsBase.dll" /r:System.Xaml.dll /r:System.Security.dll /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll desktop\Chat.cs
+set "EMBER_PY=env\python-embed\python.exe"
+if not exist "%EMBER_PY%" set "EMBER_PY=env\venv\Scripts\python.exe"
+"%EMBER_PY%" -B scripts\generate_icon.py build\desktop\EmberOS.ico
+if errorlevel 1 goto fail
+"%FX%\csc.exe" /nologo /langversion:5 /lib:"%FX%\WPF" /codepage:65001 /target:winexe /out:"build\desktop\EmberOS-Chat.exe" /win32manifest:desktop\EmberOS.manifest /win32icon:build\desktop\EmberOS.ico /resource:desktop\Chat.xaml,Chat.xaml /resource:desktop\Picker.xaml,Picker.xaml /resource:desktop\Theme.xaml,Theme.xaml /resource:desktop\Compact.xaml,Compact.xaml /r:"%FX%\WPF\PresentationFramework.dll" /r:"%FX%\WPF\PresentationCore.dll" /r:"%FX%\WPF\WindowsBase.dll" /r:System.Xaml.dll /r:System.Security.dll /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll desktop\Chat.cs desktop\CompactControl.cs
 if errorlevel 1 goto fail
 if /i "%~1"=="/build-only" goto buildhost
 start "" "build\desktop\EmberOS-Chat.exe"
@@ -12,7 +16,7 @@ popd
 exit /b 0
 
 :buildhost
-"%FX%\csc.exe" /nologo /langversion:5 /codepage:65001 /target:winexe /win32icon:desktop\EmberOS.ico /out:"build\desktop\EmberOS.exe" /r:System.Windows.Forms.dll scripts\ShortcutHost.cs
+"%FX%\csc.exe" /nologo /langversion:5 /codepage:65001 /target:winexe /win32icon:build\desktop\EmberOS.ico /out:"build\desktop\EmberOS.exe" /r:System.Windows.Forms.dll scripts\ShortcutHost.cs
 if errorlevel 1 goto fail
 popd
 exit /b 0

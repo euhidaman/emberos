@@ -119,7 +119,9 @@ class PolicyIntegration(unittest.TestCase):
         endpoints = (("GET", "/status"), ("GET", "/task-status"),
                      ("POST", "/status"), ("POST", "/query"), ("POST", "/control"),
                      ("POST", "/restart"), ("POST", "/operations"), ("POST", "/approval"),
-                     ("GET", "/capabilities"), ("GET", "/history"))
+                     ("GET", "/capabilities"), ("GET", "/history"), ("GET", "/preview"),
+                     ("GET", "/desktop-history"), ("POST", "/task-events"),
+                     ("POST", "/new-conversation"), ("POST", "/cancel-submission"))
         for method, path in endpoints:
             for auth in headers:
                 with self.subTest(method=method, path=path):

@@ -10,13 +10,14 @@
   <SolidColorBrush x:Key="Surface" Color="#F5172C50"/>
   <SolidColorBrush x:Key="Control" Color="#203D66"/>
   <SolidColorBrush x:Key="Outline" Color="#4D92C6FF"/>
-  <SolidColorBrush x:Key="SkyBlue" Color="#A1BFFF"/>
+  <SolidColorBrush x:Key="SkyBlue" Color="#89ABFF"/>
   <SolidColorBrush x:Key="Danger" Color="#FF8CA3"/>
   <LinearGradientBrush x:Key="WarmBackground" StartPoint="0,0" EndPoint="1,1">
     <GradientStop Color="{StaticResource BaseColor}" Offset="0.28"/><GradientStop Color="{StaticResource WarmColor}" Offset="1"/>
   </LinearGradientBrush>
   <LinearGradientBrush x:Key="Flame" StartPoint="0,0" EndPoint="1,1">
-    <GradientStop Color="{StaticResource LightColor}" Offset="0"/><GradientStop Color="{StaticResource AccentColor}" Offset="1"/>
+    <GradientStop Color="{StaticResource LightColor}" Offset="0"/><GradientStop Color="{StaticResource AccentColor}" Offset="0.52"/>
+    <GradientStop Color="#89ABFF" Offset="1"/>
   </LinearGradientBrush>
   <DropShadowEffect x:Key="Shadow" BlurRadius="16" Direction="270" ShadowDepth="3" Opacity="0.2"/>
   <Style TargetType="Window">
@@ -46,7 +47,7 @@
     <Setter Property="Margin" Value="0,0,6,0"/><Setter Property="Padding" Value="13,8"/><Setter Property="Cursor" Value="Hand"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
       <Grid><VisualStateManager.VisualStateGroups><VisualStateGroup x:Name="CommonStates">
-        <VisualStateGroup.Transitions><VisualTransition GeneratedDuration="0:0:0.15"/></VisualStateGroup.Transitions>
+
         <VisualState x:Name="Normal"/><VisualState x:Name="MouseOver"><Storyboard>
           <DoubleAnimation Storyboard.TargetName="Halo" Storyboard.TargetProperty="Opacity" To="0.10" Duration="0"/>
         </Storyboard></VisualState><VisualState x:Name="Pressed"><Storyboard>
@@ -66,7 +67,7 @@
     </ControlTemplate></Setter.Value></Setter>
   </Style>
   <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-    <Setter Property="Background" Value="{StaticResource Flame}"/><Setter Property="Foreground" Value="{StaticResource Ink}"/>
+    <Setter Property="Background" Value="#215AB7"/><Setter Property="Foreground" Value="{StaticResource Text}"/>
     <Setter Property="FontWeight" Value="SemiBold"/>
   </Style>
 </ResourceDictionary>

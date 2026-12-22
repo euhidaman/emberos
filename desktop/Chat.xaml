@@ -40,7 +40,6 @@
       <ScrollViewer Name="History" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="10,12">
         <StackPanel Name="Messages" MaxWidth="760">
           <StackPanel Name="Welcome" Margin="4,35,4,24">
-            <TextBlock Text="LOCAL WORKSPACE" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Accent}"/>
             <TextBlock Text="What can I help with?" FontSize="32" FontWeight="SemiBold" Margin="0,7,0,8" TextWrapping="Wrap"/>
             <TextBlock Text="Choose a folder to preview file moves, or enter a request below."
                        FontSize="16" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
@@ -51,6 +50,10 @@
         <WrapPanel Margin="0,8,0,10">
           <Button Name="Organize" Content="Choose folder…" AutomationProperties.Name="Preview folder organization"/>
           <Button Name="Memory" Content="Check RAM"/>
+          <Button Name="OpenHistory" Content="History"/>
+          <Button Name="ReviewPreview" Content="Review preview" IsEnabled="False"/>
+          <Button Name="NewConversation" Content="New conversation"/>
+          <Button Name="OpenCompact" Content="Task control" ToolTip="Press F6 to open the compact control."/>
           <Button Name="Undo" Content="Undo…" AutomationProperties.Name="Preview file recovery"/>
           <Button Name="VoiceTalk" Content="Talk" AutomationProperties.Name="Push to talk"/>
           <Button Name="VoiceListen" Content="Listen" AutomationProperties.Name="Listen for one request"
@@ -70,10 +73,13 @@
             <Button Name="StopTask" DockPanel.Dock="Right" Content="■   Stop" Background="{StaticResource Danger}"
                     Foreground="{StaticResource Ink}" FontWeight="SemiBold" MinWidth="84" Margin="8,0,0,0"
                     AutomationProperties.Name="Stop the active task" ToolTip="Press Escape twice to stop."/>
-            <Button Name="PauseTask" DockPanel.Dock="Right" Content="Pause" Margin="8,0,0,0" Visibility="Collapsed"/>
+            <Button Name="PauseTask" DockPanel.Dock="Right" Content="Pause" Margin="8,0,0,0" IsEnabled="False"
+                    AutomationProperties.Name="Pause the active task"/>
             <TextBox Name="Input" AutomationProperties.Name="Message to EmberOS" FontSize="16"/>
           </DockPanel>
         </Border>
+        <TextBlock Name="ProgressStatus" Margin="6,8,0,0" Foreground="{StaticResource Muted}"
+                   TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.Name="Task progress"/>
         <TextBlock Name="Hint" Margin="6,10,0,0" Foreground="{StaticResource Muted}" FontSize="12"
                    TextWrapping="Wrap" Text="Press Enter to send a request."/>
       </StackPanel>

@@ -72,17 +72,20 @@ class ConversationStore:
             self._conn.commit()
             return cur.lastrowid
 
-    def get_recent(self, session_id: str, n: int = 50) -> list[dict]:
+    def get_recent(self, session_id: Optional[str], n: int = 50) -> list[dict]:
         with self._lock:
             if n <= 0:
                 return []
-            rows = self._conn.execute(
-                "SELECT id, session_id, timestamp, role, content, tool_calls, context_snapshot, is_summary "
-                "FROM conversations WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-                (session_id, n),
-            ).fetchall()
+            query = ("SELECT id, session_id, timestamp, role, content, tool_calls, context_snapshot, is_summary "
+                     "FROM conversations ")
+            if session_id is None:
+                rows = self._conn.execute(query + "ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+            else:
+                rows = self._conn.execute(query + "WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                                          (session_id, n)).fetchall()
             records = [self._row_to_dict(row) for row in rows]
-            records.extend(row.copy() for row in self._volatile if row["session_id"] == session_id)
+            records.extend(row.copy() for row in self._volatile
+                           if session_id is None or row["session_id"] == session_id)
             records = sorted(records, key=lambda row: row.get("_order", (row["id"], 0)))[-n:]
             for record in records:
                 record.pop("_order", None)

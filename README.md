@@ -8,6 +8,8 @@ EmberOS is a desktop assistant for Windows, macOS, and Linux. It uses local mode
 
 Windows, macOS, and Linux are product targets. The assistant uses CPU execution by default. Manual controls and diagnostics work without model packs. The Python service, CLI, and task controls have a shared runtime. WPF remains a Windows option.
 
+The main panel and compact task control share the service task state. Use Pause, Stop, and Details in the soft-blue control. Use the main panel for approval, History, New conversation, and Undo. See the [desktop acceptance procedure](desktop/README.md#phase-07-desktop-evidence-and-native-acceptance) for the current platform gaps.
+
 The optional voice process has push-to-talk, speech-onset pause, local speech output, and an echo cancellation adapter. The desktop clients show the microphone state and recognized speech. See the [desktop guide](desktop/README.md#optional-local-voice) for local voice packs, portable entry points, native smoke tests, and current evidence. The native desktop and audio checks remain incomplete.
 
 ## Offline inference
@@ -99,7 +101,7 @@ python -B -m emberos.cli query "list tasks"
 python -B -m emberos.gui
 ```
 
-On Windows, run `desktop\launch.cmd` for WPF after the service starts. Use `launch.ps1` for the per-user tray.
+On Windows, run `desktop\launch.cmd` for WPF after the service starts. Use `launch.ps1` for the per-user tray. On macOS and Linux, use the EmberOS menu. Start the tray with **python -B -m emberos.tray** when the native tray backend is available.
 
 Use the CPU defaults. Manual program controls work when the model is unavailable. Check the [capability table](desktop/README.md#evidence-and-gaps) for native gaps.
 

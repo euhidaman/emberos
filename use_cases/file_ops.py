@@ -544,7 +544,7 @@ def _validate_move(root: Path, move: dict) -> None:
 
 
 def execute_move_plan(folder: str, moves: list[dict], snapshot_mgr=None, operation="smart_organize",
-                      *, cancelled=None, job_id=None) -> dict:
+                      *, cancelled=None, job_id=None, on_move=None) -> dict:
     """Preflight the whole approved list, then move only its entries."""
     root = Path(folder)
     job = (job_id or snapshot_mgr.new_job()) if snapshot_mgr else None
@@ -585,6 +585,8 @@ def execute_move_plan(folder: str, moves: list[dict], snapshot_mgr=None, operati
             group = destination.parent.name
             moved[group] = moved.get(group, 0) + 1
             completed.append({"source": str(source), "destination": str(destination)})
+            if on_move is not None:
+                on_move()
     except InterruptedError:
         return stopped()
     except (OSError, ValueError, RuntimeError) as exc:

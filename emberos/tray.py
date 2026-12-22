@@ -1,12 +1,18 @@
-"""System tray icon and mini-GUI for EmberOS-Windows."""
+"""EmberOS tray and menu access."""
 
 import logging
 import os
 import threading
+import shutil
+import subprocess
+import sys
+from urllib.parse import urlsplit
 from pathlib import Path
 import requests
 from emberos.local_access import api_base, api_get, api_post, api_language
 from emberos.platform_runtime import runtime_python, background_process_flags
+from emberos.desktop_control import flame_icon
+from emberos.voice import LocalTaskClient
 
 logger = logging.getLogger("emberos.tray")
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -57,81 +63,76 @@ def _restart_agent() -> str:
         return f"Restart failed: {e}"
 
 
-def _open_chat_dialog():
-    """Launch the full EmberOS GUI window as a subprocess."""
-    import subprocess
-    # Tk may be available in the Windows venv even if the embedded runtime lacks it.
+def _open_chat_dialog(compact=False):
+    """Open a viewer of the shared job. Use WPF when installed on Windows."""
+    chat = ROOT_DIR / "build" / "desktop" / "EmberOS-Chat.exe"
     tk_python = ROOT_DIR / "env" / "venv" / "Scripts" / "python.exe"
-    py = str(tk_python if os.name == "nt" and tk_python.is_file() else runtime_python(ROOT_DIR))
+    if os.name == "nt" and chat.is_file():
+        command = [str(chat), str(urlsplit(_load_api_base()).port)]
+    else:
+        py = str(tk_python if os.name == "nt" and tk_python.is_file() else runtime_python(ROOT_DIR))
+        command = [py, "-B", "-m", "emberos.gui"]
+    if compact:
+        command.append("--compact")
     try:
-        subprocess.Popen(
-            [py, "-m", "emberos.gui"],
-            cwd=str(ROOT_DIR),
-            creationflags=background_process_flags(),
-        )
-    except Exception as e:
-        logger.error("Failed to launch GUI: %s", e)
+        subprocess.Popen(command, cwd=str(ROOT_DIR), creationflags=background_process_flags())
+    except OSError as exc:
+        logger.error("Failed to launch GUI: %s", exc)
+
+
+def _stop_task():
+    try:
+        client = LocalTaskClient(urlsplit(_load_api_base()).port)
+        task = client.status()
+        if task["busy"]:
+            accepted = client.control("interrupt",task,None)
+        elif task["has_preview"]:
+            accepted = client.control("discard_preview",task["last_task"],None)
+        else:
+            return
+        if not accepted:
+            logger.warning("The service did not confirm Stop.")
+    except (OSError, ValueError, RuntimeError):
+        logger.warning("The local service is unavailable.")
 
 
 def _show_status_dialog():
-    """Show a Tkinter status dialog."""
-    import tkinter as tk
-    from tkinter import messagebox
-
-    status = _get_status()
-    lines = [f"{k}: {v}" for k, v in status.items()]
-    msg = "\n".join(lines)
-    root = tk.Tk()
-    root.withdraw()
-    messagebox.showinfo("EmberOS Status", msg)
-    root.destroy()
+    """Open the status panel in the native desktop process."""
+    _open_chat_dialog()
 
 
 def _open_logs():
-    """Open the log file."""
     log_path = ROOT_DIR / "logs" / "emberos.log"
-    if log_path.exists():
+    if not log_path.is_file():
+        logger.warning("Log file not found.")
+        return
+    if os.name == "nt":
         os.startfile(str(log_path))
+        return
+    opener = shutil.which("open" if sys.platform == "darwin" else "xdg-open")
+    if opener:
+        subprocess.Popen([opener,str(log_path)], cwd=ROOT_DIR)
     else:
-        import tkinter as tk
-        from tkinter import messagebox
-        root = tk.Tk()
-        root.withdraw()
-        messagebox.showwarning("EmberOS", "Log file not found yet.")
-        root.destroy()
+        logger.warning("The desktop file opener is unavailable.")
 
 
 def _create_icon_image():
-    """Create or load the tray icon image."""
-    from PIL import Image
-    ico_path = ROOT_DIR / "assets" / "icon.ico"
-    if ico_path.exists():
-        try:
-            return Image.open(str(ico_path))
-        except Exception:
-            pass
-    # Generate a simple icon programmatically
-    img = Image.new("RGB", (64, 64), color=(200, 80, 30))
-    # Draw a simple "E" shape using pixels
-    from PIL import ImageDraw
-    draw = ImageDraw.Draw(img)
-    draw.rectangle([12, 12, 52, 52], fill=(255, 120, 40))
-    draw.rectangle([20, 20, 44, 24], fill=(255, 255, 255))
-    draw.rectangle([20, 30, 40, 34], fill=(255, 255, 255))
-    draw.rectangle([20, 40, 44, 44], fill=(255, 255, 255))
-    draw.rectangle([20, 20, 24, 44], fill=(255, 255, 255))
-    return img
+    return flame_icon()
 
 
 def run_tray():
     """Run the system tray icon."""
-    import pystray
-    from pystray import MenuItem, Icon
-
-    icon_image = _create_icon_image()
+    try:
+        import pystray
+        from pystray import MenuItem, Icon
+        icon_image = _create_icon_image()
+    except (ImportError,OSError):
+        raise SystemExit("The tray is unavailable. Use the EmberOS desktop menu.")
 
     menu = pystray.Menu(
-        MenuItem("Open Chat", lambda: threading.Thread(target=_open_chat_dialog, daemon=True).start()),
+        MenuItem("Open EmberOS", lambda: threading.Thread(target=_open_chat_dialog, daemon=True).start()),
+        MenuItem("Task control", lambda: threading.Thread(target=_open_chat_dialog, args=(True,), daemon=True).start()),
+        MenuItem("Stop task", lambda: threading.Thread(target=_stop_task, daemon=True).start()),
         MenuItem("Show Status", lambda: threading.Thread(target=_show_status_dialog, daemon=True).start()),
         MenuItem("Open Logs", lambda: _open_logs()),
         MenuItem("Restart Agent", lambda: _restart_agent()),

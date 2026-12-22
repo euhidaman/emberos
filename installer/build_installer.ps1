@@ -71,6 +71,7 @@ Section "Install"
     File "$ROOT\desktop\*.cmd"
     File "$ROOT\desktop\*.ico"
     File "$ROOT\desktop\*.csproj"
+    File "$ROOT\desktop\*.manifest"
     File "$ROOT\desktop\README.md"
 
     SetOutPath "`$INSTDIR\config"
@@ -92,7 +93,7 @@ Section "Install"
 
     ; Create Start Menu shortcut
     CreateDirectory "`$SMPROGRAMS\EmberOS"
-    CreateShortCut "`$SMPROGRAMS\EmberOS\EmberOS Launch.lnk" "powershell.exe" "-ExecutionPolicy Bypass -File `"`$INSTDIR\launch.ps1`"" "`$INSTDIR\desktop\EmberOS.ico"
+    CreateShortCut "`$SMPROGRAMS\EmberOS\EmberOS Launch.lnk" "powershell.exe" "-ExecutionPolicy Bypass -File `"`$INSTDIR\launch.ps1`"" "`$INSTDIR\build\desktop\EmberOS.ico"
     CreateShortCut "`$SMPROGRAMS\EmberOS\EmberOS Setup.lnk" "powershell.exe" "-ExecutionPolicy Bypass -File `"`$INSTDIR\setup.ps1`"" "" "" "" "" "Run first-time setup"
 
     ; Create uninstaller

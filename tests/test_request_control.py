@@ -258,12 +258,106 @@ class RealRequestControl(unittest.TestCase):
                         self.assertTrue(job.condition.wait_for(lambda: job.state == "paused", timeout=2))
                     self.assertEqual(sum(path.is_file() for path in folder.iterdir()), 1)
                     self.assertEqual(sum(path.is_file() for path in folder.rglob("*") if path.parent != folder), 1)
+                    from emberos.desktop_control import TaskEvents, progress_view
+                    reader = TaskEvents(f"http://127.0.0.1:{self.server.server_port}")
+                    task = reader.next()["task"]
+                    self.assertEqual(task["display"]["state"],"paused")
+                    self.assertEqual(progress_view(task["progress"]),(2,1,1,0,"files"))
+                    self.assertTrue(task["display"]["can_resume"])
+                    self.assertEqual(self.post("/new-conversation",generation=task["generation"])[0],409)
                     self.assertEqual(self.post("/control", action="resume", request_id="move", generation=2)[0], 200)
-                    self.assertIn("Moved 2", answer.result()[1]["response"])
+                    result = answer.result()[1]
+                    self.assertIn("Moved 2",result["response"])
+                    self.assertEqual(progress_view(result["progress"]),(2,2,2,0,"files"))
                 finally:
                     self.post("/control", action="interrupt", request_id="move", generation=2)
                     release.set()
         self.assertEqual(sum(path.is_file() for path in folder.rglob("*") if path.parent != folder), 2)
+
+    def test_desktop_preview_history_and_new_conversation(self):
+        from emberos.desktop_control import TaskEvents
+        from emberos.local_access import api_get
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        reader = TaskEvents(base)
+        start = reader.next()
+        files = self.project_files(self.root / "desktop-review")
+        original = {path.name:path.read_bytes() for path in files}
+        _, preview = self.preview(files[0].parent)
+        event = reader.next()
+        task = event["task"]
+        self.assertGreater(event["sequence"],start["sequence"])
+        self.assertEqual(task["display"]["state"],"review")
+        response = api_get(base+"/preview",timeout=2)
+        self.assertEqual(response.status_code,200)
+        review = response.json()
+        for key in ("request_id","generation","approval_id","response"):
+            self.assertEqual(review[key],preview[key])
+        session = self.agent.session_id
+        self.assertEqual(self.post("/new-conversation",generation=start["task"]["generation"])[0],409)
+        code, result = self.post("/new-conversation",generation=task["generation"])
+        self.assertEqual(code,200)
+        self.assertNotEqual(result["session_id"],session)
+        updated = reader.next()["task"]
+        self.assertEqual(updated["display"]["state"],"idle")
+        self.assertEqual(updated["conversation_generation"],task["conversation_generation"]+1)
+        self.assertEqual(api_get(base+"/preview",timeout=2).status_code,409)
+        self.assertEqual(self.decide(preview)[0],409)
+        self.assertEqual({path.name:path.read_bytes() for path in files},original)
+        records = api_get(base+"/desktop-history",timeout=2).json()["records"]
+        self.assertTrue(any(record["session_id"] == session and record["content"] == preview["response"]
+                            for record in records))
+        # The new preview must have a new identity and must be reviewed again.
+        _, fresh = self.preview(files[0].parent)
+        self.assertNotEqual(fresh["approval_id"], preview["approval_id"])
+        self.assertEqual(self.decide(fresh)[0],200)
+        code, recovery = self.post("/control",action="rollback")
+        self.assertEqual(code,200)
+        self.assertTrue(recovery["pending_confirmation"])
+        self.assertEqual(self.decide(recovery)[0],200)
+        self.assertEqual({path.name:path.read_bytes() for path in files},original)
+
+    def test_stop_before_desktop_submission_prevents_job_start(self):
+        from uuid import uuid4
+        files = self.project_files(self.root / "canceled-submission")
+        request_id = uuid4().hex
+        generation = self.server.task_status()["generation"]
+        code, canceled = self.post("/cancel-submission",request_id=request_id)
+        self.assertEqual(code,200)
+        self.assertEqual(canceled["state"],"canceled")
+        self.assertEqual(canceled["request_id"],request_id)
+        self.assertEqual(self.post("/cancel-submission",request_id=request_id),(200,canceled))
+        steps = [{"id":"organize","depends_on":[],"tool":"organize_folder",
+                  "params":{"folder":str(files[0].parent),"preview_only":False}}]
+        self.assertEqual(self.post("/operations",steps=steps,request_id=request_id)[0],409)
+        self.assertEqual(self.server.task_status()["generation"],generation)
+        self.assertTrue(all(path.is_file() for path in files))
+        code, preview = self.post("/operations",steps=steps,request_id=uuid4().hex)
+        self.assertEqual(code,200)
+        self.assertTrue(preview["pending_confirmation"])
+        self.assertTrue(all(path.is_file() for path in files))
+
+    def test_desktop_event_connections_are_bounded_and_wake(self):
+        from emberos.desktop_control import TaskEvents
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        readers = [TaskEvents(base) for _ in range(4)]
+        initial = [reader.next() for reader in readers]
+        self.assertTrue(all(event["task"]["display"]["state"] == "idle" for event in initial))
+        with ThreadPoolExecutor(max_workers=len(readers)) as pool:
+            waiting = [pool.submit(reader.next) for reader in readers]
+            deadline = time.monotonic()+3
+            while self.server._event_slots._value and time.monotonic()<deadline:
+                threading.Event().wait(0.01)
+            self.assertEqual(self.server._event_slots._value,0)
+            self.assertEqual(self.post("/task-events",epoch=initial[0]["epoch"],
+                                       after=initial[0]["sequence"])[0],429)
+            code, result = self.post("/operations",steps=[
+                {"id":"ram","depends_on":[],"tool":"ram_status","params":{}}])
+            self.assertEqual(code,200)
+            self.assertEqual(result["task_state"],"completed")
+            for future, previous in zip(waiting,initial):
+                event = future.result(timeout=3)
+                self.assertGreater(event["sequence"],previous["sequence"])
+            self.assertEqual(self.server._event_slots._value,len(readers))
 
     def test_pause_expires_real_text_result_before_publication(self):
         # A real unavailable-model result must still have a current pause generation.

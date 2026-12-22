@@ -1,8 +1,6 @@
-"""EmberOS-Windows full GUI window using Tkinter."""
+"""Portable EmberOS desktop and task controls."""
 
 import json
-import logging
-import os
 import queue
 import sys
 import threading
@@ -12,13 +10,16 @@ from pathlib import Path
 from uuid import uuid4
 from urllib.parse import urlsplit
 
-import tkinter as tk
-from tkinter import ttk, filedialog, scrolledtext
-
 try:
-    import psutil
+    import tkinter as tk
+    from tkinter import ttk, filedialog, scrolledtext, font as tkfont
 except ImportError:
-    psutil = None
+    if __name__ == "__main__":
+        sys.exit("The portable desktop requires Python 3.11 with Tk.")
+    raise
+from emberos.desktop_control import (CompactControl, TaskEvents, dialogue_matches, escape_sequence,
+                                     progress_view, flame_icon)
+
 import requests
 from emberos.local_access import api_base, api_get, api_post
 
@@ -26,7 +27,6 @@ from emberos.voice import LocalTaskClient
 from emberos.voice_client import VoiceProcess
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-logger = logging.getLogger("emberos.gui")
 
 # ── Theme Definitions ────────────────────────────────────────────
 
@@ -40,8 +40,8 @@ THEMES = {
         "user_text": "#ffffff",
         "agent_bubble": "#0b1933",
         "agent_text": "#f3f8ff",
-        "btn_bg": "#82c9ff",
-        "btn_text": "#0b1933",
+        "btn_bg": "#215ab7",
+        "btn_text": "#f3f8ff",
         "ribbon_bg": "#172c50",
         "status_bg": "#0b1933",
         "input_bg": "#172c50",
@@ -58,8 +58,8 @@ THEMES = {
         "user_text": "#ffffff",
         "agent_bubble": "#e1efff",
         "agent_text": "#0b1933",
-        "btn_bg": "#82c9ff",
-        "btn_text": "#0b1933",
+        "btn_bg": "#215ab7",
+        "btn_text": "#f3f8ff",
         "ribbon_bg": "#d7eaff",
         "status_bg": "#c5e1fa",
         "input_bg": "#ffffff",
@@ -102,7 +102,7 @@ def _save_config_value(key, value):
 class EmberGUI:
     """Main EmberOS GUI window."""
 
-    def __init__(self):
+    def __init__(self, *, compact_only=False):
         self.api_base = _load_api_base()
         self.theme_name = _load_config_value("theme", "dark")
         self.theme = THEMES.get(self.theme_name, THEMES["dark"])
@@ -111,6 +111,28 @@ class EmberGUI:
         self.active_request = None
         self.service_task_busy = False
         self.last_escape = None
+        self.escape_down = False
+        self.escape_release = None
+        self.task_state = {}
+        self.task_epoch = None
+        self.task_sequence = -1
+        self.latest_generation = 0
+        self.task_events = queue.Queue(maxsize=1)
+        self.events_closed = threading.Event()
+        self.service_connected = False
+        self.finished_request = None
+        self.control_id = None
+        self.pending_control = None
+        self.compact_collapsed = False
+        self.compact_only = compact_only
+        self.history_results = queue.SimpleQueue()
+        self.history_pending = False
+        self.history_window = None
+        self.preview_results = queue.SimpleQueue()
+        self.preview_pending = False
+        self.conversation_results = queue.SimpleQueue()
+        self.conversation_pending = False
+        self.status_inflight = False
         self.voice_process = None
         self.voice_events = queue.SimpleQueue()
         self.voice_result_checks = queue.SimpleQueue()
@@ -133,16 +155,22 @@ class EmberGUI:
         self.approval_record_count = 0
         self.canceled_preview = None
         self.status_results = queue.SimpleQueue()
-        self.maximized = False
-        self._drag_x = 0
-        self._drag_y = 0
-        self.last_tool = ""
         self.agent_status = "Ready"
         self.model_status = "Unloaded"
 
         self.root = tk.Tk()
-        self.root.overrideredirect(os.name == "nt")
         self.root.title("EmberOS")
+        families = set(tkfont.families(self.root))
+        default_font = tkfont.nametofont("TkDefaultFont")
+        self.font_family = next((name for name in ("Segoe UI Variable Text","Segoe UI") if name in families),
+                                default_font.actual("family"))
+        default_font.configure(family=self.font_family,size=11)
+        try:
+            from PIL import ImageTk
+            self.icon = ImageTk.PhotoImage(flame_icon(), master=self.root)
+            self.root.iconphoto(True, self.icon)
+        except (ImportError, OSError, tk.TclError):
+            pass
 
         # Restore geometry
         geo = _load_config_value("gui_geometry", "900x700+100+100")
@@ -151,16 +179,21 @@ class EmberGUI:
 
         self._build_ui()
         self.apply_theme(self.theme_name)
+        self.compact = CompactControl(self)
+        self._build_menu()
 
         # Keyboard shortcuts
         self.root.bind("<Control-q>", lambda e: self._on_close())
         self.root.bind("<Escape>", self._on_escape)
+        self.root.bind("<KeyRelease-Escape>", self._release_escape)
+        self.root.bind("<F6>", lambda event: self._open_compact())
+        self.root.bind("<Unmap>", self._main_unmapped)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Start update loops
-        self.root.after(100, self._poll_responses)
-        self.root.after(2000, self._update_ribbon)
-        self.root.after(3000, self._update_status_bar)
+        self._update_action_buttons()
+        self.root.after(50, self._poll_responses)
+        self._refresh_status()
+        threading.Thread(target=self._watch_tasks, daemon=True).start()
 
     # ── UI Construction ──────────────────────────────────────────
 
@@ -181,7 +214,7 @@ class EmberGUI:
 
         # Logo + title
         self.logo_label = tk.Label(self.title_bar, text="EmberOS",
-                                   font=("Segoe UI", 11, "bold"), padx=10)
+                                   font=(self.font_family, 11, "bold"), padx=10)
         self.logo_label.grid(row=0, column=0, sticky="w")
 
         # Spacer
@@ -196,49 +229,51 @@ class EmberGUI:
                                    command=self._toggle_theme)
         self.theme_btn.pack(side=tk.LEFT, padx=2)
 
-        self.max_btn = tk.Button(btn_frame, text="\u25A1", width=3, bd=0,
-                                 command=self._toggle_maximize)
-        if os.name == "nt":
-            self.max_btn.pack(side=tk.LEFT, padx=1)
+        self.history_btn = tk.Button(btn_frame, text="History", command=self._show_history, bd=0)
+        self.history_btn.pack(side=tk.LEFT, padx=2)
+        self.new_btn = tk.Button(btn_frame, text="New conversation", command=self._new_conversation, bd=0)
+        self.new_btn.pack(side=tk.LEFT, padx=2)
+        self.compact_btn = tk.Button(btn_frame, text="Task control", command=self._open_compact, bd=0)
+        self.compact_btn.pack(side=tk.LEFT, padx=2)
 
-        self.close_btn = tk.Button(btn_frame, text="\u2715", width=3, bd=0,
-                                   command=self._on_close)
-        if os.name == "nt":
-            self.close_btn.pack(side=tk.LEFT, padx=1)
-
-        # Dragging
-        if os.name == "nt":
-            for w in (self.title_bar, self.logo_label, spacer):
-                w.bind("<Button-1>", self._start_drag)
-                w.bind("<B1-Motion>", self._on_drag)
-                w.bind("<Double-Button-1>", lambda e: self._toggle_maximize())
+    def _build_menu(self):
+        menu = tk.Menu(self.root)
+        actions = tk.Menu(menu, tearoff=False)
+        actions.add_command(label="Task control (F6)", command=self._open_compact)
+        actions.add_command(label="Stop (double Escape)", command=self._on_interrupt)
+        actions.add_command(label="Mute", command=lambda: self._voice_command("mute"))
+        actions.add_command(label="History", command=self._show_history)
+        actions.add_command(label="New conversation", command=self._new_conversation)
+        actions.add_command(label="Exit", command=self._on_close)
+        menu.add_cascade(label="EmberOS", menu=actions)
+        self.root.configure(menu=menu)
 
     def _build_ribbon(self):
         self.ribbon = tk.Frame(self.root, height=24)
         self.ribbon.grid(row=1, column=0, sticky="ew")
 
-        self.ribbon_active = tk.Label(self.ribbon, text="Active App: ...",
-                                      font=("Segoe UI", 9), anchor="w", padx=8)
+        self.ribbon_active = tk.Label(self.ribbon, text="Local service",
+                                      font=(self.font_family, 9), anchor="w", padx=8)
         self.ribbon_active.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        sep1 = tk.Label(self.ribbon, text="|", font=("Segoe UI", 9))
+        sep1 = tk.Label(self.ribbon, text="|", font=(self.font_family, 9))
         sep1.pack(side=tk.LEFT)
 
-        self.ribbon_tool = tk.Label(self.ribbon, text="No active tools",
-                                    font=("Segoe UI", 9), padx=8)
+        self.ribbon_tool = tk.Label(self.ribbon, text="",
+                                    font=(self.font_family, 9), padx=8)
         self.ribbon_tool.pack(side=tk.LEFT)
 
-        sep2 = tk.Label(self.ribbon, text="|", font=("Segoe UI", 9))
+        sep2 = tk.Label(self.ribbon, text="|", font=(self.font_family, 9))
         sep2.pack(side=tk.LEFT)
 
         self.ribbon_status = tk.Label(self.ribbon, text="Status: Ready",
-                                      font=("Segoe UI", 9), padx=8)
+                                      font=(self.font_family, 9), padx=8)
         self.ribbon_status.pack(side=tk.LEFT)
 
     def _build_chat_area(self):
         self.chat = scrolledtext.ScrolledText(
             self.root, wrap=tk.WORD, state=tk.DISABLED,
-            font=("Consolas", 11), bd=0, padx=8, pady=8,
+            font=(self.font_family, 11), bd=0, padx=8, pady=8,
         )
         self.chat.grid(row=2, column=0, sticky="nsew", padx=4, pady=2)
 
@@ -250,7 +285,7 @@ class EmberGUI:
                                 background="#0b1933", lmargin1=8, rmargin=100,
                                 spacing1=4, spacing3=4)
         self.chat.tag_configure("system", justify="center",
-                                foreground="#888888", font=("Consolas", 9),
+                                foreground="#888888", font=(self.font_family, 9),
                                 spacing1=2, spacing3=2)
 
     def _build_input_area(self):
@@ -266,12 +301,19 @@ class EmberGUI:
                                     bd=0, command=self._attach_files)
         self.attach_btn.pack(side=tk.LEFT, padx=4)
 
-        self.attach_label = tk.Label(attach_frame, text="", font=("Segoe UI", 9))
+        self.attach_label = tk.Label(attach_frame, text="", font=(self.font_family, 9))
         self.attach_label.pack(side=tk.LEFT, padx=4)
+        self.folder_btn = tk.Button(attach_frame, text="Choose folder…", bd=0,
+                                    command=self._choose_folder)
+        self.folder_btn.pack(side=tk.RIGHT, padx=4)
+        self.preview_btn = tk.Button(attach_frame, text="Review preview", bd=0, command=self._fetch_preview)
+        self.preview_btn.pack(side=tk.RIGHT, padx=4)
+        self.ram_btn = tk.Button(attach_frame, text="Check RAM", bd=0, command=self._check_ram)
+        self.ram_btn.pack(side=tk.RIGHT, padx=4)
 
         # Text input
         self.input_box = tk.Text(input_container, height=4, wrap=tk.WORD,
-                                 font=("Consolas", 11), bd=1, relief=tk.SOLID)
+                                 font=(self.font_family, 11), bd=1, relief=tk.SOLID)
         self.input_box.grid(row=1, column=0, sticky="ew", padx=2)
 
         # Placeholder
@@ -297,7 +339,7 @@ class EmberGUI:
                                    command=self._on_pause)
         self.pause_btn.pack(side=tk.LEFT, padx=2)
 
-        self.rollback_btn = tk.Button(left_btns, text="\u21A9 Rollback", bd=0,
+        self.rollback_btn = tk.Button(left_btns, text="Undo", bd=0,
                                       state=tk.DISABLED, command=self._on_rollback)
         self.rollback_btn.pack(side=tk.LEFT, padx=2)
 
@@ -309,7 +351,7 @@ class EmberGUI:
         right_btns = tk.Frame(btn_row)
         right_btns.pack(side=tk.RIGHT)
 
-        self.send_btn = tk.Button(right_btns, text="Send \u26A1", bd=0,
+        self.send_btn = tk.Button(right_btns, text="Send", bd=0,
                                   command=self._send_message)
         self.send_btn.pack(side=tk.LEFT, padx=2)
         self.revision_btn = tk.Button(right_btns, text="Review revision", bd=0,
@@ -356,7 +398,7 @@ class EmberGUI:
         self.status_bar.grid(row=4, column=0, sticky="ew")
 
         self.status_label = tk.Label(self.status_bar, text="Status: Ready",
-                                     font=("Segoe UI", 9), anchor="w", padx=8)
+                                     font=(self.font_family, 9), anchor="w", padx=8)
         self.status_label.pack(fill=tk.X)
 
     # ── Theme Management ─────────────────────────────────────────
@@ -373,9 +415,8 @@ class EmberGUI:
         for w in (self.title_bar, self.logo_label):
             w.configure(bg=t["bg2"])
         self.logo_label.configure(fg=t["text"])
-        for btn in (self.theme_btn, self.max_btn):
+        for btn in (self.theme_btn, self.history_btn, self.new_btn, self.compact_btn):
             btn.configure(bg=t["btn_bg"], fg=t["btn_text"], activebackground=t["accent"])
-        self.close_btn.configure(bg="#ff8ca3", fg="#0b1933", activebackground="#ffbed0")
 
         # Recolor title bar spacer and button frame
         for child in self.title_bar.winfo_children():
@@ -424,13 +465,18 @@ class EmberGUI:
 
         # Buttons
         for btn in (self.pause_btn, self.rollback_btn, self.cancel_btn,
-                     self.send_btn, self.revision_btn, self.voice_talk, self.voice_read,
+                     self.send_btn, self.folder_btn, self.preview_btn, self.ram_btn,
+                     self.recovery_select, self.revision_btn,
+                     self.voice_talk, self.voice_read,
                      self.voice_listen, self.voice_duplex, self.confirm_btn, self.reject_btn):
             btn.configure(bg=t["btn_bg"], fg=t["btn_text"],
                          activebackground=t["accent"],
-                         disabledforeground="#666666")
+                         disabledforeground=t["placeholder"], highlightthickness=2,
+                         highlightcolor=t["accent"], highlightbackground=t["bg"])
 
-        self.interrupt_btn.configure(bg="#ff8ca3", fg="#0b1933", activebackground="#ffbed0")
+        self.interrupt_btn.configure(bg="#ff8ca3", fg="#0b1933", activebackground="#ffbed0",
+                                     highlightthickness=2, highlightcolor=t["accent"],
+                                     highlightbackground=t["bg"])
         self.voice_status.configure(bg=t["bg"], fg=t["text"])
         self.voice_transcript.configure(bg=t["bg"], fg=t["text"])
 
@@ -442,29 +488,6 @@ class EmberGUI:
         new_theme = "light" if self.theme_name == "dark" else "dark"
         self.apply_theme(new_theme)
         _save_config_value("theme", new_theme)
-
-    # ── Drag / Maximize ──────────────────────────────────────────
-
-    def _start_drag(self, event):
-        self._drag_x = event.x
-        self._drag_y = event.y
-
-    def _on_drag(self, event):
-        if self.maximized:
-            return
-        x = self.root.winfo_x() + event.x - self._drag_x
-        y = self.root.winfo_y() + event.y - self._drag_y
-        self.root.geometry(f"+{x}+{y}")
-
-    def _toggle_maximize(self):
-        if self.maximized:
-            self.root.state("normal")
-            self.maximized = False
-            self.max_btn.configure(text="\u25A1")
-        else:
-            self.root.state("zoomed")
-            self.maximized = True
-            self.max_btn.configure(text="\u25A3")
 
     # ── Input Handling ───────────────────────────────────────────
 
@@ -489,13 +512,22 @@ class EmberGUI:
         return  # Allow default newline insertion
 
     def _on_escape(self, _event):
-        now = time.monotonic()
-        if self.last_escape is not None and now - self.last_escape <= 0.65:
-            self.last_escape = None
+        if self.escape_release is not None:
+            self.root.after_cancel(self.escape_release)
+            self.escape_release = None
+        if self.escape_down:
+            return "break"
+        self.escape_down = True
+        stop, self.last_escape = escape_sequence(self.last_escape,time.monotonic_ns())
+        if stop:
             self._on_interrupt()
-        else:
-            self.last_escape = now
         return "break"
+
+    def _release_escape(self, _event):
+        def release():
+            self.escape_down = False
+            self.escape_release = None
+        self.escape_release = self.root.after_idle(release)
 
     def _get_input_text(self) -> str:
         if self._placeholder_active:
@@ -530,8 +562,10 @@ class EmberGUI:
     # ── Send / Execute ───────────────────────────────────────────
 
     def _send_message(self):
-        if (self.voice_mode in ("capture", "muting") or self.dialogue_id is not None
-                or (self.active_request is not None and self.agent_status not in ("Paused", "Pause requested"))):
+        if (not self.service_connected or self.voice_mode in ("capture", "muting") or self.dialogue_id is not None
+                or self.conversation_pending
+                or ((self.active_request is not None or self.service_task_busy)
+                    and self.task_state.get("task_state") != "paused")):
             return
         text = self._get_input_text()
         if not text and not self.attached_files:
@@ -565,7 +599,7 @@ class EmberGUI:
         self._take_attachments(payload)
 
         # Send in background.
-        if self.active_request is not None:
+        if self.active_request is not None or self.service_task_busy:
             self._start_dialogue(payload)
         else:
             self._start_query(payload)
@@ -589,7 +623,8 @@ class EmberGUI:
         self.last_reply = None
         revision = self.query_revision
         voice = self.voice_generation if voice_event is not None else None
-        expected = voice_event["request_id"] if voice_event is not None else self.active_request
+        expected = (voice_event["request_id"] if voice_event is not None
+                    else self.active_request or self.task_state.get("request_id"))
         self._update_action_buttons()
 
         def request():
@@ -607,8 +642,9 @@ class EmberGUI:
                 data = response.json()
                 if response.status_code != 200:
                     raise RuntimeError(data.get("error", "The dialogue failed."))
-                if (data.get("dialogue_id") != ident or data.get("request_id") != expected
-                        or data.get("generation") != task["generation"]):
+                current = self._task_client().status()
+                if not dialogue_matches(data, current, expected, task["generation"],
+                                        task["pause_generation"], ident):
                     raise RuntimeError("The dialogue identity changed.")
                 result = data
                 message = result["response"]
@@ -630,8 +666,17 @@ class EmberGUI:
             if revision != self.query_revision or (voice is not None and voice != self.voice_generation):
                 self._update_action_buttons()
                 continue
+            # Local controls and the event stream can invalidate a reply while
+            # it waits for the UI thread. The worker also checked live state.
+            if data and (self.task_state.get("generation", 0) > data["generation"]
+                         or (self.task_state.get("request_id") == data["request_id"]
+                             and (self.task_state.get("pause_generation") or 0) > data["pause_generation"])
+                         or (not self.task_state.get("busy")
+                             and self.task_state.get("generation") == data["generation"])):
+                self._update_action_buttons()
+                continue
             self._append_chat("EmberOS: " + message, "agent")
-            self.last_reply = message
+            self.last_reply = message if data else None
             if data.get("revision_id"):
                 self.service_task_busy = self.active_request is not None or data.get("task_state") == "paused"
                 self.revision_offer = {"revision_id": data["revision_id"],
@@ -646,7 +691,8 @@ class EmberGUI:
         self._start_query(dict(self.revision_offer), "revision")
 
     def _start_query(self, payload, endpoint='query'):
-        if self.active_request is not None or self.voice_mode in ("capture", "muting"):
+        if (self.active_request is not None or self.service_task_busy or self.conversation_pending
+                or self.voice_mode in ("capture", "muting")):
             return
         if self.voice_mode == "speech":
             self._voice_command("mute")
@@ -655,16 +701,21 @@ class EmberGUI:
         self.dialogue_id = None
         if "expected_generation" not in payload:
             self._show_transcript("")
+            if endpoint == "query" and self.service_connected:
+                payload["expected_generation"] = self.latest_generation
         self.approval_id = None
         self.approval_request = None
         self.canceled_preview = None
         self.query_revision += 1
         self.active_request = uuid4().hex
-        self.agent_status = "Task active"
+        self.compact_collapsed = False
+        self.finished_request = None
+        self.agent_status = "Submit request"
         self._update_action_buttons()
         self.last_escape = None
         payload["request_id"] = self.active_request
         self.interrupt_btn.configure(state=tk.NORMAL)
+        self._render_compact()
         threading.Thread(target=self._do_query, args=(payload, endpoint), daemon=True).start()
 
     def _do_query(self, payload: dict, endpoint):
@@ -689,18 +740,30 @@ class EmberGUI:
         self.response_queue.put((payload["request_id"], answer, True, data))
 
     def _poll_responses(self):
+        self._poll_task_events()
         try:
             while True:
                 target, answer, final, data = self.response_queue.get_nowait()
                 if final:
                     if target != self.active_request:
                         continue
+                    self.finished_request = target
+                    if type(data.get("generation")) is int:
+                        self.latest_generation = max(self.latest_generation,data["generation"])
                     self.active_request = None
-                    self.service_task_busy = False
+                    if self.task_state.get("request_id") == target:
+                        self.service_task_busy = False
+                    if self.pending_control != "interrupt":
+                        self.pending_control = None
+                        self.control_id = None
                     if data.get("pending_confirmation"):
                         if target == self.canceled_preview:
                             answer = "Preview canceled."
-                        elif isinstance(data.get("approval_id"), str):
+                        elif (isinstance(data.get("approval_id"), str)
+                              and self.task_state.get("generation", 0) <= data["generation"]
+                              and not (self.task_state.get("generation") == data["generation"]
+                                       and not self.task_state.get("busy")
+                                       and not self.task_state.get("has_preview"))):
                             self.approval_id = data["approval_id"]
                             self.approval_request = target
                             self.approval_generation = data["generation"]
@@ -712,12 +775,25 @@ class EmberGUI:
                     elif self.approval_id:
                         self.agent_status = "Approval required"
                     else:
-                        self.agent_status = "Ready" if data.get("task_state") == "completed" else "Request failed"
+                        self.agent_status = "Request complete" if data.get("task_state") == "completed" else "Request failed"
+                    self._refresh_status()
+                    self._render_compact(result=data, terminal_request=target)
                 else:
-                    if data.get("revision") != self.query_revision:
+                    if data.get("revision") != self.query_revision or data.get("control_id") != self.control_id:
                         continue
+                    self.control_id = None
+                    self.pending_control = None
                     if data.get("discarded"):
                         self._invalidate_preview(data["discarded"])
+                    if data.get("submission_canceled"):
+                        if self.active_request == target:
+                            self.active_request = None
+                        self.finished_request = target
+                        self.last_reply = None
+                        self.agent_status = "Stopped before start"
+                        self._render_compact(result={},terminal_request=target)
+                    else:
+                        self._render_compact()
                 ts = datetime.now().strftime("%H:%M")
                 self._append_chat(f"[{ts}] EmberOS: {answer}", "agent")
                 self._update_action_buttons()
@@ -726,7 +802,11 @@ class EmberGUI:
         self._poll_voice()
         self._poll_dialogue()
         self._poll_status_results()
-        self.root.after(100, self._poll_responses)
+        self._poll_history()
+        self._poll_preview()
+        self._poll_conversation()
+        interval = 30 if self.active_request or self.service_task_busy or self.voice_mode != "idle" else 150
+        self.root.after(interval, self._poll_responses)
 
     # ── Interrupt / Rollback / Cancel ────────────────────────────
 
@@ -738,54 +818,112 @@ class EmberGUI:
 
     def _on_interrupt(self):
         self.dialogue_id = None
+        self.last_reply = None
         if self.voice_mode != "idle":
             self._voice_command("mute")
         self._request_control("interrupt")
 
     def _on_pause(self):
+        view = self.task_state.get("display", {})
+        action = "resume" if view.get("can_resume") else "pause"
+        if action == "resume" and (self.voice_mode in ("capture", "muting") or self.dialogue_id):
+            return
         self.dialogue_id = None
+        self.last_reply = None
+        self.revision_offer = None
         if self.voice_mode != "idle":
             self._voice_command("mute")
-        action = "resume" if self.pause_btn.cget("text") == "Resume" else "pause"
         self._request_control(action)
 
     def _request_control(self, action):
-        target = self.active_request
+        observed = self.task_state if self.service_task_busy else self.task_state.get("last_task") or {}
+        target = self.active_request or self.approval_request or observed.get("request_id")
+        if target is None:
+            self.agent_status = "No active task or preview"
+            self._update_ribbon()
+            return
+        generation = observed.get("generation") if observed.get("request_id") == target else None
+        unregistered = action == "interrupt" and target == self.active_request and generation is None
+        pause = observed.get("pause_generation") if action != "interrupt" else None
         revision = self.query_revision
+        ident = uuid4().hex
+        self.control_id = ident
+        self.pending_control = action
+        self._update_action_buttons()
+        self._render_compact()
 
         def request():
             discarded = None
+            submission_canceled = False
             try:
-                client = self._task_client()
-                task = client.status()
-                if revision != self.query_revision:
+                if unregistered:
+                    response = api_post(self.api_base+"/cancel-submission",
+                                        json={"request_id":target},timeout=3)
+                    response.raise_for_status()
+                    data = response.json()
+                    if data.get("request_id") != target:
+                        raise RuntimeError("Submission identity changed.")
+                    submission_canceled = data["state"] == "canceled"
+                    discarded = target if data["state"] == "discarded" else None
+                    self.response_queue.put((target,data["status"],False,
+                        {"revision":revision,"discarded":discarded,"control_id":ident,
+                         "submission_canceled":submission_canceled}))
                     return
-                if not task["busy"]:
-                    if action != "interrupt" or task["last_task"] is None or not task["has_preview"]:
-                        raise RuntimeError("No active task.")
-                    task = task["last_task"]
+                client = self._task_client()
+                deadline = time.monotonic() + 3
+                while True:
+                    task = client.status()
+                    if revision != self.query_revision or ident != self.control_id:
+                        return
+                    active = task["busy"]
+                    current = task if active else task["last_task"]
+                    if current and current["request_id"] == target:
+                        break
+                    if active or generation is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("No matching task.")
+                    # Allow a locally submitted request to reach the service.
+                    if self.events_closed.wait(0.04):
+                        return
+                if generation is not None and current["generation"] != generation:
+                    raise RuntimeError("The task identity changed.")
+                if not active:
+                    if action != "interrupt" or not task["has_preview"]:
+                        raise RuntimeError("The task ended.")
                     control = "discard_preview"
                 else:
                     control = action
-                if target is not None and task["request_id"] != target:
-                    raise RuntimeError("No matching task.")
-                if not client.control(control, task, None):
+                if action == "resume" and (pause is None or current["pause_generation"] != pause):
+                    raise RuntimeError("The pause changed.")
+                if not client.control(control, current, None, pause_generation=pause):
                     raise RuntimeError("Task state changed.")
                 if control == "discard_preview":
-                    discarded = task["request_id"]
+                    discarded = target
                 message = {"interrupt": "Stop requested.", "pause": "Pause requested.",
                            "resume": "Resume requested.", "discard_preview": "Preview canceled."}[control]
             except Exception:
-                message = "The service did not confirm the control."
+                message = "The service did not confirm the control. Check task state."
             self.response_queue.put((target, message, False,
-                                     {"revision": revision, "discarded": discarded}))
+                                     {"revision": revision, "discarded": discarded, "control_id": ident}))
 
         threading.Thread(target=request, daemon=True).start()
 
     def _on_rollback(self):
-        if self.active_request is not None or self.voice_mode in ("capture", "muting"):
+        if self.active_request is not None or self.service_task_busy or self.voice_mode in ("capture", "muting"):
             return
         self._start_query({"action": "rollback"}, "control")
+
+    def _check_ram(self):
+        self._start_query({"steps": [{"id": "1", "depends_on": [], "tool": "ram_status",
+                                     "params": {}}]}, "operations")
+
+    def _choose_folder(self):
+        if self.active_request or self.service_task_busy or self.voice_mode in ("capture", "muting"):
+            return
+        folder = filedialog.askdirectory(title="Choose a folder")
+        if folder:
+            self._append_chat("You: " + folder, "user")
+            self._start_query({"steps": [{"id": "1", "depends_on": [], "tool": "organize_folder",
+                                         "params": {"folder": folder, "preview_only": False}}]}, "operations")
 
     def _on_cancel(self):
         self.input_box.delete("1.0", tk.END)
@@ -805,7 +943,8 @@ class EmberGUI:
             self.approval_request = None
 
     def _decide_preview(self, decision):
-        if self.approval_id is None or self.active_request is not None or self.voice_mode in ("capture", "muting"):
+        if (self.approval_id is None or self.active_request is not None or self.service_task_busy
+                or self.conversation_pending or self.pending_control or self.voice_mode in ("capture", "muting")):
             return
         payload = {"decision": decision, "approval_id": self.approval_id,
                    "preview_request_id": self.approval_request,
@@ -825,10 +964,12 @@ class EmberGUI:
         self._start_query(payload, "approval")
 
     def _update_action_buttons(self):
-        busy = self.active_request is not None
-        blocked = busy or self.voice_mode in ("capture", "muting")
-        can_send = (self.voice_mode not in ("capture", "muting") and self.dialogue_id is None
-                    and (not busy or self.agent_status in ("Paused", "Pause requested")))
+        busy = self.active_request is not None or self.service_task_busy
+        blocked = busy or self.conversation_pending or self.voice_mode in ("capture", "muting")
+        view = self.task_state.get("display", {})
+        can_send = (self.service_connected and self.voice_mode not in ("capture", "muting") and self.dialogue_id is None
+                    and not self.conversation_pending
+                    and (not busy or self.task_state.get("task_state") == "paused"))
         self.send_btn.configure(state=tk.NORMAL if can_send else tk.DISABLED)
         if self.revision_offer is None:
             self.revision_btn.pack_forget()
@@ -838,24 +979,34 @@ class EmberGUI:
                                         else tk.NORMAL)
         self.attach_btn.configure(state=tk.DISABLED if self.voice_mode in ("capture", "muting") else tk.NORMAL)
         self.rollback_btn.configure(state=tk.NORMAL if self.has_snapshots and not blocked else tk.DISABLED)
+        self.folder_btn.configure(state=tk.DISABLED if blocked else tk.NORMAL)
+        self.ram_btn.configure(state=tk.DISABLED if blocked else tk.NORMAL)
+        self.preview_btn.configure(state=tk.NORMAL if self.task_state.get("has_preview")
+                                   and not blocked and not self.preview_pending and not self.approval_id
+                                   else tk.DISABLED)
+        self.new_btn.configure(state=tk.DISABLED if blocked or not self.service_connected else tk.NORMAL)
         if self.approval_id is None:
             self.approval_row.grid_remove()
         else:
             self.approval_row.grid()
             for button in (self.confirm_btn, self.reject_btn):
-                button.configure(state=tk.DISABLED if blocked else tk.NORMAL)
+                button.configure(state=tk.DISABLED if blocked or self.pending_control else tk.NORMAL)
             if self.approval_record_count > 1:
                 self.recovery_spin.configure(to=self.approval_record_count,
-                                             state="disabled" if blocked else "readonly")
+                                             state="disabled" if blocked or self.pending_control else "readonly")
                 self.recovery_spin.pack(side=tk.LEFT, padx=2)
-                self.recovery_select.configure(state=tk.DISABLED if blocked else tk.NORMAL)
+                self.recovery_select.configure(state=tk.DISABLED if blocked or self.pending_control else tk.NORMAL)
                 self.recovery_select.pack(side=tk.LEFT, padx=2)
             else:
                 self.recovery_spin.pack_forget()
                 self.recovery_select.pack_forget()
-        self.pause_btn.configure(state=tk.NORMAL if busy and self.agent_status != "Stopping" else tk.DISABLED)
-        if not busy:
-            self.pause_btn.configure(text="Pause")
+        can_resume = bool(view.get("can_resume") and self.voice_mode not in ("capture", "muting")
+                          and self.dialogue_id is None)
+        can_pause = busy and bool(view.get("can_pause"))
+        can_resume = busy and can_resume
+        self.pause_btn.configure(text="Resume" if view.get("can_resume") else "Pause",
+                                 state=tk.NORMAL if (can_pause or can_resume) and not self.pending_control
+                                 else tk.DISABLED)
         self.voice_talk.configure(
             text=("Mute microphone" if self.voice_microphone_open else
                   "Cancel voice request" if self.voice_mode == "capture" else "Talk"),
@@ -880,9 +1031,11 @@ class EmberGUI:
 
     def _set_voice_state(self, mode, message, microphone_open=False):
         self.voice_mode = mode
-        self.voice_microphone_open = microphone_open
+        if mode != "muting":
+            self.voice_microphone_open = microphone_open
         self.voice_status.configure(text=message)
         self._update_action_buttons()
+        self._render_compact()
 
     def _talk(self):
         self._voice_command("mute" if self.voice_mode == "capture" else "listen")
@@ -900,6 +1053,8 @@ class EmberGUI:
             port, lambda process, event: self.voice_events.put((process, event)))
 
     def _voice_command(self, action, message=None):
+        if self.voice_mode == "muting":
+            return
         self._show_transcript("")
         try:
             if action != "mute":
@@ -926,14 +1081,32 @@ class EmberGUI:
             if action == "mute":
                 self.root.after(3000, lambda: self._check_mute(process, generation))
         except Exception:
-            self._close_voice()
-            self._set_voice_state("idle", "Voice unavailable. Check the local installation.")
+            self._retire_voice("Voice unavailable. Check the local installation.")
+
+    def _retire_voice(self, message):
+        process = self.voice_process
+        self._close_voice()
+        if process is None or process.process.poll() is not None:
+            self._set_voice_state("idle",message)
+            return
+        self._set_voice_state("muting","Audio release requested.")
+        generation = self.voice_generation
+        deadline = time.monotonic() + 5
+        def check():
+            if self.voice_generation != generation or self.events_closed.is_set():
+                return
+            if process.process.poll() is not None:
+                self._set_voice_state("idle",message)
+            elif time.monotonic() < deadline:
+                self.root.after(50,check)
+            else:
+                self._set_voice_state("muting","Audio release is unconfirmed.")
+        self.root.after(50,check)
 
     def _check_mute(self, process, generation):
         if (process is self.voice_process and generation == self.voice_generation
                 and self.voice_mode == "muting"):
-            self._close_voice()
-            self._set_voice_state("idle", "Audio process closed. Check task status.")
+            self._retire_voice("Audio process closed. Check task status.")
 
     def _poll_voice(self):
         while True:
@@ -944,10 +1117,9 @@ class EmberGUI:
             if process is not self.voice_process:
                 continue
             if event is None:
-                self._close_voice()
                 message = ("Audio process closed after a device release failure." if self.voice_release_failed
                            else "Voice unavailable. Check the local installation and audio device.")
-                self._set_voice_state("idle", message)
+                self._retire_voice(message)
                 self.voice_release_failed = False
                 continue
             if (event.get("generation") != self.voice_generation
@@ -965,6 +1137,7 @@ class EmberGUI:
                 self.dialogue_id = None
                 self.revision_offer = None
                 self._update_action_buttons()
+                self._render_compact(speech_onset=True)
             if event.get("event") == "result":
                 expected = self.voice_task_at_start
                 revision = self.voice_query_at_start
@@ -1037,66 +1210,364 @@ class EmberGUI:
             self.voice_generation += 1
             process.close()
 
-    def _poll_status_results(self):
-        while True:
+    def _watch_tasks(self):
+        events = TaskEvents(self.api_base)
+        while not self.events_closed.is_set():
             try:
-                task = self.status_results.get_nowait()
+                event = events.next()
+            except (OSError, ValueError, requests.RequestException):
+                event = None
+            # Retain one current snapshot even if the UI thread is occupied.
+            try:
+                self.task_events.get_nowait()
             except queue.Empty:
+                pass
+            self.task_events.put_nowait(event)
+            if event is None and self.events_closed.wait(2):
+                break
+
+    def _poll_task_events(self):
+        try:
+            event = self.task_events.get_nowait()
+        except queue.Empty:
+            return
+        if event is None:
+            self.service_connected = False
+            self.agent_status = "Service unavailable"
+            self._update_action_buttons()
+            self._update_ribbon()
+            self._render_compact()
+            return
+        epoch, sequence, task = event["epoch"], event["sequence"], event["task"]
+        if epoch == self.task_epoch and (sequence < self.task_sequence
+                                         or task["generation"] < self.latest_generation):
+            return
+        if epoch != self.task_epoch:
+            self.latest_generation = task["generation"]
+        if self.task_epoch is not None and epoch != self.task_epoch:
+            self.query_revision += 1
+            self.active_request = None
+            self.finished_request = None
+            self.approval_id = self.approval_request = None
+            self.dialogue_id = self.revision_offer = self.last_reply = None
+            self.control_id = self.pending_control = None
+            self._voice_command("mute")
+        before = self.task_state
+        if (self.task_epoch == epoch and before.get("conversation_generation") is not None
+                and task["conversation_generation"] != before["conversation_generation"]
+                and not self.conversation_pending):
+            self.query_revision += 1
+            self.active_request = None
+            self.approval_id = self.approval_request = self.revision_offer = self.dialogue_id = self.last_reply = None
+            self.control_id = self.pending_control = None
+            self._voice_command("mute")
+            self._show_transcript("")
+        if task.get("busy") and task.get("request_id") == self.finished_request:
+            return
+        self.task_epoch, self.task_sequence = epoch, sequence
+        self.service_connected = True
+        self.task_state = task
+        self.latest_generation = max(self.latest_generation,task["generation"])
+        self.service_task_busy = bool(task["busy"])
+        if (task.get("task_state") == "stopping"
+                or (task.get("last_task") or {}).get("task_state") == "stopped"
+                and before.get("busy") and not task["busy"]):
+            if self.voice_mode not in ("idle","muting"):
+                self._voice_command("mute")
+        if task.get("request_id") and task.get("request_id") != before.get("request_id"):
+            self.compact_collapsed = False
+        if self.approval_request and (task["generation"] > self.approval_generation
+                                      or (task["generation"] == self.approval_generation
+                                          and not task["busy"] and not task["has_preview"])):
+            self._invalidate_preview(self.approval_request)
+        if self.revision_offer and not task.get("has_revision") and not task.get("dialogue_busy"):
+            # A snapshot before the reserved dialogue can still arrive after its reply.
+            if task["generation"] > self.revision_offer["task_generation"]:
+                self.revision_offer = None
+        if self.dialogue_id and task.get("task_state") not in ("paused", "pausing"):
+            self.dialogue_id = None
+            self.last_reply = None
+        if self.active_request is None or task.get("request_id") == self.active_request:
+            self.agent_status = task["display"]["title"]
+        self._update_action_buttons()
+        self._update_ribbon()
+        self._render_compact()
+        if before.get("busy") != task["busy"] or before.get("generation") != task["generation"]:
+            self._refresh_status()
+        if self.compact_only:
+            self.compact_only = False
+            if self.service_task_busy or task.get("has_preview"):
+                self.root.iconify()
+                self._open_compact()
+
+    def _render_compact(self, *, result=None, terminal_request=None, speech_onset=False, keyboard=False):
+        if not hasattr(self, "compact"):
+            return
+        state = self.task_state
+        view = state.get("display", {})
+        active = bool(self.active_request or self.service_task_busy)
+        review = bool(self.approval_id or state.get("has_preview"))
+        title = view.get("title", self.agent_status)
+        action_title = view.get("action", "Local request")
+        progress = state.get("progress")
+        terminal = None
+        can_pause, can_resume = bool(view.get("can_pause")), bool(view.get("can_resume"))
+        can_stop = bool(view.get("can_stop") or self.active_request)
+        if not active:
+            can_pause = can_resume = False
+        if self.active_request and state.get("request_id") != self.active_request:
+            title, progress, can_pause, can_resume = "Submit request", None, False, False
+            action_title = "Local request"
+        if not self.service_connected:
+            title = "Service unavailable"
+            can_pause = can_resume = False
+        if speech_onset and active and title not in ("Paused", "Stop in progress"):
+            title = "Speech detected"
+        if self.pending_control == "interrupt":
+            title = "Stop requested"
+        elif self.pending_control == "pause":
+            title = "Pause requested"
+        elif self.pending_control == "resume":
+            title = "Resume requested"
+        if result is not None:
+            title = self.agent_status
+            progress = result.get("progress")
+            action_title = result.get("action_title", "Local request")
+            active = False
+            review = bool(self.approval_id)
+            can_pause = can_resume = False
+            can_stop = review
+            if not review:
+                terminal = terminal_request
+        elif not active and not review and state.get("last_task"):
+            last = state["last_task"]
+            terminal = last["request_id"]
+            progress = last.get("progress")
+        if self.voice_mode == "muting":
+            mic = "Mute requested"
+        elif self.voice_microphone_open:
+            mic = "Mic on"
+        elif self.voice_mode == "capture":
+            mic = "Mic request"
+        elif self.voice_mode == "speech":
+            mic = "Speech output"
+        else:
+            mic = "Mic muted"
+        can_resume = can_resume and self.voice_mode not in ("capture", "muting") and not self.dialogue_id
+        self.compact.update(action_title, title, progress, mic, can_pause, can_resume, can_stop,
+                            active=active, review=review, terminal=terminal,
+                            pending_control=self.pending_control, keyboard=keyboard)
+
+    def _open_compact(self):
+        self.compact_collapsed = False
+        if self.active_request or self.service_task_busy or self.approval_id or self.task_state.get("has_preview"):
+            self._render_compact(keyboard=True)
+        else:
+            self._expand_task()
+
+    def _expand_task(self):
+        self.compact_collapsed = True
+        self.compact.hide()
+        self.root.deiconify()
+        self.root.lift()
+        self.input_box.focus_set()
+        if self.task_state.get("has_preview") and not self.approval_id:
+            self._fetch_preview()
+
+    def _fetch_preview(self):
+        if self.preview_pending or self.active_request or self.service_task_busy or self.approval_id:
+            return
+        last = self.task_state.get("last_task") or {}
+        if not self.task_state.get("has_preview"):
+            return
+        self.preview_pending = True
+        revision = self.query_revision
+        def fetch():
+            try:
+                response = api_get(self.api_base + "/preview", timeout=3)
+                response.raise_for_status()
+                result = response.json()
+                if (result.get("request_id"), result.get("generation")) != (last.get("request_id"), last.get("generation")):
+                    raise ValueError("Preview identity changed.")
+                self.preview_results.put((revision,result))
+            except (OSError, ValueError, requests.RequestException):
+                self.preview_results.put((revision,None))
+        threading.Thread(target=fetch,daemon=True).start()
+
+    def _poll_preview(self):
+        try:
+            revision, result = self.preview_results.get_nowait()
+        except queue.Empty:
+            return
+        self.preview_pending = False
+        if revision == self.query_revision and not self.active_request and not self.service_task_busy:
+            last = self.task_state.get("last_task") or {}
+            if (result and self.task_state.get("has_preview") and result["request_id"] == last.get("request_id")
+                    and result["generation"] == self.task_state.get("generation")
+                    and isinstance(result.get("approval_id"),str) and not self.pending_control):
+                self.approval_id = result["approval_id"]
+                self.approval_request = result["request_id"]
+                self.approval_generation = result["generation"]
+                self.approval_record_count = result.get("record_count",0)
+                self.recovery_number.set("1")
+                self._append_chat(result["response"],"agent")
+            else:
+                self._append_chat("The preview changed or is unavailable.","system")
+        self._update_action_buttons()
+
+    def _main_unmapped(self, event):
+        if event.widget == self.root and (self.active_request or self.service_task_busy
+                                          or self.approval_id or self.task_state.get("has_preview")):
+            self.compact_collapsed = False
+            self._render_compact()
+
+    def _show_history(self):
+        if self.history_pending:
+            return
+        self.history_pending = True
+        revision = self.query_revision
+        def fetch():
+            try:
+                response = api_get(self.api_base + "/desktop-history", timeout=3)
+                response.raise_for_status()
+                self.history_results.put((revision, response.json()))
+            except (OSError, ValueError, requests.RequestException):
+                self.history_results.put((revision, None))
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def _poll_history(self):
+        try:
+            revision, data = self.history_results.get_nowait()
+        except queue.Empty:
+            return
+        self.history_pending = False
+        if revision != self.query_revision:
+            return
+        self._expand_task()
+        if data is None:
+            self._append_chat("History unavailable.", "system")
+            return
+        if self.history_window is not None and self.history_window.winfo_exists():
+            self.history_window.destroy()
+        window = self.history_window = tk.Toplevel(self.root)
+        window.title("EmberOS history")
+        window.geometry("720x500")
+        window.bind("<Escape>", self._on_escape)
+        window.bind("<KeyRelease-Escape>", self._release_escape)
+        text = scrolledtext.ScrolledText(window, wrap=tk.WORD, bg=self.theme["bg2"],
+                                         fg=self.theme["text"], padx=12, pady=12)
+        text.pack(fill=tk.BOTH, expand=True)
+        for row in data["records"]:
+            text.insert(tk.END, f'{row["timestamp"]} · {row["role"]}\n{row["content"]}\n\n')
+        if data.get("omitted"):
+            text.insert(tk.END, "Some records exceed the display limit.\n")
+        text.configure(state=tk.DISABLED)
+        def recover():
+            if self.active_request or self.service_task_busy or self.voice_mode in ("capture","muting"):
                 return
-            self.service_task_busy = bool(task.get("busy"))
+            window.destroy()
+            self._on_rollback()
+        tk.Button(window,text="Preview Undo",command=recover).pack(pady=4)
+        tk.Button(window, text="Close", command=window.destroy).pack(pady=4)
+
+    def _new_conversation(self):
+        if (self.conversation_pending or self.active_request or self.service_task_busy
+                or self.voice_mode in ("capture", "muting") or not self.service_connected):
+            return
+        generation = self.latest_generation
+        self.conversation_pending = True
+        self.dialogue_id = None
+        self.last_reply = None
+        if self.voice_mode == "speech":
+            self._voice_command("mute")
+        self._update_action_buttons()
+        def request():
+            try:
+                response = api_post(self.api_base + "/new-conversation",
+                                    json={"generation": generation}, timeout=3)
+                response.raise_for_status()
+                result = response.json()
+                self.conversation_results.put(result if result.get("generation") == generation + 1 else None)
+            except (OSError, ValueError, requests.RequestException):
+                self.conversation_results.put(None)
+        threading.Thread(target=request, daemon=True).start()
+
+    def _poll_conversation(self):
+        try:
+            result = self.conversation_results.get_nowait()
+        except queue.Empty:
+            return
+        self.conversation_pending = False
+        if result is not None:
+            self.latest_generation = max(self.latest_generation,result["generation"])
+            self.query_revision += 1
+            self.approval_id = self.approval_request = self.revision_offer = self.last_reply = None
+            self._show_transcript("")
+            self.chat.configure(state=tk.NORMAL)
+            self.chat.delete("1.0", tk.END)
+            self.chat.configure(state=tk.DISABLED)
+            self._on_cancel()
+            self._append_chat("New conversation. Prior records remain in History.", "system")
+            self.compact.hide()
+            self._refresh_status()
+        else:
+            self._append_chat("The service did not confirm a new conversation.", "system")
+        self._update_action_buttons()
+
+    def _poll_status_results(self):
+        try:
+            task = self.status_results.get_nowait()
+        except queue.Empty:
+            return
+        self.status_inflight = False
+        if task is not None:
             self.has_snapshots = bool(task.get("has_snapshots"))
             selection = task.get("configured_model_family")
             self.model_status = task.get("active_model_family") or (f"{selection} (unloaded)" if selection else "Unloaded")
             if task.get("memory_entries") is not None:
                 self.memory_count = task["memory_entries"]
-            if self.active_request == task.get("request_id") and self.active_request:
-                state = task.get("task_state")
-                self.pause_btn.configure(text="Resume" if state in ("pausing", "paused") else "Pause")
-                self.agent_status = {"paused": "Paused", "pausing": "Pause requested",
-                                     "stopping": "Stopping"}.get(state, "Task active")
-            self._update_action_buttons()
-
-    # ── Ribbon / Status Updates ──────────────────────────────────
+        self._update_action_buttons()
+        self._update_ribbon()
 
     def _update_ribbon(self):
-        self.ribbon_active.configure(text="Desktop access requires permission")
+        self.ribbon_active.configure(text="Local service" if self.service_connected else "Service unavailable")
+        view = progress_view(self.task_state.get("progress") if self.service_task_busy
+                             else (self.task_state.get("last_task") or {}).get("progress"))
+        progress = ""
+        if view:
+            total,reported,verified,exceptions,unit = view
+            progress = f"{verified}/{total} {unit} verified"
+            if reported > verified:
+                progress += f" · {reported} reported"
+            if exceptions:
+                progress += f" · {exceptions} exceptions"
+        self.ribbon_tool.configure(text=progress)
+        self.ribbon_status.configure(text=self.agent_status)
+        placement = "  ·  Desktop manages placement" if self.compact.visible and self.compact.area is None else ""
+        self.status_label.configure(text=f"Model: {self.model_status}  ·  History: {self.memory_count} records{placement}")
 
-        # Tool
-        tool_text = f"Tool: {self.last_tool}" if self.last_tool else "No active tools"
-        self.ribbon_tool.configure(text=tool_text)
-
-        # Status
-        self.ribbon_status.configure(text=f"Status: {self.agent_status}")
-
-        self.root.after(2000, self._update_ribbon)
-
-    def _update_status_bar(self):
-        metrics = "CPU and RAM status unavailable"
-        if psutil is not None:
-            try:
-                metrics = (f"CPU: {psutil.cpu_percent(interval=0):.0f}%  •  "
-                           f"RAM: {psutil.virtual_memory().percent:.0f}%")
-            except (OSError, psutil.Error):
-                pass
-        self.status_label.configure(
-            text=f"Status: {self.agent_status}  •  Model: {self.model_status}  •  {metrics}  •  "
-                 f"Memory: {self.memory_count} conversations")
-
+    def _refresh_status(self):
+        if self.status_inflight:
+            return
+        self.status_inflight = True
         def fetch():
             try:
-                response = api_get(f"{self.api_base}/status", timeout=2)
-                if response.ok:
-                    task = response.json()
-                    if isinstance(task, dict):
-                        self.status_results.put(task)
-            except requests.RequestException:
-                pass
+                response = api_get(self.api_base + "/status", timeout=2)
+                self.status_results.put(response.json() if response.ok else None)
+            except (OSError, ValueError, requests.RequestException):
+                self.status_results.put(None)
         threading.Thread(target=fetch, daemon=True).start()
-        self.root.after(3000, self._update_status_bar)
 
     # ── Window Close ─────────────────────────────────────────────
 
     def _on_close(self):
+        if self.active_request or (self.service_task_busy and self.service_connected):
+            self.compact_collapsed = False
+            self.root.iconify()
+            self._render_compact()
+            return
+        self.events_closed.set()
+        self.compact.close()
         self._close_voice()
         try:
             geo = self.root.geometry()
@@ -1110,7 +1581,10 @@ class EmberGUI:
 
 
 def main():
-    gui = EmberGUI()
+    try:
+        gui = EmberGUI(compact_only="--compact" in sys.argv[1:])
+    except tk.TclError:
+        sys.exit("The portable desktop is unavailable. Check the display and Tk installation.")
     gui.run()
 
 

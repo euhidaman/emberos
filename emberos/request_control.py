@@ -8,7 +8,7 @@ from uuid import uuid4
 
 
 class Job:
-    def __init__(self, ident, generation, interruptible):
+    def __init__(self, ident, generation, interruptible, changed=lambda: None):
         self.ident = ident
         self.generation = generation
         self.interruptible = interruptible
@@ -23,6 +23,37 @@ class Job:
         self.request_context = None
         self.plan = None
         self.revision_pending = False
+        self.changed = changed
+        self.progress = None
+        self.action_title = "Local request"
+
+    def begin_progress(self, unit, total):
+        with self.condition:
+            self.action_title = {"files": "Move files", "records": "Recover files",
+                                 "steps": "Local actions"}[unit]
+            self.progress = {"unit": unit, "total": total, "reported": 0,
+                             "verified": 0, "exceptions": 0}
+            self.changed()
+
+    def set_title(self, title):
+        with self.condition:
+            self.action_title = title
+            self.changed()
+
+    def report_progress(self, status):
+        with self.condition:
+            if self.progress is None:
+                return
+            self.progress["reported"] += 1
+            if status == "settled":
+                self.progress["verified"] += 1
+            elif status in ("failed", "incomplete"):
+                self.progress["exceptions"] += 1
+            self.changed()
+
+    def view_progress(self):
+        with self.condition:
+            return dict(self.progress) if self.progress is not None else None
 
     def dialogue_controls(self):
         return ("interrupt",) if self.revision_pending else ("interrupt", "resume")
@@ -43,7 +74,9 @@ class Job:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self.condition:
             while self.state in ("pausing", "paused"):
-                self.state = "paused"
+                if self.state != "paused":
+                    self.state = "paused"
+                    self.changed()
                 self.condition.notify_all()
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
@@ -88,6 +121,7 @@ class Job:
             else:
                 return False
             self.condition.notify_all()
+            self.changed()
             return True
 
 
@@ -101,13 +135,18 @@ class AgentServer(ThreadingHTTPServer):
         self._state = threading.Lock()
         self._active = None
         self._generation = 0
-        self._used_ids = set()
+        self._conversation_generation = 0
+        self._used_ids = {}
         self.approval_id = None
         self.approval_deadline = 0
         self._last_task = None
         self._closing = False
         self._dialogue = None
         self._revision = None
+        self._events = threading.Condition()
+        self._event_sequence = 0
+        self._event_epoch = uuid4().hex
+        self._event_slots = threading.BoundedSemaphore(4)
         if address[0] not in ("127.0.0.1", "localhost"):
             raise ValueError("The local API requires the IPv4 loopback address.")
         self.access = None
@@ -117,6 +156,84 @@ class AgentServer(ThreadingHTTPServer):
         except BaseException:
             super().server_close()
             raise
+
+    def task_changed(self):
+        # This lock is independent of the job and server state locks.
+        with self._events:
+            self._event_sequence += 1
+            self._events.notify_all()
+
+    def task_event(self, epoch, after):
+        # Bound the number and lifetime of idle connections. Capture the
+        # sequence before the snapshot so a concurrent change cannot be lost.
+        if not self._event_slots.acquire(blocking=False):
+            return None
+        try:
+            with self._events:
+                self._events.wait_for(
+                    lambda: self._closing or epoch != self._event_epoch
+                    or after != self._event_sequence, timeout=10)
+                sequence = self._event_sequence
+            return {"epoch": self._event_epoch, "sequence": sequence,
+                    "task": self.task_status()}
+        finally:
+            self._event_slots.release()
+
+    def cancel_submission(self, ident):
+        """Cancel a locally submitted request even before it gets a job generation."""
+        with self._state:
+            if self._closing:
+                return None
+            job = self._active
+            if ident not in self._used_ids or self._used_ids[ident] == "canceled":
+                # start_job checks this same identity table and lock before effects.
+                self._used_ids[ident] = "canceled"
+                return {"request_id": ident, "state": "canceled",
+                        "status": "Request canceled before start."}
+            if job is not None and job.ident == ident and job.control("interrupt"):
+                self.agent.interrupt_flag = True
+                return {"request_id": ident, "generation": job.generation, "state": "stopping",
+                        "status": "Stop requested."}
+            if job is None and self._last_task and self._last_task["request_id"] == ident:
+                if self.approval_id is not None or self.agent.pending_confirmation is not None:
+                    self.approval_id = None
+                    self.agent.pending_confirmation = None
+                    self._last_task = {**self._last_task, "preview_discarded": True}
+                    self.task_changed()
+                    return {"request_id": ident, "generation": self._last_task["generation"],
+                            "state": "discarded", "status": "Preview canceled."}
+                return {"request_id": ident, "generation": self._last_task["generation"],
+                        "state": "ended", "status": "The task ended."}
+            return None
+
+    def preview_status(self):
+        with self._state:
+            pending = self.agent.pending_confirmation
+            if (self._active is not None or self._dialogue is not None or not pending
+                    or self.approval_id is None or self._last_task is None
+                    or time.monotonic() >= self.approval_deadline
+                    or pending["identity"][1:] != (self._last_task["request_id"], self._last_task["generation"])
+                    or "display_response" not in pending):
+                return None
+            result = {"request_id": self._last_task["request_id"], "generation": self._last_task["generation"],
+                      "approval_id": self.approval_id, "response": pending["display_response"]}
+            if pending["action"] == "undo_last":
+                result["record_count"] = len(pending["params"]["ids"])
+            return result
+
+    def new_conversation(self, generation):
+        with self._state:
+            if (self._closing or self._active is not None or self._dialogue is not None
+                    or generation != self._generation):
+                return None
+            self.agent.new_conversation()
+            self.approval_id = None
+            self._revision = None
+            self._last_task = None
+            self._generation += 1
+            self._conversation_generation += 1
+            self.task_changed()
+            return {"generation": self._generation, "session_id": self.agent.session_id}
 
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -162,12 +279,13 @@ class AgentServer(ThreadingHTTPServer):
                 draft = record["draft"]
             self._revision = None
             self._generation += 1
-            self._used_ids.add(ident)
-            job = Job(ident, self._generation, interruptible)
+            self._used_ids[ident] = "job"
+            job = Job(ident, self._generation, interruptible, self.task_changed)
             job.revision = draft
             self._active = job
             self.agent.interrupt_flag = False
             self.agent.job_token = job
+            self.task_changed()
             return job
 
     def finish_job(self, job, code, data):
@@ -212,8 +330,12 @@ class AgentServer(ThreadingHTTPServer):
                 self.agent.interrupt_flag = False
                 self.agent.job_token = None
                 self._last_task = {"request_id": job.ident, "generation": job.generation,
-                                   "task_state": job.state}
+                                   "task_state": job.state, "progress": job.view_progress(),
+                                   "action_title": job.action_title}
+                data["progress"] = self._last_task["progress"]
+                data["action_title"] = job.action_title
                 self._active = None
+                self.task_changed()
                 return code, data
 
     def start_dialogue(self, ident, generation, pause_generation, dialogue_id):
@@ -224,11 +346,12 @@ class AgentServer(ThreadingHTTPServer):
                     or dialogue_id in self._used_ids or job.ident != ident or job.generation != generation
                     or job.state not in ("pausing", "paused") or job.pause_generation != pause_generation):
                 return None
-            self._used_ids.add(dialogue_id)
+            self._used_ids[dialogue_id] = "dialogue"
             self._revision = None
             job.pause_generation += 1
             ticket = (job, job.pause_generation, dialogue_id)
             self._dialogue = ticket
+            self.task_changed()
             return ticket
 
     def dialogue_obsolete(self, ticket):
@@ -260,22 +383,27 @@ class AgentServer(ThreadingHTTPServer):
         with self._state:
             if self._dialogue == ticket:
                 self._dialogue = None
+                self.task_changed()
 
-    def control(self, action, ident, generation, voice_id=None):
+    def control(self, action, ident, generation, voice_id=None, pause_generation=None):
         with self._state:
             if not ident or type(generation) is not int:
                 return False
             job = self._active
             if action == "discard_preview":
                 if (job is not None or self._last_task is None
+                        or (self.approval_id is None and self.agent.pending_confirmation is None)
                         or self._last_task["request_id"] != ident
                         or self._last_task["generation"] != generation):
                     return False
                 self.agent.pending_confirmation = None
 
                 self.approval_id = None
+                self._last_task = {**self._last_task, "preview_discarded": True}
+                self.task_changed()
                 return {"pause_generation": None}
             if (job is None or ident != job.ident or generation != job.generation
+                    or (pause_generation is not None and pause_generation != job.pause_generation)
                     or not job.control(action, voice_id)):
                 return False
             if action in ("pause", "voice_pause", "resume"):
@@ -286,6 +414,7 @@ class AgentServer(ThreadingHTTPServer):
     def stop_for_shutdown(self):
         with self._state:
             self._closing = True
+            self.task_changed()
             job = self._active
             if job is not None and job.control("interrupt"):
                 self.agent.interrupt_flag = True
@@ -303,13 +432,21 @@ class AgentServer(ThreadingHTTPServer):
                     and time.monotonic() >= self.approval_deadline):
                 self.approval_id = None
                 self.agent.pending_confirmation = None
-            return {"busy": job is not None,
+                if self._last_task is not None:
+                    self._last_task = {**self._last_task, "preview_expired": True}
+                self.task_changed()
+            with job.condition if job else self._events:
+                status = {"busy": job is not None,
                     "request_id": job.ident if job else None,
                     "generation": self._generation,
+                    "conversation_generation": self._conversation_generation,
                     "task_state": job.state if job else "idle",
                     "pause_generation": job.pause_generation if job else None,
                     "voice_id": job.voice_id if job else None,
                     "revision_pending": job.revision_pending if job else False,
+                    "interruptible": job.interruptible if job else False,
+                    "progress": job.view_progress() if job else None,
+                    "action_title": job.action_title if job else None,
                     "dialogue_busy": self._dialogue is not None,
                     "has_revision": self._revision is not None,
                     "has_preview": job is None and (
@@ -317,3 +454,26 @@ class AgentServer(ThreadingHTTPServer):
                         (self.agent is not None and
                          self.agent.pending_confirmation is not None)),
                     "last_task": self._last_task}
+            state = status["task_state"]
+            if not job and self._last_task:
+                state = "review" if status["has_preview"] else self._last_task["task_state"]
+                if self._last_task.get("preview_discarded"):
+                    state = "discarded"
+                elif self._last_task.get("preview_expired"):
+                    state = "expired"
+            status["display"] = {
+                "state": state,
+                "action": status["action_title"] if job else (
+                    self._last_task["action_title"] if self._last_task else "Local request"),
+                "title": {"running": "Task active", "pausing": "Pause requested",
+                          "paused": "Paused", "stopping": "Stop in progress",
+                          "review": "Approval required", "stopped": "Stopped",
+                          "discarded": "Preview canceled", "expired": "Preview expired",
+                          "completed": "Request complete", "failed": "Request failed",
+                          "idle": "Ready"}[state],
+                "can_pause": bool(job and job.interruptible and state == "running"),
+                "can_resume": bool(job and job.interruptible and state == "paused"
+                                   and not status["revision_pending"] and not status["dialogue_busy"]),
+                "can_stop": bool(job and job.interruptible or status["has_preview"]),
+            }
+            return status

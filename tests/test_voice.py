@@ -349,6 +349,28 @@ class VoiceServiceTests(unittest.TestCase):
         self.assertEqual(self.decide(preview)[0], 409)
         self.assert_originals()
 
+    def test_desktop_dialogue_reply_expires_after_a_second_pause(self):
+        from emberos.desktop_control import dialogue_matches
+        text = (ROOT_DIR / "desktop" / "Chat.xaml").read_text(encoding="utf-8")
+        with self.paused_move(pause=False) as (turn, task, answer):
+            turn.close()
+            dialogue = uuid4().hex
+            pause = self.tasks.status()["pause_generation"]
+            code, reply = self.post("/dialogue",input=text,dialogue_id=dialogue,
+                                    request_id=task["request_id"],generation=task["generation"],
+                                    pause_generation=pause)
+            self.assertEqual(code,200)
+            current = self.tasks.status()
+            self.assertTrue(dialogue_matches(reply,current,task["request_id"],task["generation"],pause,dialogue))
+            self.assertTrue(self.tasks.control("pause",current,None,pause_generation=current["pause_generation"]))
+            later = self.tasks.status()
+            self.assertFalse(dialogue_matches(reply,later,task["request_id"],task["generation"],pause,dialogue))
+            self.assertFalse(self.tasks.control("resume",later,None,pause_generation=current["pause_generation"]))
+            self.assertEqual(later["task_state"],"paused")
+            self.assertTrue(self.tasks.control("interrupt",later,None))
+            self.assertEqual(answer.result(timeout=5)[1]["task_state"],"stopped")
+        self.assert_originals()
+
     def test_late_dialogue_result_cannot_replace_resumed_task(self):
         text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
         with self.paused_move() as (turn, task, answer):

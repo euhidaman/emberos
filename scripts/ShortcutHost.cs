@@ -90,7 +90,7 @@ internal static class ShortcutHost
     private static void InstallShortcuts(string root)
     {
         string target = Path.GetFullPath(Path.Combine(root, @"build\desktop\EmberOS.exe"));
-        string icon = Path.GetFullPath(Path.Combine(root, @"desktop\EmberOS.ico"));
+        string icon = Path.GetFullPath(Path.Combine(root, @"build\desktop\EmberOS.ico"));
         if (!File.Exists(target))
             throw new FileNotFoundException(@"EmberOS launcher is missing. Run desktop\install-shortcuts.cmd again.", target);
         if (!File.Exists(icon))
