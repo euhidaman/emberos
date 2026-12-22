@@ -3,6 +3,7 @@
 import json
 import logging
 import logging.handlers
+import sqlite3
 import sys
 import threading
 import time
@@ -49,17 +50,19 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         return self.server.agent
 
     def _exclusive(self, handler, ident=None, *, interruptible=True,
-                   expected_generation=None, preview=None, revision=None):
+                   expected_generation=None, preview=None, revision=None, require_no_preview=False):
         job = self.server.start_job(ident, interruptible=interruptible,
                                     expected_generation=expected_generation, preview=preview,
-                                    revision=revision)
+                                    revision=revision, require_no_preview=require_no_preview)
         if job is None:
-            self._send_json(409, {"error": "A task or dialogue is active, or the review or task identity expired."})
+            message = ("Finish or cancel the active task or review before memory inspection."
+                       if require_no_preview else "A task or dialogue is active, or the review or task identity expired.")
+            self._send_json(409, {"error": message})
             return
         try:
             code, data = handler()
         except Exception:
-            logger.exception("Task failed")
+            logger.error("The local task failed.")
             self.agent.pending_confirmation = None
 
             self.server.approval_id = None
@@ -68,7 +71,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         self._send_json(code, data)
 
     def log_message(self, format, *args):
-        logger.debug("API: %s", format % args)
+        # Request paths and values are user data.
+        return
 
     def _local_headers(self):
         # Reject browser origins and DNS rebinding before the request body.
@@ -127,6 +131,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self._handle_operations()
         elif self.path == "/desktop-scope":
             self._handle_desktop_scope()
+        elif self.path == "/memory":
+            self._handle_memory()
         elif self.path == "/dialogue":
             self._handle_dialogue()
         elif self.path == "/revision":
@@ -356,7 +362,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         remaining = 1024 * 1024
         omitted = 0
         for row in reversed(self.agent.conv_store.get_recent(None, n=20)):
-            record = {key: row[key] for key in ("session_id", "timestamp", "role", "content")}
+            record = {key: row[key] for key in ("source", "id", "session_id", "timestamp", "role", "content")}
+            record["persistent"] = row["id"] > 0
             size = len(json.dumps(record, ensure_ascii=True))
             if size > remaining:
                 omitted += 1
@@ -364,6 +371,98 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             remaining -= size
             records.append(record)
         self._send_json(200, {"records": list(reversed(records)), "omitted": omitted})
+
+    def _handle_memory(self):
+        """Authenticated program controls for consent and private records."""
+        data = self._read_request()
+        if data is None:
+            return
+        action = data.get("action")
+        source = data.get("source")
+        fields = set(data)
+        exact = source in ("conversations", "notes")
+        valid = (
+            action == "status" and fields == {"action"}
+            or action == "consent" and exact and fields == {"action", "source", "enabled"}
+            and type(data["enabled"]) is bool
+            or action == "retention" and exact and fields == {"action", "source", "days", "confirmed"}
+            and type(data["days"]) is int and 0 <= data["days"] <= 36500 and data["confirmed"] is True
+            or action == "search" and exact and fields == {"action", "source", "query", "limit"}
+            or action == "inspect" and exact and fields == {"action", "source", "after", "limit", "revision"}
+            or action == "remove" and (exact or source == "all") and fields == {"action", "source", "confirmed"}
+            and data["confirmed"] is True
+            or action == "note-preview" and fields == {"action", "note_id", "title", "content", "tags"}
+            or action == "note-apply" and fields == {"action", "update_id", "confirmed"}
+            and isinstance(data["update_id"], str) and len(data["update_id"]) == 32 and data["confirmed"] is True
+            or action == "note-cancel" and fields == {"action"}
+        )
+        if not valid:
+            self._send_json(400, {"error": "Invalid memory control."})
+            return
+
+        def control():
+            self._invalidate_preview()
+            agent = self.agent
+            stores = {"conversations": agent.conv_store, "notes": agent.notes_mgr}
+            removed = {}
+            try:
+                if action == "status":
+                    agent.finish_legacy_cleanup()
+                    result = {"sources": [store.status() for store in stores.values()],
+                              "legacy_cleanup_pending": agent.conv_store.legacy_cleanup_pending(),
+                              "clipboard_history": False, "embeddings_available": False,
+                              "automatic_suggestions": False}
+                elif action == "search":
+                    result = {"records": stores[source].search(data["query"], data["limit"])}
+                elif action == "inspect":
+                    result = stores[source].page(data["after"], data["limit"], data["revision"])
+                elif action == "note-preview":
+                    result = agent.notes_mgr.prepare_update(data["note_id"], data["title"],
+                                                           data["content"], data["tags"])
+                elif action == "note-apply":
+                    result = {"record": agent.notes_mgr.apply_update(data["update_id"])}
+                    self.server.reset_memory_context(agent.job_token)
+                    result["cleanup_pending"] = agent.notes_mgr.status()["cleanup_pending"]
+                elif action == "note-cancel":
+                    agent.notes_mgr.cancel_update()
+                    result = {"status": "canceled"}
+                else:
+                    # Source changes invalidate RAM records, native observations and previews.
+                    self.server.reset_memory_context(agent.job_token)
+                    if action == "consent":
+                        result = stores[source].set_consent(data["enabled"])
+                    elif action == "retention":
+                        if data["days"]:
+                            agent.conv_store.set_legacy_cleanup_pending(True)
+                        result = stores[source].set_retention(data["days"])
+                        agent.finish_legacy_cleanup(strict=True)
+                    else:
+                        agent.conv_store.set_legacy_cleanup_pending(True)
+                        targets = stores if source == "all" else {source: stores[source]}
+                        errors = []
+                        for name, store in targets.items():
+                            try:
+                                removed[name] = store.remove_all()
+                            except (ValueError, OSError, sqlite3.Error):
+                                errors.append(f"{name} cleanup is incomplete.")
+                        try:
+                            agent.finish_legacy_cleanup(strict=True)
+                        except ValueError as exc:
+                            errors.append(str(exc))
+                        if errors:
+                            return 409, {"error": " ".join(errors), "removed": removed,
+                                         "legacy_cleanup_pending": agent.conv_store.legacy_cleanup_pending()}
+                        result = {"removed": removed, "legacy_copies_removed": True}
+                return 200, {"memory": result}
+            except ValueError as exc:
+                return 409, {"error": str(exc), "removed": removed}
+            except (OSError, sqlite3.Error):
+                return 409, {"error": "Memory maintenance did not complete. Check source status and retry.",
+                             "removed": removed}
+
+        # These bounded, explicit maintenance controls reserve the idle service.
+        self._exclusive(control, interruptible=False,
+                        require_no_preview=action in ("status", "search", "inspect", "note-preview", "note-cancel"))
 
     def _handle_revision(self):
         data = self._read_request()
@@ -678,7 +777,7 @@ try:
                 # Wait for stop signal
                 win32event.WaitForSingleObject(self.hWaitStop, win32event.INFINITE)
             except Exception:
-                logger.exception("Service fatal error")
+                logger.error("The local service stopped after a fatal error.")
             finally:
                 if self._httpd:
                     if server_thread and server_thread.is_alive():

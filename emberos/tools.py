@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from emberos.config import ROOT_DIR
+from emberos.memory import MemorySource, MAX_RESULTS
+from emberos.policy import MEMORY_PATHS, protected_memory_path
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, PolicyError,
                             authorize, normalize_arguments, path_observation,
                             validate_value, OUTPUT_KEYS, DENIED, DESKTOP_READS, DESKTOP_EFFECTS, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY, ROOT_KEYS, PATH_KEYS, PATH_LIST_KEYS, ARGUMENT_LIMITS, UNREVIEWED_METRICS, REQUEST_ONLY, VALUE_SCHEMAS)
@@ -58,13 +60,18 @@ class ToolDef:
 class ToolRegistry:
     """Central registry of callable tools."""
 
-    def __init__(self, task_manager=None, notes_manager=None, cancelled=lambda: False, snapshot_mgr=None):
+    def __init__(self, task_manager=None, notes_manager=None, cancelled=lambda: False, snapshot_mgr=None,
+                 conversation_store=None, memory_paths=()):
         self.task_manager = task_manager
         self.notes_manager = notes_manager
+        self.conversation_store = conversation_store
+        self.cancelled = cancelled
+        self.memory_paths = tuple(Path(path).absolute() for path in memory_paths)
         from emberos.desktop_observation import DesktopScope
         self.desktop = DesktopScope(cancelled)
         self._snapshot_mgr = snapshot_mgr
         self._desktop_dispatch = threading.local()
+        self._memory_dispatch = threading.local()
         self._tools: dict[str, ToolDef] = {}
         self._register_builtins()
 
@@ -113,8 +120,10 @@ class ToolRegistry:
             return shutil.which("ffmpeg") is not None
         if name in {"resize_image", "convert_image", "rotate_image", "get_image_info"}:
             return importlib.util.find_spec("PIL") is not None
-        if name in {"note_save", "note_query"}:
-            return self.notes_manager is not None
+        if name in {"note_save", "note_update", "note_query"}:
+            return self.notes_manager is not None and self.notes_manager().enabled()
+        if name == "conversation_search":
+            return self.conversation_store is not None and self.conversation_store.enabled()
         return True
 
     def list_tools(self) -> list[dict]:
@@ -127,7 +136,7 @@ class ToolRegistry:
             params = {}
             for key, schema in tool.parameters.items():
                 default = signature.parameters[key].default
-                params[key] = {**schema, **VALUE_SCHEMAS[schema["type"]],
+                params[key] = {**VALUE_SCHEMAS[schema["type"]], **schema,
                                "required": default is inspect.Parameter.empty}
                 if "items" in params[key]:
                     params[key]["items"] = dict(params[key]["items"])
@@ -139,6 +148,8 @@ class ToolRegistry:
                     params[key]["constraint"] = "Absolute local path; no redirected paths."
                 if key in ARGUMENT_LIMITS:
                     params[key]["min"], params[key]["max"] = ARGUMENT_LIMITS[key]
+                if tool.name in ("note_query", "conversation_search") and key == "limit":
+                    params[key]["min"], params[key]["max"] = 1, MAX_RESULTS
             if tool.name in DESKTOP_EFFECTS:
                 offer = self.desktop.checkbox_offer()
                 if offer is None:
@@ -176,6 +187,19 @@ class ToolRegistry:
             if key not in tool.parameters or not validate_value(value, tool.parameters[key]["type"]):
                 raise PolicyError(f"Invalid argument: {key}.")
         args, paths, overwrites = normalize_arguments(name, bound.arguments)
+        for value in paths:
+            path = Path(value)
+            if protected_memory_path(path, self.memory_paths):
+                raise PolicyError("Use the authenticated memory controls for local memory data.")
+            if name not in READ_ONLY and name != "open_file" and any(
+                    protected_memory_path(item, (path,)) for item in self.memory_paths if item.exists()):
+                raise PolicyError("Select a target outside the local memory storage.")
+        if name in ("note_save", "note_update"):
+            self.notes_manager()._validate(args["title"], args["content"], args["tags"])
+            if name == "note_update":
+                self.notes_manager().validate_id(args["note_id"])
+        elif name in ("note_query", "conversation_search"):
+            MemorySource.validate_search(args["query"], args["limit"])
         input_keys = {
             "read_file": "path", "summarize_file": "path", "grep_file": "path",
             "get_file_info": "path", "list_dir": "path", "open_file": "path",
@@ -209,7 +233,11 @@ class ToolRegistry:
         if name == "copy_file" and Path(args["src"]).is_dir():
             from emberos.policy import scoped_tree
             from emberos.snapshot import MAX_RECORDS
-            paths_to_check = (*paths, *(str(path) for path in scoped_tree(args["src"], MAX_RECORDS)))
+            token = MEMORY_PATHS.set(self.memory_paths)
+            try:
+                paths_to_check = (*paths, *(str(path) for path in scoped_tree(args["src"], MAX_RECORDS)))
+            finally:
+                MEMORY_PATHS.reset(token)
         else:
             paths_to_check = paths
         observation = path_observation(paths_to_check)
@@ -225,6 +253,12 @@ class ToolRegistry:
             if len(records) != 1 or (name == "complete_task" and records[0]["completed"]):
                 raise PolicyError("The requested task is unavailable.")
             observation = digest(records)
+        if name == "note_update":
+            _, observation = self.notes_manager().observe_update(args["note_id"])
+        elif name in ("note_save", "note_query", "conversation_search"):
+            store = self.conversation_store if name == "conversation_search" else self.notes_manager()
+            store.prune()
+            observation = digest(store.binding())
         if name == "launch_app":
             from use_cases.app_launcher import resolve_app
             observation = digest(resolve_app(args["app_id"]).observation())
@@ -236,6 +270,7 @@ class ToolRegistry:
         """Dispatch only a validated action within the local policy."""
         identity = identity or (LOCAL_PRINCIPAL, uuid4().hex, 0)
         journal_job_id = journal_job_id or uuid4().hex
+        token = MEMORY_PATHS.set(self.memory_paths)
         try:
             if cancelled():
                 return ToolResult(False, error="Stopped.")
@@ -291,6 +326,15 @@ class ToolRegistry:
                     output = self._tools[name].func(**args)
                 finally:
                     self._desktop_dispatch.binding = None
+            elif name in ("note_save", "note_update", "note_query", "conversation_search"):
+                if cancelled():
+                    return ToolResult(False, error="Stopped.")
+                guard = lambda: self.cancelled() or time.monotonic() >= approval.expires
+                self._memory_dispatch.binding = (name, observation, guard)
+                try:
+                    output = self._tools[name].func(**args)
+                finally:
+                    self._memory_dispatch.binding = None
             elif name == "read_file":
                 from use_cases.file_analysis import read_document_text
                 output = read_document_text(args["path"], 16000, expected=observation)
@@ -344,9 +388,11 @@ class ToolRegistry:
             return ToolResult(False, error=f"The optional local dependency is unavailable. {exc}")
         except (PolicyError, OSError, ValueError, RuntimeError) as exc:
             return ToolResult(False, error=str(exc))
-        except Exception:
-            logger.exception("Tool failed")
+        except Exception as exc:
+            logger.error("The local tool failed (%s).", type(exc).__name__)
             return ToolResult(False, error="The local tool failed.")
+        finally:
+            MEMORY_PATHS.reset(token)
 
     def _approved_desktop_binding(self, name):
         binding = getattr(self._desktop_dispatch, "binding", None)
@@ -1063,20 +1109,53 @@ class ToolRegistry:
         self.register(
             name="list_apps", group="apps", description="List installed application IDs and display names",
             parameters={}, func=_tool_list_apps)
+        note_fields = {"title": {"type": "string", "maxLength": 4096, "description": "Nonempty note title."},
+                       "content": {"type": "string", "description": "Note text. Total record limit 128 KiB."},
+                       "tags": {"type": "array", "maxItems": 64,
+                                "items": {"type": "string", "maxLength": 256},
+                                "description": "Nonempty tags without commas."}}
         self.register(
-            name="note_save", group="notes", description="Save a note in local memory",
-            parameters={"title": {"type": "string"}, "content": {"type": "string"},
-                        "tags": {"type": "array"}}, func=self._save_note)
+            name="note_save", group="notes", description="Save a user-approved note in local memory",
+            parameters=note_fields, func=self._save_note)
         self.register(
-            name="note_query", group="notes", description="Search saved notes for a text string",
-            parameters={"query": {"type": "string"}, "limit": {"type": "integer"}},
+            name="note_update", group="notes", description="Replace a saved note by its exact ID after review.",
+            parameters={"note_id": {"type": "integer"}, **note_fields}, func=self._update_note)
+        self.register(
+            name="note_query", group="notes", description="Search saved notes for a literal text phrase. Return note IDs and dates.",
+            parameters={"query": {"type": "string", "maxLength": 1024,
+                                  "description": "Literal phrase of at most 1024 UTF-8 bytes."},
+                        "limit": {"type": "integer"}},
             func=self._search_notes)
+        self.register(
+            name="conversation_search", group="memory",
+            description="Search retained text conversations for a literal phrase. Return session IDs, record IDs and dates.",
+            parameters={"query": {"type": "string", "maxLength": 1024,
+                                  "description": "Literal phrase of at most 1024 UTF-8 bytes."},
+                        "limit": {"type": "integer"}},
+            func=self._search_conversations)
+
+    def _approved_memory_binding(self, name):
+        binding = getattr(self._memory_dispatch, "binding", None)
+        self._memory_dispatch.binding = None
+        if binding is None or binding[0] != name:
+            raise PolicyError("The memory operation requires an exact review.")
+        return binding[1], binding[2]
 
     def _save_note(self, title: str, content: str, tags: list):
-        return self.notes_manager().add(title, content, tags)
+        expected, cancelled = self._approved_memory_binding("note_save")
+        return self.notes_manager().add(title, content, tags, expected=expected, cancelled=cancelled)
+
+    def _update_note(self, note_id: int, title: str, content: str, tags: list):
+        expected, cancelled = self._approved_memory_binding("note_update")
+        return self.notes_manager().replace(note_id, title, content, tags, expected=expected, cancelled=cancelled)
 
     def _search_notes(self, query: str, limit: int = 10):
-        return self.notes_manager().search(query, limit)
+        expected, _ = self._approved_memory_binding("note_query")
+        return self.notes_manager().search(query, limit, expected=expected)
+
+    def _search_conversations(self, query: str, limit: int = 10):
+        expected, _ = self._approved_memory_binding("conversation_search")
+        return self.conversation_store.search(query, limit, expected=expected)
 
 
 # ── Built-in tool implementations ──────────────────────────────────

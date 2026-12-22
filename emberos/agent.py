@@ -2,6 +2,7 @@
 
 import json
 import logging
+import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
@@ -12,7 +13,7 @@ from emberos.bitnet_manager import BitNetManager
 from emberos.config import Config, load_config
 from emberos.context import SystemContextMonitor
 from emberos.model_packs import ModelError
-from emberos.memory import ConversationStore, ContextWindowManager
+from emberos.memory import ConversationStore, ContextWindowManager, MemoryArtifacts, contains_sensitive
 from emberos.snapshot import SnapshotManager
 from emberos.tools import ToolRegistry, RECOVERABLE_OUTPUTS
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL,
@@ -38,13 +39,15 @@ class EmberAgent:
         self.connect_runtime()
         self.session_id = str(uuid.uuid4())
         self.conv_store = ConversationStore(str(self.config.abs_memory_db_path))
+        self.conv_store.begin_session(self.session_id)
         self.vector_store = None
+        self.memory_artifacts = MemoryArtifacts(self.config)
         self.ctx_manager = ContextWindowManager(self.config, self.conv_store)
         self.context_monitor = SystemContextMonitor()
         self.snapshot_mgr = SnapshotManager(self.config.snapshot_max_bytes)
 
-        # Notes manager (lazy-loaded to avoid circular import at module level)
-        self._notes_mgr = None
+        from use_cases.notes import NotesManager
+        self._notes_mgr = NotesManager(str(self.config.abs_memory_db_path))
 
         # Interrupt / confirmation state
         self.interrupt_flag = False
@@ -54,7 +57,9 @@ class EmberAgent:
         self.tools = ToolRegistry(task_manager=lambda: self._task_mgr,
                                   notes_manager=lambda: self.notes_mgr,
                                   cancelled=lambda: self._model_cancelled() or self._model_paused(),
-                                  snapshot_mgr=self.snapshot_mgr)
+                                  snapshot_mgr=self.snapshot_mgr,
+                                  conversation_store=self.conv_store,
+                                  memory_paths=self.memory_artifacts.protected_paths())
         self.tools.register(
             "analyze_files", "Answer a question about selected documents.",
             {"file_paths": {"type": "array", "description": "Absolute file paths"},
@@ -79,9 +84,6 @@ class EmberAgent:
 
     @property
     def notes_mgr(self):
-        if self._notes_mgr is None:
-            from use_cases.notes import NotesManager
-            self._notes_mgr = NotesManager(str(self.config.abs_memory_db_path))
         return self._notes_mgr
 
     def start(self) -> None:
@@ -103,8 +105,26 @@ class EmberAgent:
             pass
 
         # No model executable, embedding library or weights are opened here.
+        self.conv_store.enforce_max(self.config.max_total_conversations)
+        self.finish_legacy_cleanup()
         self.connect_runtime()
         logger.info("Agent ready. The local model runtime is idle.")
+
+    def finish_legacy_cleanup(self, *, strict=False):
+        """Retry only legacy cleanup that the user already confirmed."""
+        if not self.conv_store.legacy_cleanup_pending():
+            return True
+        try:
+            self.memory_artifacts.remove()
+            self.conv_store.set_legacy_cleanup_pending(False)
+            return True
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            if strict:
+                if isinstance(exc, ValueError):
+                    raise
+                raise ValueError("Legacy memory cleanup is pending. Review the app data paths and retry.") from None
+            logger.warning("Legacy memory cleanup is pending.")
+            return False
 
     def disconnect_runtime(self):
         self.llm = None
@@ -155,6 +175,8 @@ class EmberAgent:
         with self._lock:
             self.tools.desktop.invalidate()
             self.session_id = str(uuid.uuid4())
+            self.conv_store.begin_session(self.session_id)
+            self.notes_mgr.cancel_update()
             self.pending_confirmation = None
             self._voice_context = False
             self._private_turn = False
@@ -166,7 +188,7 @@ class EmberAgent:
         try:
             self.tools.desktop.close()
         except (PolicyError, OSError):
-            logger.exception("The native observation process did not close.")
+            logger.error("The native observation process did not close.")
         self.context_monitor.stop()
         self.bitnet.stop_server()
         self.conv_store.close()
@@ -216,11 +238,13 @@ class EmberAgent:
         return self._voice_context
 
     def record_dialogue(self, text, result, *, voice, context, attachments=()):
-        self.conv_store.add(self.session_id, "user", text, volatile=voice,
+        # The dialogue can contain native observations and prior task data.
+        self.conv_store.make_private(self.session_id)
+        self.conv_store.add(self.session_id, "user", text, volatile=True,
                             context_snapshot=json.dumps({"interrupted_task": context,
                                                         "attached_files": list(attachments)}, ensure_ascii=True))
         role = "proposal" if "revision_id" in result or "control_proposal" in result else "assistant"
-        self.conv_store.add(self.session_id, role, result["response"], volatile=voice)
+        self.conv_store.add(self.session_id, role, result["response"], volatile=True)
         self.conv_store.enforce_max(self.config.max_total_conversations)
 
     def interpret_dialogue(self, job, text, obsolete, *, attachments=()):
@@ -305,6 +329,7 @@ class EmberAgent:
     def run_operations(self, steps):
         """Execute typed requests from the authenticated program interface."""
         def execute():
+            self.conv_store.make_private(self.session_id)
             result = self._dispatch_proposals(steps)
             self._store_event(result)
             return result
@@ -412,6 +437,7 @@ class EmberAgent:
     def _queue_preview(self, action, params, description, message=None):
         if self._cancelled():
             return "Stopped."
+        self.conv_store.make_private(self.session_id)
         observation = self._plan_observation(action, params)
         if authorize(*self._identity(), "plan:" + action, params,
                      ActionTarget("direct"), observation) != "preview":
@@ -445,6 +471,11 @@ class EmberAgent:
             reviewed.append({**call, "params": args, "observation": observation, "decision": decision})
             name = call["tool"]
             lines.append(f"  Step {call['id']}. {name}: {json.dumps(args, ensure_ascii=True)}")
+            if name == "note_update":
+                before, current = self.notes_mgr.observe_update(args["note_id"])
+                if current != observation:
+                    raise PolicyError("The note changed. Request a new preview.")
+                lines.append("    Current note " + json.dumps(before, ensure_ascii=True))
             if name in DESKTOP_READS:
                 scope = self.tools.desktop.review(name, observation)
                 lines.append("    Shared scope " + json.dumps(scope, ensure_ascii=True))
@@ -461,6 +492,8 @@ class EmberAgent:
                                  "create_directory", "organize_folder")):
                 lines.append(f"  File Undo is unavailable for {name}.")
         lines.append("Use the approval controls.")
+        if len("\n".join(lines).encode("utf-8")) > MAX_PREVIEW_BYTES:
+            raise PolicyError("The review exceeds the display limit. Request fewer steps.")
         return self._queue_preview("registry", {"calls": reviewed, "source": source},
                                    "Execute the listed actions.", "\n".join(lines))
 
@@ -720,6 +753,8 @@ class EmberAgent:
         return response, None
 
     def _process(self, user_input, attachments=()):
+        if attachments or not isinstance(user_input, str) or contains_sensitive(user_input):
+            self.conv_store.make_private(self.session_id)
         identity = self._identity()
         pause_generation = self._pause_generation()
         job = getattr(self, "job_token", None)
@@ -831,6 +866,8 @@ class EmberAgent:
             "decisions": decisions if registry_plan else []}
 
     def _dispatch_prepared(self, prepared, decisions, *, force_preview=False):
+        if prepared:
+            self.conv_store.make_private(self.session_id)
         undo = [call for call in prepared if call["tool"] == "undo"]
         if undo:
             if len(prepared) != 1:
@@ -931,8 +968,8 @@ class EmberAgent:
             self._failed(str(result))
         role = {"settled": "tool_result", "requested": "tool_request", "model_answer": "assistant"}.get(
             status, "tool_failure")
-        self.conv_store.add(self.session_id, role, str(result), tool_calls=serialized,
-                            volatile=getattr(self, "_private_turn", False))
+        self.conv_store.make_private(self.session_id)
+        self.conv_store.add(self.session_id, role, str(result), tool_calls=serialized, volatile=True)
         return record
 
     def _proposal_context(self):
@@ -946,6 +983,8 @@ class EmberAgent:
         if self._cancelled():
             return
         context = json.dumps({"attached_files": list(attachments)}, ensure_ascii=True) if attachments else None
+        if contains_sensitive(user_input, response):
+            self.conv_store.make_private(self.session_id)
         voice = getattr(self, "_private_turn", False)
         self.conv_store.add(self.session_id, "user", user_input, context_snapshot=context, volatile=voice)
         self.conv_store.add(self.session_id, role, response, context_snapshot=self._proposal_context(), volatile=voice)

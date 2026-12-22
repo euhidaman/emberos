@@ -1,5 +1,6 @@
 """Validate local actions and bind approval to the exact proposed operation."""
 from dataclasses import dataclass, field
+from contextvars import ContextVar
 import hashlib
 import json
 import math
@@ -9,9 +10,25 @@ import time
 import threading
 import re
 import stat
+import sys
 from urllib.parse import urlsplit
 
 from emberos.config import protected_model_path
+
+
+# A registry binds these paths to its current local database and legacy stores.
+# Context-local state keeps independent service instances and threads separate.
+MEMORY_PATHS = ContextVar("emberos_memory_paths", default=())
+
+
+def protected_memory_path(path, paths=None):
+    path = Path(path).absolute()
+    paths = MEMORY_PATHS.get() if paths is None else paths
+    if sys.platform == "darwin":
+        path = Path(str(path).casefold())
+        paths = tuple(Path(str(item).casefold()) for item in paths)
+    return any(path.is_relative_to(item) for item in paths)
+
 
 LOCAL_PRINCIPAL = "local-user"
 APPROVAL_SECONDS = 300
@@ -27,7 +44,7 @@ get_volume get_brightness running_processes get_open_windows get_system_info
 get_clipboard get_active_window read_file list_dir find_files get_file_info
 summarize_file analyze_files grep_file grep_folder diff_files extract_patterns
 list_archive_contents find_large_files find_old_files find_duplicate_files
-get_image_info list_tasks batch_read_folder folder_explain list_apps list_locations note_query
+get_image_info list_tasks batch_read_folder folder_explain list_apps list_locations note_query conversation_search
 """.split()) | DESKTOP_READS
 UNREVIEWED_METRICS = frozenset({
     "disk_usage", "ram_status", "system_uptime", "cpu_info", "cpu_temperature",
@@ -45,7 +62,7 @@ create_directory copy_file write_file write_document compress_to_zip
 extract_archive resize_image convert_image rotate_image extract_audio
 extract_video_clip add_task complete_task volume_up volume_down mute_volume
 set_brightness toggle_dark_mode set_dark_mode minimize_all_windows
-set_clipboard note_save
+set_clipboard note_save note_update
 """.split())
 REVIEW_EFFECTS = frozenset("""
 search_web open_file launch_app move_file rename_file delete_file
@@ -74,7 +91,7 @@ ROOT_KEYS = {
 }
 ARGUMENT_LIMITS = {"steps": (1, 100), "level": (0, 100), "delay_seconds": (0, 86400),
               "limit": (1, 1000), "max_chars_per_file": (1, 16000),
-              "context_lines": (0, 100), "task_id": (1, 2**63 - 1),
+              "context_lines": (0, 100), "task_id": (1, 2**63 - 1), "note_id": (1, 2**63 - 1),
               "older_than_days": (0, 365000), "modified_within_days": (0, 365000)}
 
 OUTPUT_KEYS = {
@@ -126,6 +143,8 @@ def local_path(value):
         raise PolicyError("The path is redirected. Specify its resolved location.")
     if protected_model_path(path):
         raise PolicyError("Use the local model management commands for model trust files.")
+    if protected_memory_path(path):
+        raise PolicyError("Use the authenticated memory controls for local memory data.")
     if path.exists() and not (path.is_file() or path.is_dir()):
         raise PolicyError("The path must refer to a regular file or directory.")
     if os.name == "nt":
@@ -142,6 +161,8 @@ def local_path(value):
 
 def scoped_entry(path, *, strict=False):
     """Reject symbolic links, junctions, and special files inside a scope."""
+    if protected_memory_path(path):
+        return False
     try:
         info = path.lstat()
         redirected = stat.S_ISLNK(info.st_mode) or (
@@ -168,10 +189,12 @@ def scoped_files(root, *, strict=False):
     for base, folders, names in os.walk(root, followlinks=False, onerror=fail if strict else None):
         parent = Path(base)
         folders[:] = [name for name in folders if not private_recovery_path(parent / name)
-                      and not protected_model_path(parent / name) and scoped_entry(parent / name, strict=strict)]
+                      and not protected_model_path(parent / name)
+                      and not protected_memory_path(parent / name)
+                      and scoped_entry(parent / name, strict=strict)]
         for name in names:
             path = parent / name
-            if (not protected_model_path(path) and scoped_entry(path, strict=strict)
+            if (not protected_model_path(path) and not protected_memory_path(path) and scoped_entry(path, strict=strict)
                     and path.is_file()):
                 yield path
 
@@ -189,12 +212,13 @@ def scoped_tree(root, limit):
         parent = Path(base)
         entries.append(parent)
         folders[:] = sorted(name for name in folders if not private_recovery_path(parent / name)
-                            and not protected_model_path(parent / name))
+                            and not protected_model_path(parent / name)
+                            and not protected_memory_path(parent / name))
         for name in folders:
             scoped_entry(parent / name, strict=True)
         for name in sorted(names):
             path = parent / name
-            if not protected_model_path(path):
+            if not protected_model_path(path) and not protected_memory_path(path):
                 scoped_entry(path, strict=True)
                 entries.append(path)
             if len(entries) > limit:
@@ -244,8 +268,13 @@ def authorize(principal, job_id, generation, tool, arguments, target, observatio
         return "preview" if fields and fields == set(arguments) else "deny"
     if tool in DENIED or tool not in READ_ONLY | LOCAL_EFFECTS | REVIEW_EFFECTS:
         return "deny"
-    if tool == "note_save":
-        if (set(arguments) != {"title", "content", "tags"}
+    if tool in ("note_save", "note_update"):
+        fields = {"title", "content", "tags"}
+        if tool == "note_update":
+            fields.add("note_id")
+            if not validate_value(arguments.get("note_id"), "integer") or arguments["note_id"] < 1:
+                return "deny"
+        if (set(arguments) != fields
                 or not validate_value(arguments["title"], "string")
                 or not validate_value(arguments["content"], "string")
                 or not validate_value(arguments["tags"], "array")):
@@ -273,7 +302,8 @@ def authorize(principal, job_id, generation, tool, arguments, target, observatio
         return "deny"
     if tool == "organize_folder" and arguments.get("preview_only") is True:
         return "preview" if target.source == "proposal" else "allow"
-    if tool in DESKTOP_READS or tool in REVIEW_EFFECTS or target.overwrites:
+    if (tool in DESKTOP_READS or tool in REVIEW_EFFECTS or target.overwrites
+            or tool in ("note_save", "note_update", "note_query", "conversation_search")):
         return "preview"
     if target.source == "proposal":
         # Only bounded, non-private machine metrics can run immediately.

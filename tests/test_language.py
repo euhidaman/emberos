@@ -357,6 +357,7 @@ class LanguageBoundary(unittest.TestCase):
         self.assertEqual(self.agent.bitnet.get_server_status(), "stopped")
 
     def test_note_save_and_query_use_sqlite(self):
+        self.agent.notes_mgr.set_consent(True)
         title = self.source.name
         text = self.source.read_text(encoding="utf-8")
         self.agent.run_operations([{"id": "note", "depends_on": [], "tool": "note_save",

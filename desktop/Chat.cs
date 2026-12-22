@@ -36,6 +36,7 @@ internal sealed class EmberChat
     string eventEpoch, finishedRequest, pendingControl, controlId;
     long eventSequence = -1, latestGeneration;
     Window historyWindow, scopeWindow;
+    MemoryPanel memoryPanel;
     bool scopePending;
     bool serviceBusy, serviceConnected, compactCollapsed, conversationPending, historyPending, previewPending;
     bool compactOnly;
@@ -729,6 +730,13 @@ internal sealed class EmberChat
             ClearRevision();
             MuteVoice();
             ShowTranscript(null);
+            var messages = Find<StackPanel>("Messages");
+            var welcome = Find<StackPanel>("Welcome");
+            messages.Children.Clear();
+            messages.Children.Add(welcome);
+            welcome.Visibility = Visibility.Visible;
+            if (historyWindow != null) historyWindow.Close();
+            if (memoryPanel != null) memoryPanel.Clear();
         }
         eventEpoch = epoch;
         eventSequence = sequence;
@@ -1200,7 +1208,10 @@ internal sealed class EmberChat
                 var content = new StringBuilder();
                 foreach (var item in (System.Collections.IEnumerable)data["records"]) {
                     var row = (Dictionary<string,object>)item;
-                    content.Append(row["timestamp"]).Append(" · ").Append(row["role"]).AppendLine()
+                    content.Append(row.ContainsKey("persistent") ? (Flag(row,"persistent") ? "Saved" : "Session") : "History")
+                           .Append(" · ").Append(Field(row,"source") ?? "conversations").Append(" ")
+                           .Append(Field(row,"id")).Append(" · ")
+                           .Append(row["timestamp"]).Append(" · ").Append(row["role"]).AppendLine()
                            .AppendLine(Convert.ToString(row["content"])).AppendLine();
                 }
                 if (Convert.ToInt32(data["omitted"]) > 0) content.AppendLine("Some records exceed the display limit.");
@@ -1222,7 +1233,10 @@ internal sealed class EmberChat
                 };
                 var close = new Button { Content="Close" };
                 close.Click += (s,e) => history.Close();
+                var memory = new Button { Content="Local memory" };
+                memory.Click += async (s,e) => await ShowMemory();
                 actions.Children.Add(undo);
+                actions.Children.Add(memory);
                 actions.Children.Add(close);
                 layout.Children.Add(actions);
                 layout.Children.Add(new TextBox { Text=content.ToString(), IsReadOnly=true,
@@ -1235,6 +1249,18 @@ internal sealed class EmberChat
         } catch (Exception) {
             if (!eventsClosed.IsCancellationRequested) Find<TextBlock>("Hint").Text="History unavailable.";
         } finally { historyPending=false; }
+    }
+
+    async Task ShowMemory() {
+        ExpandTask();
+        if (memoryPanel != null) {
+            memoryPanel.View.Activate();
+            return;
+        }
+        var panel = new MemoryPanel(window, client, EscapeKey);
+        memoryPanel = panel;
+        panel.View.Closed += (s,e) => { if (memoryPanel == panel) memoryPanel = null; };
+        await panel.Open();
     }
 
     async Task NewConversation() {
@@ -1474,5 +1500,241 @@ internal sealed class EmberChat
                 app.Run(window);
             }
         } catch (Exception ex) { MessageBox.Show(ex.ToString(),"EmberOS startup"); Environment.ExitCode=1; }
+    }
+}
+
+
+internal sealed class MemoryPanel
+{
+    readonly HttpClient client;
+    readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength=17*1024*1024 };
+    readonly StackPanel controls = new StackPanel();
+    readonly ComboBox source = new ComboBox { ItemsSource=new[]{"conversations","notes"}, SelectedIndex=0, MinWidth=140 };
+    readonly TextBox days = new TextBox { Text="0", Width=72 };
+    readonly TextBox query = new TextBox { MinWidth=150 };
+    readonly TextBlock status = new TextBlock { TextWrapping=TextWrapping.Wrap, Margin=new Thickness(0,8,0,8) };
+    readonly TextBox records = new TextBox { IsReadOnly=true, TextWrapping=TextWrapping.Wrap,
+                                            VerticalScrollBarVisibility=ScrollBarVisibility.Auto };
+    bool pending;
+    long viewGeneration;
+    object next, revision;
+    public readonly Window View;
+
+    public MemoryPanel(Window owner, HttpClient client, KeyEventHandler escape) {
+        this.client = client;
+        View = new Window { Title="Local memory", Owner=owner, Width=760, Height=580, MinWidth=540,
+                            MinHeight=420, WindowStartupLocation=WindowStartupLocation.CenterOwner };
+        View.PreviewKeyDown += escape;
+        var layout = new DockPanel { Margin=new Thickness(12) };
+        DockPanel.SetDock(controls,Dock.Top);
+        layout.Children.Add(controls);
+        var scope = Row("Source",source);
+        scope.Children.Add(ButtonFor("Refresh", () => Run(Refresh)));
+        scope.Children.Add(ButtonFor("Enable consent", () => Change("consent",true)));
+        scope.Children.Add(ButtonFor("Revoke consent", () => Change("consent",false)));
+        var retention = Row("Retention days",days);
+        retention.Children.Add(ButtonFor("Apply retention", Retention));
+        retention.Children.Add(ButtonFor("Remove source", () => Remove(CurrentSource)));
+        retention.Children.Add(ButtonFor("Remove all", () => Remove("all")));
+        controls.Children.Add(status);
+        var search = Row("Search phrase",query);
+        search.Children.Add(ButtonFor("Search", Search));
+        search.Children.Add(ButtonFor("Inspect", () => Inspect(0,null)));
+        search.Children.Add(ButtonFor("Next page", () => next == null ? Task.FromResult(0) : Inspect(Convert.ToInt64(next),revision)));
+        search.Children.Add(ButtonFor("Export", Export));
+        var close = new Button { Content="Close", HorizontalAlignment=HorizontalAlignment.Right };
+        close.Click += (s,e) => View.Close();
+        DockPanel.SetDock(close,Dock.Bottom);
+        layout.Children.Add(close);
+        layout.Children.Add(records);
+        View.Content = layout;
+        System.Windows.Automation.AutomationProperties.SetName(records,"Local memory records");
+        source.SelectionChanged += async (s,e) => { Clear(); await Run(Refresh); };
+        query.KeyDown += async (s,e) => { if (e.Key == Key.Enter) { e.Handled=true; await Search(); } };
+    }
+
+    string CurrentSource { get { return Convert.ToString(source.SelectedItem); } }
+
+    WrapPanel Row(string label, FrameworkElement input) {
+        var row = new WrapPanel { Margin=new Thickness(0,0,0,5) };
+        row.Children.Add(new TextBlock { Text=label, VerticalAlignment=VerticalAlignment.Center,
+                                         Margin=new Thickness(0,0,8,0) });
+        input.Margin = new Thickness(0,0,8,0);
+        System.Windows.Automation.AutomationProperties.SetName(input,label);
+        row.Children.Add(input);
+        controls.Children.Add(row);
+        return row;
+    }
+
+    Button ButtonFor(string label, Func<Task> action) {
+        var button = new Button { Content=label };
+        button.Click += async (s,e) => await action();
+        return button;
+    }
+
+    public async Task Open() {
+        View.Show();
+        await Run(Refresh);
+    }
+
+    public void Clear() {
+        viewGeneration++;
+        next = revision = null;
+        records.Clear();
+    }
+
+    async Task<Dictionary<string,object>> Request(Dictionary<string,object> payload) {
+        using (var timeout = new CancellationTokenSource(60000))
+        using (var body = new StringContent(json.Serialize(payload),Encoding.UTF8,"application/json"))
+        using (var response = await client.PostAsync("memory",body,timeout.Token)) {
+            var data = json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
+            if (!response.IsSuccessStatusCode) {
+                object error;
+                throw new InvalidOperationException(data.TryGetValue("error",out error) ?
+                    Convert.ToString(error) : "The memory control failed.");
+            }
+            return (Dictionary<string,object>)data["memory"];
+        }
+    }
+
+    async Task Run(Func<Task> action) {
+        if (pending) return;
+        pending = true;
+        controls.IsEnabled = false;
+        status.Text = "Local memory request active.";
+        try { await action(); }
+        catch (InvalidOperationException ex) { status.Text = ex.Message; }
+        catch (Exception) { status.Text = "The memory control is unavailable."; }
+        finally { pending=false; controls.IsEnabled=true; }
+    }
+
+    async Task Refresh() {
+        var data = await Request(new Dictionary<string,object>{{"action","status"}});
+        foreach (var item in (System.Collections.IEnumerable)data["sources"]) {
+            var row = (Dictionary<string,object>)item;
+            if (!Object.Equals(row["source"],CurrentSource)) continue;
+            int age = Convert.ToInt32(row["retention_days"]);
+            days.Text = age.ToString();
+            status.Text = row["records"] + " records. Consent " +
+                (Convert.ToBoolean(row["enabled"]) ? "enabled" : "disabled") +
+                ". Retain " + (age == 0 ? "until removal" : age + " days") +
+                ". Clipboard history is off." +
+                (Convert.ToBoolean(row["search_available"]) ? "" : " SQLite FTS5 unavailable.") +
+                (Convert.ToBoolean(row["cleanup_pending"]) ? " Database cleanup pending." : "") +
+                (Convert.ToBoolean(data["legacy_cleanup_pending"]) ? " Legacy cleanup pending." : "") +
+                (row["searchable_records"] == null ? "" : " " + row["searchable_records"] + " searchable.");
+            break;
+        }
+    }
+
+    async Task Change(string action, bool enabled) {
+        await Run(async () => {
+            Clear();
+            await Request(new Dictionary<string,object>{{"action",action},{"source",CurrentSource},{"enabled",enabled}});
+            await Refresh();
+        });
+    }
+
+    async Task Retention() {
+        int age;
+        if (!Int32.TryParse(days.Text,out age) || age < 0 || age > 36500) {
+            status.Text = "Select retention from 0 to 36500 days.";
+            return;
+        }
+        if (MessageBox.Show(View,"Apply retention? Expired records and legacy memory copies can be removed.",
+                            "Confirm retention",MessageBoxButton.YesNo,MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        await Run(async () => {
+            Clear();
+            await Request(new Dictionary<string,object>{{"action","retention"},{"source",CurrentSource},
+                                                        {"days",age},{"confirmed",true}});
+            await Refresh();
+        });
+    }
+
+    async Task Remove(string selected) {
+        if (MessageBox.Show(View,"Remove " + selected + " records and shared legacy memory copies?",
+                            "Confirm memory removal",MessageBoxButton.YesNo,MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        await Run(async () => {
+            Clear();
+            await Request(new Dictionary<string,object>{{"action","remove"},{"source",selected},{"confirmed",true}});
+            await Refresh();
+        });
+    }
+
+    void Display(Dictionary<string,object> data, long generation) {
+        if (generation != viewGeneration) {
+            status.Text = "The source changed. Refresh the records.";
+            return;
+        }
+        var output = new StringBuilder();
+        int count = 0;
+        foreach (var row in (System.Collections.IEnumerable)data["records"]) {
+            output.AppendLine(json.Serialize(row)).AppendLine();
+            count++;
+        }
+        records.Text = output.ToString();
+        data.TryGetValue("next",out next);
+        data.TryGetValue("revision",out revision);
+        status.Text = count + " records." + (next == null ? "" : " Select Next page for more.");
+    }
+
+    async Task Search() {
+        await Run(async () => {
+            Clear();
+            long generation = viewGeneration;
+            var data = await Request(new Dictionary<string,object>{{"action","search"},{"source",CurrentSource},
+                                                                   {"query",query.Text},{"limit",20}});
+            Display(data,generation);
+        });
+    }
+
+    async Task Inspect(long after, object expected) {
+        await Run(async () => {
+            if (after == 0) Clear();
+            long generation = viewGeneration;
+            var data = await Request(new Dictionary<string,object>{{"action","inspect"},{"source",CurrentSource},
+                                              {"after",after},{"limit",20},{"revision",expected}});
+            Display(data,generation);
+        });
+    }
+
+    async Task Export() {
+        var picker = new Microsoft.Win32.SaveFileDialog { Filter="JSON Lines (*.jsonl)|*.jsonl",
+                                                          DefaultExt=".jsonl", OverwritePrompt=false };
+        if (picker.ShowDialog(View) != true) return;
+        await Run(async () => {
+            string destination = picker.FileName;
+            string temporary = Path.Combine(Path.GetDirectoryName(destination),
+                                             "emberos-" + Guid.NewGuid().ToString("N") + ".tmp");
+            bool created = false;
+            int count = 0;
+            try {
+                if (File.Exists(destination)) throw new InvalidOperationException("Select a new export file.");
+                string selected = CurrentSource;
+                object after = 0, expected = null;
+                using (var stream = new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                    created = true;
+                    using (var writer = new StreamWriter(stream,new UTF8Encoding(false))) {
+                        do {
+                            var page = await Request(new Dictionary<string,object>{{"action","inspect"},{"source",selected},
+                                                        {"after",after},{"limit",50},{"revision",expected}});
+                            expected = page["revision"];
+                            foreach (var row in (System.Collections.IEnumerable)page["records"]) {
+                                writer.WriteLine(json.Serialize(row));
+                                count++;
+                            }
+                            after = page["next"];
+                        } while (after != null);
+                        writer.Flush();
+                        stream.Flush(true);
+                    }
+                }
+                File.Move(temporary,destination);
+                created = false;
+                status.Text = "Exported " + count + " records.";
+            } finally {
+                if (created) File.Delete(temporary);
+            }
+        });
     }
 }

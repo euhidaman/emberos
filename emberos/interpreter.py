@@ -70,6 +70,13 @@ def validate_steps(steps, offered):
                 continue
             if not validate_value(value, spec["type"]):
                 raise PolicyError("Invalid step argument type.")
+            if ("maxLength" in spec and spec["type"] == "string" and len(value) > spec["maxLength"]):
+                raise PolicyError("The step argument exceeds the offered text limit.")
+            if spec["type"] == "array":
+                item_limit = spec.get("items", {}).get("maxLength")
+                if ("maxItems" in spec and len(value) > spec["maxItems"]
+                        or item_limit is not None and any(len(item) > item_limit for item in value)):
+                    raise PolicyError("The step argument exceeds the offered list limit.")
             if "enum" in spec and value not in spec["enum"]:
                 raise PolicyError("The step argument is outside the offered values.")
             if ("min" in spec and value < spec["min"]) or ("max" in spec and value > spec["max"]):

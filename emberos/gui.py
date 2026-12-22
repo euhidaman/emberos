@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 try:
     import tkinter as tk
-    from tkinter import ttk, filedialog, scrolledtext, font as tkfont
+    from tkinter import ttk, filedialog, messagebox, scrolledtext, font as tkfont
 except ImportError:
     if __name__ == "__main__":
         sys.exit("The portable desktop requires Python 3.11 with Tk.")
@@ -22,6 +22,7 @@ from emberos.desktop_control import (CompactControl, TaskEvents, dialogue_matche
 
 import requests
 from emberos.local_access import api_base, api_get, api_post
+from emberos.memory import export_memory_pages
 
 from emberos.voice import LocalTaskClient
 from emberos.voice_client import VoiceProcess
@@ -99,6 +100,219 @@ def _save_config_value(key, value):
         pass
 
 
+class MemoryPanel:
+    """Explicit source controls in the expanded portable desktop."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.window = tk.Toplevel(owner.root)
+        self.window.title("Local memory")
+        self.window.geometry("760x580")
+        self.window.minsize(540, 420)
+        self.window.configure(bg=owner.theme["bg"])
+        self.window.bind("<Escape>", owner._on_escape)
+        self.window.bind("<KeyRelease-Escape>", owner._release_escape)
+        self.source = tk.StringVar(value="conversations")
+        self.status = tk.StringVar(value="Select a source.")
+        self.days = tk.StringVar(value="0")
+        self.query = tk.StringVar()
+        self.cursor = self.revision = None
+        self.view_generation = 0
+        self.pending = False
+        self.results = queue.SimpleQueue()
+        self.buttons = []
+
+        controls = tk.Frame(self.window, bg=owner.theme["bg"])
+        controls.pack(fill=tk.X, padx=12, pady=8)
+        tk.Label(controls, text="Source", bg=owner.theme["bg"], fg=owner.theme["text"]).grid(row=0, column=0)
+        self.picker = ttk.Combobox(controls, textvariable=self.source, state="readonly",
+                                   values=("conversations", "notes"), width=16)
+        self.picker.grid(row=0, column=1, padx=4)
+        self.picker.bind("<<ComboboxSelected>>", self._source_changed)
+        self._button(controls, "Refresh", self._refresh, 0, 2)
+        self._button(controls, "Enable consent", lambda: self._change("consent", enabled=True), 0, 3)
+        self._button(controls, "Revoke consent", lambda: self._change("consent", enabled=False), 0, 4)
+        tk.Label(controls, text="Retention days", bg=owner.theme["bg"], fg=owner.theme["text"]).grid(row=1, column=0)
+        tk.Entry(controls, textvariable=self.days, width=8).grid(row=1, column=1, sticky="w", padx=4)
+        self._button(controls, "Apply retention", self._retention, 1, 2)
+        self._button(controls, "Remove source", lambda: self._remove(self.source.get()), 1, 3)
+        self._button(controls, "Remove all", lambda: self._remove("all"), 1, 4)
+        tk.Label(self.window, textvariable=self.status, wraplength=710, justify=tk.LEFT,
+                 bg=owner.theme["bg"], fg=owner.theme["text"]).pack(fill=tk.X, padx=12, pady=6)
+        search = tk.Frame(self.window, bg=owner.theme["bg"])
+        search.pack(fill=tk.X, padx=12)
+        tk.Label(search, text="Search phrase", bg=owner.theme["bg"], fg=owner.theme["text"]).pack(side=tk.LEFT)
+        entry = tk.Entry(search, textvariable=self.query)
+        entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        entry.bind("<Return>", lambda _: self._search())
+        for label, callback in (("Search", self._search), ("Inspect", self._inspect),
+                                ("Next page", self._next), ("Export", self._export)):
+            button = self._make_button(search, label, callback)
+            button.pack(side=tk.LEFT, padx=2)
+        self.text = scrolledtext.ScrolledText(self.window, wrap=tk.WORD, bg=owner.theme["bg2"],
+                                             fg=owner.theme["text"], padx=10, pady=10, state=tk.DISABLED)
+        self.text.pack(fill=tk.BOTH, expand=True, padx=12, pady=8)
+        tk.Button(self.window, text="Close", command=self.window.destroy).pack(pady=(0, 8))
+        self._refresh()
+
+    def _make_button(self, parent, label, command):
+        theme = self.owner.theme
+        button = tk.Button(parent, text=label, command=command, bg=theme["btn_bg"],
+                           fg=theme["btn_text"], activebackground=theme["accent"])
+        self.buttons.append(button)
+        return button
+
+    def _button(self, parent, label, command, row, column):
+        self._make_button(parent, label, command).grid(row=row, column=column, padx=2, pady=3, sticky="ew")
+
+    def clear(self):
+        self.view_generation += 1
+        self.cursor = self.revision = None
+        self.text.configure(state=tk.NORMAL)
+        self.text.delete("1.0", tk.END)
+        self.text.configure(state=tk.DISABLED)
+
+    def _source_changed(self, _event):
+        self.clear()
+        self._refresh()
+
+    def _request(self, action, **fields):
+        response = api_post(self.owner.api_base + "/memory", json={"action": action, **fields}, timeout=60)
+        data = response.json()
+        if not response.ok:
+            raise ValueError(data.get("error", "The local memory control failed."))
+        return data["memory"]
+
+    def _run(self, operation, finished):
+        if self.pending:
+            return
+        self.pending = True
+        generation = self.view_generation
+        for button in self.buttons:
+            button.configure(state=tk.DISABLED)
+        self.picker.configure(state=tk.DISABLED)
+        self.status.set("Local memory request active.")
+
+        def worker():
+            try:
+                self.results.put((operation(), None))
+            except ValueError as exc:
+                self.results.put((None, str(exc)))
+            except (OSError, requests.RequestException, KeyError, TypeError):
+                self.results.put((None, "The memory control is unavailable."))
+
+        def check():
+            try:
+                data, error = self.results.get_nowait()
+            except queue.Empty:
+                self.window.after(60, check)
+                return
+            self.pending = False
+            for button in self.buttons:
+                button.configure(state=tk.NORMAL)
+            self.picker.configure(state="readonly")
+            if error:
+                self.status.set(error)
+            else:
+                finished(data, generation)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.window.after(60, check)
+
+    def _refresh(self):
+        def show(data, _generation):
+            source = next(row for row in data["sources"] if row["source"] == self.source.get())
+            consent = "enabled" if source["enabled"] else "disabled"
+            retention = f'{source["retention_days"]} days' if source["retention_days"] else "until removal"
+            availability = "" if source["search_available"] else " SQLite FTS5 unavailable."
+            cleanup = " Database cleanup pending." if source["cleanup_pending"] else ""
+            if data["legacy_cleanup_pending"]:
+                cleanup += " Legacy cleanup pending."
+            searchable = source.get("searchable_records")
+            index_status = f" {searchable} searchable." if searchable is not None else ""
+            self.days.set(str(source["retention_days"]))
+            self.status.set(f'{source["records"]} records. Consent {consent}. Retain {retention}.'
+                            f'{index_status}{availability}{cleanup} Clipboard history is off.')
+        self._run(lambda: self._request("status"), show)
+
+    def _change(self, action, **fields):
+        if self.pending:
+            return
+        source = self.source.get()
+        self.clear()
+        self._run(lambda: self._request(action, source=source, **fields), lambda *_: self._refresh())
+
+    def _retention(self):
+        try:
+            days = int(self.days.get())
+            if not 0 <= days <= 36500:
+                raise ValueError()
+        except ValueError:
+            self.status.set("Select retention from 0 to 36500 days.")
+            return
+        if messagebox.askyesno("Confirm retention", "Apply retention? Expired records and legacy memory copies can be removed.",
+                               parent=self.window):
+            self._change("retention", days=days, confirmed=True)
+
+    def _remove(self, source):
+        if self.pending:
+            return
+        if not messagebox.askyesno("Confirm memory removal",
+                                  f"Remove {source} records and shared legacy memory copies?",
+                                  parent=self.window):
+            return
+        self.clear()
+        self._run(lambda: self._request("remove", source=source, confirmed=True), lambda *_: self._refresh())
+
+    def _display(self, data, generation):
+        if generation != self.view_generation:
+            self.status.set("The source changed. Refresh the records.")
+            return
+        self.text.configure(state=tk.NORMAL)
+        self.text.delete("1.0", tk.END)
+        for record in data["records"]:
+            self.text.insert(tk.END, json.dumps(record, ensure_ascii=False, indent=2) + "\n\n")
+        self.text.configure(state=tk.DISABLED)
+        self.cursor = data.get("next")
+        self.revision = data.get("revision")
+        self.status.set(f'{len(data["records"])} records.' + (" Select Next page for more." if self.cursor else ""))
+
+    def _search(self):
+        if self.pending:
+            return
+        source, query = self.source.get(), self.query.get()
+        self.clear()
+        self._run(lambda: self._request("search", source=source, query=query, limit=20), self._display)
+
+    def _inspect(self):
+        if self.pending:
+            return
+        self.clear()
+        self._page(0, None)
+
+    def _next(self):
+        if not self.pending and self.cursor is not None:
+            self._page(self.cursor, self.revision)
+
+    def _page(self, after, revision):
+        source = self.source.get()
+        self._run(lambda: self._request("inspect", source=source, after=after, limit=20, revision=revision),
+                  self._display)
+
+    def _export(self):
+        if self.pending:
+            return
+        destination = filedialog.asksaveasfilename(parent=self.window, defaultextension=".jsonl",
+                                                   filetypes=[("JSON Lines", "*.jsonl")])
+        if not destination:
+            return
+        source = self.source.get()
+        self._run(lambda: export_memory_pages(
+            lambda after, revision: self._request("inspect", source=source, after=after, limit=50,
+                                                   revision=revision), destination),
+            lambda count, _: self.status.set(f"Exported {count} records."))
+
+
 class EmberGUI:
     """Main EmberOS GUI window."""
 
@@ -128,6 +342,7 @@ class EmberGUI:
         self.history_results = queue.SimpleQueue()
         self.history_pending = False
         self.history_window = None
+        self.memory_panel = None
         self.scope_results = queue.SimpleQueue()
         self.scope_pending = False
         self.scope_window = None
@@ -249,6 +464,7 @@ class EmberGUI:
         actions.add_command(label="Revoke desktop scope", command=self._revoke_scope)
         actions.add_command(label="Review desktop actions", command=self._review_desktop_actions)
         actions.add_command(label="History", command=self._show_history)
+        actions.add_command(label="Local memory", command=self._show_memory)
         actions.add_command(label="New conversation", command=self._new_conversation)
         actions.add_command(label="Exit", command=self._on_close)
         menu.add_cascade(label="EmberOS", menu=actions)
@@ -1269,6 +1485,13 @@ class EmberGUI:
             self.control_id = self.pending_control = None
             self._voice_command("mute")
             self._show_transcript("")
+            self.chat.configure(state=tk.NORMAL)
+            self.chat.delete("1.0", tk.END)
+            self.chat.configure(state=tk.DISABLED)
+            if self.history_window is not None and self.history_window.winfo_exists():
+                self.history_window.destroy()
+            if self.memory_panel is not None and self.memory_panel.window.winfo_exists():
+                self.memory_panel.clear()
         if task.get("busy") and task.get("request_id") == self.finished_request:
             return
         self.task_epoch, self.task_sequence = epoch, sequence
@@ -1619,7 +1842,9 @@ class EmberGUI:
                                          fg=self.theme["text"], padx=12, pady=12)
         text.pack(fill=tk.BOTH, expand=True)
         for row in data["records"]:
-            text.insert(tk.END, f'{row["timestamp"]} · {row["role"]}\n{row["content"]}\n\n')
+            location = "Saved" if row.get("persistent") is True else "Session" if row.get("persistent") is False else "History"
+            text.insert(tk.END, f'{location} · {row.get("source", "conversations")} {row.get("id", "")} · {row["timestamp"]} · '
+                                f'{row["role"]}\n{row["content"]}\n\n')
         if data.get("omitted"):
             text.insert(tk.END, "Some records exceed the display limit.\n")
         text.configure(state=tk.DISABLED)
@@ -1629,7 +1854,15 @@ class EmberGUI:
             window.destroy()
             self._on_rollback()
         tk.Button(window,text="Preview Undo",command=recover).pack(pady=4)
+        tk.Button(window,text="Local memory",command=self._show_memory).pack(pady=4)
         tk.Button(window, text="Close", command=window.destroy).pack(pady=4)
+
+    def _show_memory(self):
+        self._expand_task()
+        if self.memory_panel is not None and self.memory_panel.window.winfo_exists():
+            self.memory_panel.window.lift()
+            return
+        self.memory_panel = MemoryPanel(self)
 
     def _new_conversation(self):
         if (self.conversation_pending or self.active_request or self.service_task_busy

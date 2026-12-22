@@ -360,6 +360,138 @@ def history_cmd():
         raise click.ClickException(str(exc)) from exc
 
 
+@cli.group("memory")
+def memory_cmd():
+    """Control local conversation and note records."""
+
+
+MEMORY_SOURCE = click.Choice(["conversations", "notes"])
+
+
+def _memory_request(action, **fields):
+    try:
+        response = api_post(f"{api_base()}/memory", json={"action": action, **fields}, timeout=60)
+        data = response.json()
+        if response.status_code != 200:
+            raise click.ClickException(_display(data.get("error", "Memory control failed.")))
+        return data["memory"]
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        raise click.ClickException("The local memory control is unavailable.") from exc
+
+
+def _memory_show(action, **fields):
+    click.echo(json.dumps(_memory_request(action, **fields), ensure_ascii=True, indent=2))
+
+
+@memory_cmd.command("status")
+def memory_status():
+    """Show source consent, retention and record counts."""
+    _memory_show("status")
+
+
+@memory_cmd.command("consent")
+@click.argument("source", type=MEMORY_SOURCE)
+@click.option("--enable/--disable", default=None)
+def memory_consent(source, enable):
+    """Grant or revoke consent for one source."""
+    if enable is None:
+        raise click.UsageError("Specify --enable or --disable.")
+    _memory_show("consent", source=source, enabled=enable)
+
+
+@memory_cmd.command("retention")
+@click.argument("source", type=MEMORY_SOURCE)
+@click.argument("days", type=click.IntRange(0, 36500))
+@click.option("--yes", is_flag=True, help="Confirm removal of expired records and legacy memory copies.")
+def memory_retention(source, days, yes):
+    """Set the age limit in days. Zero keeps records until removal."""
+    if not yes:
+        raise click.UsageError("Confirm the retention change with --yes.")
+    _memory_show("retention", source=source, days=days, confirmed=True)
+
+
+@memory_cmd.command("search")
+@click.argument("source", type=MEMORY_SOURCE)
+@click.argument("query")
+@click.option("--limit", type=click.IntRange(1, 50), default=10)
+def memory_search(source, query, limit):
+    """Search a consented source for a literal text phrase."""
+    _memory_show("search", source=source, query=query, limit=limit)
+
+
+@memory_cmd.command("inspect")
+@click.argument("source", type=MEMORY_SOURCE)
+@click.option("--after", type=click.IntRange(0), default=0)
+@click.option("--limit", type=click.IntRange(1, 50), default=20)
+@click.option("--revision", type=click.IntRange(0), default=None)
+def memory_inspect(source, after, limit, revision):
+    """Inspect one page of retained records, even after consent ends."""
+    _memory_show("inspect", source=source, after=after, limit=limit, revision=revision)
+
+
+@memory_cmd.command("export")
+@click.argument("source", type=MEMORY_SOURCE)
+@click.argument("destination", type=click.Path(dir_okay=False, path_type=Path))
+def memory_export(source, destination):
+    """Export retained records to a new JSON Lines file."""
+    from emberos.memory import export_memory_pages
+    try:
+        count = export_memory_pages(
+            lambda after, revision: _memory_request("inspect", source=source, after=after,
+                                                    limit=50, revision=revision), destination)
+    except (OSError, click.ClickException, KeyError, TypeError, ValueError) as exc:
+        raise click.ClickException("Export failed. Check source status and the destination.") from exc
+    click.echo(f"Exported {count} records.")
+
+
+@memory_cmd.command("remove")
+@click.argument("source", type=click.Choice(["conversations", "notes", "all"]))
+@click.option("--yes", is_flag=True, help="Confirm removal of records and legacy memory copies.")
+def memory_remove(source, yes):
+    """Remove a source and its derived memory copies."""
+    if not yes:
+        raise click.UsageError("Confirm removal with --yes.")
+    _memory_show("remove", source=source, confirmed=True)
+
+
+@memory_cmd.command("note-preview")
+@click.argument("note_id", type=click.IntRange(1))
+@click.option("--file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def memory_note_preview(note_id, file):
+    """Read title, content and tags from a selected JSON file or standard input."""
+    try:
+        if file is None:
+            raw = click.get_text_stream("stdin").read(1024 * 1024 + 1)
+        else:
+            with file.open("rb") as reader:
+                raw = reader.read(1024 * 1024 + 1).decode("utf-8-sig")
+        if len(raw.encode("utf-8")) > 1024 * 1024:
+            raise ValueError()
+        from emberos.policy import parse_json
+        data = parse_json(raw)
+        if not isinstance(data, dict) or set(data) != {"title", "content", "tags"}:
+            raise ValueError()
+    except (OSError, ValueError) as exc:
+        raise click.UsageError("Supply a JSON object with title, content and tags.") from exc
+    _memory_show("note-preview", note_id=note_id, **data)
+
+
+@memory_cmd.command("note-apply")
+@click.argument("update_id")
+@click.option("--yes", is_flag=True, help="Confirm the exact reviewed note update.")
+def memory_note_apply(update_id, yes):
+    """Apply a current note review once."""
+    if not yes:
+        raise click.UsageError("Confirm the note update with --yes.")
+    _memory_show("note-apply", update_id=update_id, confirmed=True)
+
+
+@memory_cmd.command("note-cancel")
+def memory_note_cancel():
+    """Discard the temporary note review."""
+    _memory_show("note-cancel")
+
+
 @cli.command("snapshots")
 def snapshots_cmd():
     """Show local recovery records."""
@@ -771,16 +903,14 @@ def _repl_loop():
 
     try:
         from prompt_toolkit import PromptSession
-        from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.history import DummyHistory
         from prompt_toolkit.styles import Style as PTStyle
     except ImportError:
         console.print("Line editing is unavailable. Basic input is active.")
         read_input = input
     else:
-        history_file = ROOT_DIR / "data" / "cli_history"
-        history_file.parent.mkdir(parents=True, exist_ok=True)
         session = PromptSession(
-            history=FileHistory(str(history_file)),
+            history=DummyHistory(),
             style=PTStyle.from_dict({"prompt": f"{EMBER_SKY} bold"}),
         )
         read_input = session.prompt

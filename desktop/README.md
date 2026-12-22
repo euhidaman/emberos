@@ -14,6 +14,17 @@ Select Details for the main panel. Review the exact preview there. The compact c
 
 Select History for recent results and exceptions. Select Undo for recovery. Select New conversation when the service is idle to start a separate local context.
 
+## Local memory
+
+1. Select History in the expanded desktop.
+2. Select Local memory.
+3. Select Conversations or Notes.
+4. Select Enable consent to permit storage for the selected source.
+
+The panel shows the number of retained and searchable records. Use Search or Inspect to view source references and text. Select Export to create a new JSON Lines file. Use Apply retention or Remove source to control retained data. Confirm removal before the service changes data.
+
+The panel requires an idle service. Consent, retention, and removal start a new conversation and clear prior views. Use the [note review commands](../USER_GUIDE.md#replace-a-note) to replace a saved note with an exact review. See the [privacy controls](../USER_GUIDE.md#local-records-and-privacy) for legacy cleanup and source limits.
+
 ## Share a window
 
 EmberOS can read the native accessibility controls of one window that you share. It requires a separate approval for each observation. The window list contains app names, process IDs, roles, and bounds. Window titles and document text stay private.

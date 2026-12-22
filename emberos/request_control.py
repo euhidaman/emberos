@@ -239,6 +239,18 @@ class AgentServer(ThreadingHTTPServer):
             self.task_changed()
             return {"generation": self._generation, "session_id": self.agent.session_id}
 
+    def reset_memory_context(self, job):
+        """Publish a fresh conversation after an exclusive memory control."""
+        with self._state:
+            if self._active is not job or self._dialogue is not None:
+                raise RuntimeError("The memory control expired.")
+            self.agent.conv_store.clear_volatile()
+            self.agent.new_conversation()
+            self.approval_id = None
+            self._revision = None
+            self._conversation_generation += 1
+            self.task_changed()
+
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -256,11 +268,12 @@ class AgentServer(ThreadingHTTPServer):
         return conn, addr
 
     def start_job(self, ident=None, *, interruptible=True, expected_generation=None, preview=None,
-                  revision=None):
+                  revision=None, require_no_preview=False):
         with self._state:
             ident = ident or uuid4().hex
             if (self._closing or self._active is not None or self._dialogue is not None
-                    or ident in self._used_ids):
+                    or ident in self._used_ids
+                    or require_no_preview and self.agent.pending_confirmation is not None):
                 return None
             if expected_generation is not None and expected_generation != self._generation:
                 return None

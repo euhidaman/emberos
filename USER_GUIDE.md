@@ -76,14 +76,81 @@ The default backup limit is 1 GiB of file data and 4,096 records. Set `snapshot_
 | Location | Contents |
 | --- | --- |
 | `config/` | Local configuration |
-| `data/ember.db` | Conversation records, notes, and tasks |
-| `data/cli_history` | Interactive CLI history |
+| `data/ember.db` | Conversation records, notes, tasks, consent, and search indexes |
+| `data/cli_history` | Legacy CLI history |
+| `data/vectors/` | Legacy vector index |
 | `data/backups/` | Recovery journal |
 | `data/model-runtimes/` | Native runtime approvals and private launch copies |
 | `logs/` | Local diagnostic records |
 | `models/packs/` | Verified model packs |
 
-The service stores text history locally. Voice transcripts and their dialogue records use bounded session memory. Raw speech stays in memory. Text you enter manually follows the text history rules.
+Consent is off by default for text conversations and saved notes. Select History, then Local memory in the desktop. Use the same source controls on Windows, macOS, and Linux. The CLI also provides all memory controls.
+
+```sh
+python -B -m emberos.cli memory status
+python -B -m emberos.cli memory consent conversations --enable
+python -B -m emberos.cli memory consent notes --enable
+```
+
+Text conversation consent permits the service to save future text records. Voice, tool results, documents, and dialogue with private task data use bounded session memory. A session with a detected secret also stays in RAM. The service retains at most 24 volatile records, with a 1 MiB limit per record.
+
+The privacy filter checks for recognizable credentials, private keys, email addresses, payment card numbers, and some labeled identifiers. It cannot identify every sensitive record. The CLI uses no persistent input history. Clipboard history stays off. The service needs no model for the memory controls.
+
+Each note save and replacement requires a separate review. With consent, the local model can propose `note_save`, `note_query`, `note_update`, or `conversation_search`. The authenticated CLI can also request these typed operations. The service checks the source again before an effect.
+
+### Search and inspection
+
+Search uses literal phrase matches in SQLite FTS5. The search returns the source, record ID, date, and session ID or note title. SQLite tokenizes the phrase. Use a query of at most 1,024 bytes and a result limit from 1 to 50.
+
+```sh
+python -B -m emberos.cli memory search notes EmberOS
+python -B -m emberos.cli memory inspect conversations
+python -B -m emberos.cli memory export notes notes.jsonl
+```
+
+Inspect retained records when the service is idle. Finish or cancel an open review before search, inspection, or export. Legacy records remain available for inspection after an upgrade. Consent enables the index for eligible records. Large records and records with detected secrets stay outside the index.
+
+Use the `next` and `revision` values from an inspection page for the next page. Supply them with `--after` and `--revision`. Export reads one source revision and creates a new JSON Lines file. If the source changes, export fails and removes the incomplete file. Select a private export location outside the code repository.
+
+The persistent record limit is 128 KiB. Most inspection pages have a 512 KiB limit. A page can contain one legacy record of up to 16 MiB. Use the local SQLite database for a larger legacy record. Install a Python build with SQLite FTS5 if search is unavailable. Manual controls and session memory remain available. Optional embeddings and automatic suggestions are disabled.
+
+### Retention and removal
+
+Set the retention period in days. Zero retains records until removal or the configured record limit. The default limits are 10,000 conversation records and 10,000 saved notes. Legacy notes above the limit remain available until removal. The service uses UTC record dates. A replacement note gets a new date. The service applies the age limit at startup and when a source is in use.
+
+```sh
+python -B -m emberos.cli memory retention conversations 30 --yes
+python -B -m emberos.cli memory consent conversations --disable
+python -B -m emberos.cli memory remove notes --yes
+python -B -m emberos.cli memory remove all --yes
+```
+
+Revocation removes the search index and ends new persistence for the source. Inspection and export remain available. Consent, retention, and removal start a new conversation and invalidate earlier reviews. Positive retention and removal also clear shared legacy memory copies because their source records can overlap.
+
+Removal deletes the selected source records and their search indexes. It clears session memory, pending note reviews, and the desktop history view. Use `remove all` to remove mixed records from both sources. The service clears unused SQLite pages and the WAL. It also removes recognized legacy vector files and clears legacy CLI history and app logs.
+
+Recovery records, explicit tasks, and user export files have their own lifetimes. Physical media erasure and OS backup removal require the user's storage controls. An unrecognized legacy vector directory remains pending until the user reviews the path. Run `memory status` to retry pending cleanup. An external SQLite reader can also delay cleanup. Close the reader and check status again.
+
+### Replace a note
+
+1. Inspect saved notes and identify the note ID.
+2. Prepare a JSON file with text strings for `title` and `content`, and an array of text strings for `tags`.
+3. Replace NOTE_ID in the command with the exact note ID.
+4. Run the preview command.
+
+```sh
+python -B -m emberos.cli memory note-preview NOTE_ID --file replacement.json
+```
+
+5. Inspect the current note and the proposed replacement.
+6. Replace UPDATE_ID with the exact ID from the preview.
+7. Confirm the replacement.
+
+```sh
+python -B -m emberos.cli memory note-apply UPDATE_ID --yes
+```
+
+Use `memory note-cancel` to discard the preview. The service keeps one preview in RAM for up to 300 seconds. The service compares the note and source revision in one SQLite transaction before replacement. A concurrent change requires a new review.
 
 Run `python -B -m emberos.cli history` for recent records in the current conversation. Select History in the desktop for recent records across conversations. Run `python -B -m emberos.cli config` for loaded configuration values.
 

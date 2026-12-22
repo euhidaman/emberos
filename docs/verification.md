@@ -17,6 +17,8 @@ Use the Python environment from the [quick start](../README.md#quick-start). In 
 | Installed application discovery and launch | Unverified | Unverified | Headless unavailable path only |
 | Shared task control and preview cancellation | Native test pending | Native test pending | Real loopback checks passed |
 | File recovery | Native test pending | Native test pending | Real file effects, process exits, and exact job recovery passed |
+| Memory consent, FTS5, retention, export, and removal | Shared source checks. Native SQLite and CLI tests pending. | Shared source checks. Native SQLite and CLI tests pending. | Real SQLite and authenticated API and CLI checks passed. |
+| Local memory panel | WPF source check. Native test pending. | Tk source check. Native test pending. | Tk source check. Native test pending. |
 | Voice process and absent packs | Native test pending | Native test pending | Actual Python process and CLI checks passed |
 | Desktop voice controls | XAML resource check passed. WPF runtime unverified. | Tk runtime unverified | Tk runtime unverified |
 | CPU capture, output, and rate conversion | Unverified | Unverified | Unverified |
@@ -38,6 +40,57 @@ The Linux integration tests use actual loopback services and copies of project f
 The host reported CPU test 3178897 with Needle 3 and Cactus 4.2.2. It used 47 live capabilities, two CPU threads, and a 768 MiB child limit. The model selected uptime for a request about recent CPU load. No actions ran. The context check blocked a follow-up. Current model comprehension remains unverified.
 
 The registry offers native observation only after an authenticated manual grant. Native execution currently supports enabled two-state checkboxes. The service requires clear placement and an exact approval for each action. Focus, screen capture, clipboard access, and general input injection remain unavailable. Windows, macOS, and Wayland require native tests of permissions and placement.
+
+## Phase 10 local memory checks
+
+Run the following checks in a disposable copy of the project. Keep the runtime directory, database, export files, and journal in private temporary directories.
+
+```sh
+python -B -m unittest discover -s tests -p test_memory.py -v
+python -B -m unittest discover -s tests -v
+```
+
+Use two allowed CPU cores and a 4 GiB per-process address-space limit for the Linux run. Check FTS5 availability on each OS. Open History and Local memory in each native client. Test source consent, inspection, literal phrase search, export, retention, removal, and the source change event. Check keyboard access and double Escape. Apply an exact note review. Change its source before a second approval and verify denial.
+
+The shared tests use real SQLite connections, authenticated loopback requests, a real CLI subprocess, and project documents. The cleanup test holds an actual SQLite reader across removal. It reopens the database after the reader closes and verifies page cleanup. Legacy path denial uses an actual copied README. The tests preserve the task table and regression checks for file recovery.
+
+### Phase 10 observed results
+
+The measured service used Python 3.11.4, SQLite 3.42.0 with FTS5, and glibc 2.37. The Linux kernel was `5.14.0-741.37.1.el9_9.0.1.x86_64`. The CPU was an AMD EPYC 9655 x86-64. Linux reported `MemTotal` of 791,944,772 kB.
+
+The service used allowed CPUs 0 and 1 and a 4,294,967,296-byte address-space limit. The run used hash seed 17 and UTC. The address-space limit is a per-process limit. A minimum physical RAM requirement remains unverified.
+
+The test saved four approved notes from `README.md`, `desktop/README.md`, `docs/offline-models.md`, and `config/default.json`. Their text used 39,471 bytes in total. The service also accepted a text request from the README and reported unavailable inference. The test used no model or microphone.
+
+| Actual measurement | Result |
+| --- | ---: |
+| Startup to authenticated status | 248.28 ms |
+| Initial resident memory | 39,540 KiB |
+| Initial idle interval | 1,000.41 ms |
+| Initial idle CPU | 0 ticks at 100 ticks/s |
+| Approved note saves, in resource order | 12.51, 18.79, 33.71, 6.00 ms |
+| Note phrase search, 4 results | 9.11 ms |
+| Inspection, 4 records | 1.37 ms |
+| CLI export, 40,766 bytes | 216.38 ms |
+| Note replacement preview | 4.51 ms |
+| Approved note replacement | 16.75 ms |
+| Conversation phrase search, 1 result | 1.63 ms |
+| Peak service resident memory | 40,972 KiB |
+| Tracked installation copy | 1,616,378 bytes |
+| Empty SQLite files with sidecars | 90,456 bytes |
+| SQLite files with records and indexes | 340,624 bytes |
+| Removal of 2 conversation records and 4 notes | 5.07 ms |
+| SQLite files after removal | 77,904 bytes |
+| Final idle interval | 1,000.36 ms |
+| Final idle CPU | 0 ticks at 100 ticks/s |
+| Child processes at each of 3 observations | 0 |
+| Model runtime at startup and end | Stopped |
+
+The CLI export measurement includes interpreter startup and local listener proof. The installation copy excludes installed dependencies and model packs. The SQLite size includes the database, WAL, and shared memory files. Removal left both sources disabled with zero records and no pending cleanup.
+
+Both final regression runs passed all 262 tests. The focused memory run passed all 18 tests. The first complete run used hash seed 17 and UTC. The alternate run used hash seed 29, America/Toronto, reverse test order, and a 0.5 ms thread interval. All 70 Python syntax checks, seven XML syntax checks, and two documentation tests passed.
+
+The host has no Tk, WPF compiler, Chroma, or optional line editor. The native memory panels, native Windows and macOS SQLite behavior, Wayland, ARM64, and positive legacy Chroma removal remain unverified. Local inference and speech remain unverified here. The legacy file removal test uses project text and a real rotating log handler. The 85,072-byte legacy note export passed. Recovery from an unavailable FTS5 library remains a source check.
 
 ## Phase 09 native execution checks
 
