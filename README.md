@@ -1,13 +1,8 @@
 # EmberOS
 
-<p align="left">
-  <img src="https://img.shields.io/badge/AI-Local%20First-4caf50?style=flat-square" alt="Local AI">
-  <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License: MIT">
-</p>
+**A Local AI Agentic Layer for your Operating System**
 
-**A Local Agentic Intelligence Layer for your Operating System**
-
-EmberOS is a local-first desktop assistant for Windows, macOS, and Linux. The current branch extends the Windows prototype. The assistant uses local models and deterministic tools for file tasks, system queries, and desktop actions. See the capability table in the desktop guide for verified features and gaps.
+EmberOS is a desktop assistant for Windows, macOS, and Linux. It uses local models to propose actions from the tools available on your computer. The [desktop guide](desktop/README.md) lists the features and test results for each platform.
 
 ## Platform targets
 
@@ -21,7 +16,7 @@ The service starts with no model process. Each text or speech request requires a
 
 CPU execution is the default. The default limit is two inference threads, a context of 4,096 tokens, and 512 output tokens. The model process has a 3,072 MiB memory limit and a 120-second request limit. The service checks available memory before it starts a model.
 
-The publisher catalog supports SmolLM2 360M, Qwen3 0.6B, Bonsai 1.7B, Bonsai 2 2B, BitNet, and Needle 3 data. Each model needs a separately approved native runtime. Needle 3 uses the pinned Cactus 4.2.2 CPU library for one-action proposals. Each proposal requires exact user approval. A local text model supplies answers, documents, and conversation context. Live inference in the current tree remains unverified.
+The publisher catalog supports SmolLM2 360M, Qwen3 0.6B, Bonsai 1.7B, Bonsai 2 2B, BitNet, and Needle 3 data. Each model needs a separately approved native runtime. Needle 3 uses the pinned Cactus 4.2.2 CPU library for one-action proposals. Each proposal requires exact user approval. A local text model supplies answers, documents, and conversation context. A Linux CPU test exposed errors in tool selection. Review each proposed action and its arguments before you approve it.
 
 Use local Python wheels and model files for offline setup on each OS. Windows setup also accepts local BitNet data and a separately approved runtime release. See the [offline model pack instructions](desktop/README.md#offline-model-packs).
 
