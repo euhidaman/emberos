@@ -20,6 +20,8 @@ from emberos.platform_runtime import rename_no_replace
 BACKUP_DIR = ROOT_DIR / "data" / "backups"
 DEFAULT_MAX_BYTES = 1024 * 1024 * 1024
 MAX_RECORDS = 4096
+MAX_DESKTOP_RECORDS = 128
+MAX_DESKTOP_JOURNAL_BYTES = 1024 * 1024
 _LOCK = threading.RLock()
 _TERMINAL = {"aborted", "undone"}
 
@@ -143,7 +145,7 @@ def _sync_file(path):
             os.fsync(stream.fileno())
 
 
-def _save(folder, meta):
+def _save(folder, meta, filename="meta.json"):
     fd, name = tempfile.mkstemp(prefix="meta-", suffix=".tmp", dir=folder)
     tmp = Path(name)
     try:
@@ -151,7 +153,7 @@ def _save(folder, meta):
             json.dump(meta, stream)
             stream.flush()
             os.fsync(stream.fileno())
-        tmp.replace(folder / "meta.json")
+        tmp.replace(folder / filename)
         _sync_dir(folder)
     finally:
         if not _absent(tmp):
@@ -233,6 +235,136 @@ class SnapshotManager:
 
     def _save(self, meta):
         _save(self._folder(meta["id"]), meta)
+
+    def _read_desktop_journal(self, filename, default):
+        path = self.root / filename
+        if _absent(path):
+            return default
+        local_path(str(path))
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_DESKTOP_JOURNAL_BYTES:
+            raise ValueError("The desktop action journal is unavailable or exceeds its size limit.")
+        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            if _stat_version(os.fstat(stream.fileno())) != _stat_version(info):
+                raise ValueError("The desktop action journal changed.")
+            raw = stream.read(MAX_DESKTOP_JOURNAL_BYTES + 1)
+            if (_stat_version(os.fstat(stream.fileno())) != _stat_version(info)
+                    or len(raw) != info.st_size):
+                raise ValueError("The desktop action journal changed.")
+        return json.loads(raw)
+
+    def _desktop_records(self):
+        records = self._read_desktop_journal("desktop-actions.json", [])
+        if (not isinstance(records, list) or len(records) > MAX_DESKTOP_RECORDS
+                or any(not isinstance(record, dict)
+                       or not isinstance(record.get("id"), str)
+                       or record.get("state") not in ("prepared", "committed", "aborted", "uncertain", "reviewed")
+                       for record in records)
+                or len({record["id"] for record in records}) != len(records)):
+            raise ValueError("The desktop action journal is invalid.")
+        missing = object()
+        active = self._read_desktop_journal("desktop-active.json", missing)
+        if active is not missing:
+            if (not isinstance(active, dict) or not isinstance(active.get("id"), str)
+                    or active.get("state") != "prepared"):
+                raise ValueError("The prepared desktop action record is invalid.")
+            # A durable intent survives even a partial write of the result
+            # journal. It takes precedence until that result is durable.
+            previous = next((record for record in records if record["id"] == active["id"]), None)
+            if previous is not None:
+                # Preserve evidence that reached the result journal before
+                # the process lost the ability to clear its durable intent.
+                for key in ("after", "detail"):
+                    if key in previous:
+                        active[key] = previous[key]
+            records = [record for record in records if record["id"] != active["id"]]
+            records = records[-(MAX_DESKTOP_RECORDS - 1):] + [active]
+        return records
+
+    def _clear_desktop_active(self):
+        path = self.root / "desktop-active.json"
+        if not _absent(path):
+            path.unlink()
+            try:
+                _sync_dir(self.root)
+            except OSError:
+                # The result journal is already durable. If the intent
+                # reappears after a crash, require manual review again.
+                pass
+
+    def _save_desktop_records(self, records):
+        if len(json.dumps(records, ensure_ascii=True).encode("ascii")) > MAX_DESKTOP_JOURNAL_BYTES:
+            raise ValueError("The desktop action journal exceeds its size limit.")
+        _save(self.root, records, "desktop-actions.json")
+
+    def desktop_action_blocked(self):
+        return any(record["state"] in ("prepared", "uncertain") for record in self._desktop_records())
+
+    def desktop_action_history(self):
+        with self._transaction():
+            records = self._desktop_records()
+            # An acquired journal lock proves no other journal operation is
+            # active. A prepared record can therefore only be uncertain.
+            changed = False
+            for record in records:
+                if record["state"] == "prepared":
+                    record["state"] = "uncertain"
+                    record.setdefault("detail", "The action process ended before it cleared its prepared record.")
+                    changed = True
+            if changed:
+                self._save_desktop_records(records)
+                self._clear_desktop_active()
+            return list(reversed(records))
+
+    def review_desktop_action(self, ident):
+        """Record an explicit manual review. Never infer the result or retry."""
+        with self._transaction():
+            records = self._desktop_records()
+            matches = [record for record in records if record["id"] == ident
+                       and record["state"] in ("prepared", "uncertain")]
+            if len(matches) != 1:
+                raise ValueError("The uncertain desktop action is unavailable.")
+            record = matches[0]
+            record["state"] = "reviewed"
+            record["reviewed_at"] = datetime.now(timezone.utc).isoformat()
+            self._save_desktop_records(records)
+            self._clear_desktop_active()
+            return record
+
+    def run_desktop_action(self, evidence, checked, job_id, authorization, dispatch):
+        """Persist the attempt before the native call. Never retry the call."""
+        with self._transaction():
+            records = self._desktop_records()
+            if any(record["state"] in ("prepared", "uncertain") for record in records):
+                raise ValueError("Review the uncertain desktop action before a new desktop action.")
+            records = records[-(MAX_DESKTOP_RECORDS - 1):]
+            record = {"id": self.new_job(), "job_id": job_id,
+                      "operation": "set_desktop_checkbox", "state": "prepared",
+                      "timestamp": datetime.now(timezone.utc).isoformat(),
+                      "before": evidence, "checked": checked, "authorization": authorization}
+            records.append(record)
+            _save(self.root, record, "desktop-active.json")
+            try:
+                result = dispatch()
+                record["state"] = result["state"]
+                if record["state"] == "committed":
+                    record["after"] = result
+                else:
+                    record["detail"] = result["detail"]
+            except Exception:
+                record["state"] = "uncertain"
+                record["detail"] = "The native action ended without a verified result."
+            try:
+                self._save_desktop_records(records)
+                self._clear_desktop_active()
+            except (OSError, ValueError):
+                # A prepared record remains on disk. Fail closed on the next
+                # action even if the native provider reported success.
+                record["state"] = "uncertain"
+                record["detail"] = "The action result could not be saved. Review the desktop action."
+            return record
 
     def _stage(self, meta):
         return Path(meta["original_path"]).parent / (".emberos-" + meta["id"])

@@ -133,6 +133,52 @@ In PowerShell, use the environment variable with `$env:EMBER_WINDOW_ID`. The Win
 
 Use the [desktop guide](desktop/README.md#share-a-window) for native permissions and scope selection. Use the [OCR guide](docs/offline-models.md#cpu-ocr-packs) for an explicitly selected image crop. Revoke the grant with the manual control. Stop and Pause revoke an active task's grant. Discard preview and New conversation also revoke it.
 
+### Desktop checkbox actions
+
+An approved observation can make the typed operation `set_desktop_checkbox` available. Use the observation ID and the control ID of an enabled checkbox. Use a fresh observation for each action.
+
+1. Set `EMBER_OBSERVATION_ID` and `EMBER_CONTROL_ID` to the IDs from the approved observation.
+2. Request the necessary boolean state with the typed operation.
+
+```sh
+python -B -m emberos.cli operation set_desktop_checkbox "{\"observation_id\":\"$EMBER_OBSERVATION_ID\",\"control_id\":\"$EMBER_CONTROL_ID\",\"checked\":true}"
+```
+
+In PowerShell, use the environment variables for the same IDs.
+
+```powershell
+$arguments = @{observation_id=$env:EMBER_OBSERVATION_ID; control_id=$env:EMBER_CONTROL_ID; checked=$true} | ConvertTo-Json -Compress
+python -B -m emberos.cli operation set_desktop_checkbox $arguments
+```
+
+3. Review the exact control and requested state.
+4. Approve the operation with the approval command.
+5. Check the result in the application.
+
+You can also request the change in ordinary language with a verified local model. Use Stop when necessary. The service permits one native effect for each approval.
+
+### Review an uncertain desktop action
+
+1. Open Desktop actions in WPF or Review desktop actions in the portable client.
+2. Select the uncertain record.
+3. Check the actual state in the application.
+4. Confirm the manual review.
+5. Share the window again.
+
+The CLI provides the same controls.
+
+```sh
+python -B -m emberos.cli desktop-scope actions
+```
+
+Set `EMBER_RECORD_ID` to the exact uncertain record ID after you check the result.
+
+```sh
+python -B -m emberos.cli desktop-scope review_action "$EMBER_RECORD_ID" --reviewed
+```
+
+Use `$env:EMBER_RECORD_ID` in PowerShell. A manual review records your confirmation. It does not repeat the effect. The service requires a new observation and approval before another native action.
+
 ## Troubleshooting
 
 Use the normal OS permission prompts. A missing native adapter makes its capability unavailable. The service performs no passive desktop or clipboard observation at startup. See the [capability table](docs/verification.md#evidence-and-gaps).

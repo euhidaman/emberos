@@ -53,6 +53,7 @@
           <Button Name="OpenHistory" Content="History"/>
           <Button Name="ShareWindow" Content="Share window…"/>
           <Button Name="RevokeScope" Content="Revoke scope"/>
+          <Button Name="ReviewDesktopActions" Content="Desktop actions"/>
           <Button Name="ReviewPreview" Content="Review preview" IsEnabled="False"/>
           <Button Name="NewConversation" Content="New conversation"/>
           <Button Name="OpenCompact" Content="Task control" ToolTip="Press F6 to open the compact control."/>

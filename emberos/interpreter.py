@@ -70,6 +70,8 @@ def validate_steps(steps, offered):
                 continue
             if not validate_value(value, spec["type"]):
                 raise PolicyError("Invalid step argument type.")
+            if "enum" in spec and value not in spec["enum"]:
+                raise PolicyError("The step argument is outside the offered values.")
             if ("min" in spec and value < spec["min"]) or ("max" in spec and value > spec["max"]):
                 raise PolicyError("Invalid step argument value.")
         seen[ident] = offered[name]

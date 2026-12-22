@@ -1,4 +1,4 @@
-"""Optional native accessibility readers. No input or screen capture APIs."""
+"""Optional native accessibility readers and exact checkbox operations."""
 from dataclasses import dataclass
 import math
 import os
@@ -44,7 +44,13 @@ def _ember_process(executable, arguments):
             or path.is_relative_to(ROOT_DIR / "desktop")
             or path.is_relative_to(ROOT_DIR / "emberos")):
         return True
-    for arg in arguments[:8]:
+    if _interpreter(executable):
+        if (sum(len(arg) + 1 for arg in arguments) > 8193
+                or not any(arg and not arg.startswith("-") for arg in arguments[1:])):
+            # A transient, interactive or oversized invocation has no
+            # verifiable app entry point.
+            return True
+    for arg in arguments:
         value = arg.replace("\\", "/").casefold()
         if value in ("-c", "-"):
             # A dynamic interpreter program has no verifiable app entry point.
@@ -70,6 +76,7 @@ def process_identity(pid):
                 return None
             executable = os.readlink(proc / "exe")
             arguments = []
+            command = None
             if _interpreter(executable):
                 with (proc / "cmdline").open("rb") as stream:
                     command = stream.read(8193)
@@ -83,6 +90,10 @@ def process_identity(pid):
                     or executable != os.readlink(proc / "exe")
                     or (info.st_dev, info.st_ino) != (after_info.st_dev, after_info.st_ino)):
                 return None
+            if command is not None:
+                with (proc / "cmdline").open("rb") as stream:
+                    if stream.read(8193) != command:
+                        return None
             start = before[19]  # Native clock ticks since boot.
         else:
             import psutil
@@ -93,7 +104,13 @@ def process_identity(pid):
             executable = process.exe()
             arguments = process.cmdline() if _interpreter(executable) else []
             info = Path(executable).stat()
-            if not process.is_running() or (_interpreter(executable) and not arguments):
+            fresh = psutil.Process(pid)
+            if (not process.is_running() or str(fresh.create_time()) != start
+                    or fresh.exe() != executable or fresh.username() != process.username()
+                    or (_interpreter(executable) and (not arguments or fresh.cmdline() != arguments))):
+                return None
+            after_info = Path(executable).stat()
+            if (info.st_dev, info.st_ino) != (after_info.st_dev, after_info.st_ino):
                 return None
         if not Path(executable).is_absolute() or _ember_process(executable, arguments):
             return None
@@ -250,6 +267,37 @@ class LinuxAccessibility:
                     bounds = rectangle(rect.x, rect.y, rect.width, rect.height)
         label = public_label(node.get_name()) if labels and visible and not protected and kind in LABEL_ROLES else ""
         return ElementState(node.get_process_id(), kind, bounds, enabled, visible, protected, label)
+
+    def _checkbox_action(self, node):
+        A = self.api
+        node.clear_cache()
+        states = node.get_state_set()
+        if (node.get_role() != A.Role.CHECK_BOX or states is None
+                or states.contains(A.StateType.INDETERMINATE)
+                or not states.contains(A.StateType.ENABLED)
+                or not states.contains(A.StateType.SENSITIVE)):
+            return None
+        action = node.get_action_iface()
+        if action is None or not 1 <= action.get_n_actions() <= 16:
+            return None
+        # AT-SPI action names are native API identifiers. Accept a single
+        # checkbox toggle/click implemented by the actual provider.
+        matches = [index for index in range(action.get_n_actions())
+                   if action.get_action_name(index) in ("toggle", "click")]
+        if len(matches) != 1:
+            return None
+        return action, matches[0], states.contains(A.StateType.CHECKED)
+
+    def checkbox_state(self, node):
+        action = self._checkbox_action(node)
+        return bool(action[2]) if action is not None else None
+
+    def toggle_checkbox(self, node, before, admit):
+        action = self._checkbox_action(node)
+        if action is None or bool(action[2]) != before or not admit():
+            raise ObservationError("The checkbox or input state changed.")
+        if not action[0].do_action(action[1]):
+            raise ObservationError("The AT-SPI provider did not confirm the action request.")
 
     def placement(self, window, state):
         if self.wayland:
@@ -497,6 +545,28 @@ class WindowsAccessibility:
         return ElementState(int(node.CurrentProcessId), role, bounds, bool(node.CurrentIsEnabled),
                             visible, protected, label)
 
+    def _checkbox_pattern(self, node):
+        if (node.CurrentControlType != self.api.UIA_CheckBoxControlTypeId
+                or not node.CurrentIsEnabled or node.CurrentIsPassword
+                or node.GetCurrentPropertyValue(self.api.UIA_IsTogglePatternAvailablePropertyId) != True):
+            return None
+        pattern = node.GetCurrentPattern(self.api.UIA_TogglePatternId)
+        if not pattern:
+            return None
+        pattern = pattern.QueryInterface(self.api.IUIAutomationTogglePattern)
+        state = int(pattern.CurrentToggleState)
+        return (pattern, bool(state)) if state in (0, 1) else None
+
+    def checkbox_state(self, node):
+        pattern = self._checkbox_pattern(node)
+        return pattern[1] if pattern is not None else None
+
+    def toggle_checkbox(self, node, before, admit):
+        pattern = self._checkbox_pattern(node)
+        if pattern is None or pattern[1] != before or not admit():
+            raise ObservationError("The checkbox or input state changed.")
+        pattern[0].Toggle()
+
     def placement(self, window, state):
         if not self.dpi_aware:
             return "unverified"
@@ -610,6 +680,24 @@ class MacAccessibility:
         # AXEnabled is optional. Preserve unknown state as null.
         return ElementState(int(pid), kind, bounds, bool(enabled) if enabled is not None else None,
                             visible, protected, label)
+
+    def checkbox_state(self, node):
+        Q = self.api
+        if (self.attr(node, "AXRole") != "AXCheckBox"
+                or self.attr(node, "AXEnabled", optional=True) != True):
+            return None
+        error, actions = Q.AXUIElementCopyActionNames(node, None)
+        if error != Q.kAXErrorSuccess or "AXPress" not in (actions or ()):
+            return None
+        value = self.attr(node, "AXValue", optional=True)
+        return bool(value) if value in (0, 1) else None
+
+    def toggle_checkbox(self, node, before, admit):
+        self.permission()
+        if self.checkbox_state(node) is not before or not admit():
+            raise ObservationError("The checkbox or input state changed.")
+        if self.api.AXUIElementPerformAction(node, "AXPress") != self.api.kAXErrorSuccess:
+            raise ObservationError("The macOS provider did not confirm the action request.")
 
     def placement(self, window, state):
         Q = self.api

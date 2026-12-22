@@ -40,11 +40,27 @@ Use the local native packages for your OS. The native observer loads its optiona
 
 Install the packages from local media for your Python version and CPU architecture. Use an interactive Windows session. On macOS, allow Accessibility access for the local Python process in System Settings. The native permission prompt can appear when you request the window list. macOS placement clearance requires an existing screen permission grant.
 
-On Linux, use the native AT-SPI service. X11 uses the local X11 library and the native window stack for overlap checks. Wayland supplies window-relative accessibility bounds when the application supports them. Global placement remains unverified on Wayland. Use the normal compositor permission controls.
+On Linux, use the native AT-SPI service. X11 uses the local X11 library and the native window stack for overlap checks. Desktop actions also require the local XInput 2.2 library and notifications. Wayland supplies window-relative accessibility bounds when the application supports them. Global placement remains unverified on Wayland. Use the normal compositor permission controls.
 
-EmberOS excludes its own windows and rejects a shared window if the traversal finds a protected field. It reads selected control labels and state. It omits control values, text ranges, and window captions. Its read-only observer performs no desktop input or screen capture. Each request has an 8-second native limit and a 384 MiB resident-memory limit. The traversal has limits of 256 nodes, 24 levels, and 32 returned controls. Treat an omitted control as unknown.
+On macOS, desktop actions also require permission for Input Monitoring and screen placement. Use System Settings to grant these permissions to the authorized local Python process. Check the observation result if a permission is unavailable.
+
+EmberOS excludes its own windows and rejects a shared window if the traversal finds a protected field. It reads selected control labels and state. It omits text values, text ranges, and window captions. An observation operates on accessibility metadata. Supported checkboxes also supply their boolean state. Each request has an 8-second native limit and a 384 MiB resident-memory limit. The traversal has limits of 256 nodes, 24 levels, and 32 returned controls. Treat an omitted control as unknown.
 
 Use the [offline OCR guide](../docs/offline-models.md#cpu-ocr-packs) for text in an explicitly shared image crop. A verified OCR release is necessary. Optional vision remains unavailable until a verified compatible pack exists.
+
+## Execute a desktop action
+
+The native execution capability supports enabled two-state checkboxes. The service offers the action after a complete observation with verified placement and native input support. It requires a separate approval for the exact control, current state, and requested state.
+
+1. Move EmberOS controls clear of the shared window.
+2. Request a fresh observation.
+3. Request the checkbox change through the local model or the typed CLI.
+4. Review the exact control and requested state.
+5. Approve the action.
+
+Stop, Pause, speech onset, and native input can interrupt the action. The service records an uncertain result if it cannot verify the effect. The native adapter performs one action at most. A new action requires a new observation and approval.
+
+Select Desktop actions in WPF or Review desktop actions in the portable client to view the local records. Check the actual application state before you select the confirmation box for an uncertain result. The manual review clears the block on desktop effects. Share the window again. File Undo cannot recover a native application effect.
 
 ## Windows shortcuts
 

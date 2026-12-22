@@ -401,7 +401,9 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self.server.revoke_desktop_scope()
             self._send_json(200, {"status": "revoked"})
             return
-        if not (action == "list" and set(data) == {"action"}
+        if not (action in ("list", "actions") and set(data) == {"action"}
+                or action == "review_action" and set(data) == {"action", "record_id", "reviewed"}
+                and isinstance(data["record_id"], str) and data["reviewed"] is True
                 or action == "grant" and set(data) == {"action", "window_id", "non_private"}
                 and data.get("non_private") is True and isinstance(data["window_id"], str)
                 or action == "crop" and set(data) == {"action", "path", "bounds", "non_private"}
@@ -417,10 +419,15 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                     result = desktop.list_windows()
                 elif action == "grant":
                     result = desktop.grant(data["window_id"])
+                elif action == "actions":
+                    result = {"records": self.agent.snapshot_mgr.desktop_action_history()}
+                elif action == "review_action":
+                    desktop.invalidate()
+                    result = self.agent.snapshot_mgr.review_desktop_action(data["record_id"])
                 else:
                     result = desktop.share_crop(data["path"], data["bounds"])
                 return 200, {"scope": result}
-            except (PolicyError, ModelError) as exc:
+            except (PolicyError, ModelError, ValueError) as exc:
                 return 409, {"error": str(exc)}
             except (OSError, RuntimeError):
                 return 409, {"error": "The desktop scope failed. Check native permissions or refresh the window list."}

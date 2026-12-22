@@ -134,6 +134,7 @@ internal sealed class EmberChat
         Find<Button>("OpenHistory").Click += async (s,e) => await ShowHistory();
         Find<Button>("ShareWindow").Click += async (s,e) => await ShareWindow();
         Find<Button>("RevokeScope").Click += async (s,e) => await RevokeScope();
+        Find<Button>("ReviewDesktopActions").Click += async (s,e) => await ReviewDesktopActions();
         Find<Button>("ReviewPreview").Click += async (s,e) => await FetchPreview();
         Find<Button>("NewConversation").Click += async (s,e) => await NewConversation();
         window.PreviewKeyDown += EscapeKey;
@@ -341,6 +342,8 @@ internal sealed class EmberChat
         Find<Button>("ShareWindow").IsEnabled = serviceConnected && !occupied && !voiceCapture &&
             !conversationPending && !scopePending;
         Find<Button>("RevokeScope").IsEnabled = serviceConnected;
+        Find<Button>("ReviewDesktopActions").IsEnabled = serviceConnected && !occupied
+            && !voiceCapture && !conversationPending && !scopePending;
         Find<Button>("ReviewPreview").IsEnabled = serviceConnected && !occupied && !voiceCapture
             && !previewPending && approvalId == null && Flag(taskState,"has_preview");
         foreach (string name in new[]{"Memory","Organize","Undo"})
@@ -1007,6 +1010,88 @@ internal sealed class EmberChat
         if (data != null && Object.Equals(Field(data,"status"),"revoked")) {
             if (scopeWindow != null) scopeWindow.Close();
             Find<TextBlock>("Hint").Text = "Desktop scope revoked.";
+        }
+    }
+
+    async Task ReviewDesktopActions() {
+        if (scopePending || busy || serviceBusy || voiceCapture || conversationPending) return;
+        scopePending = true;
+        UpdateDialogueControls();
+        long revision = queryRevision;
+        try {
+            var data = await ScopeRequest(new Dictionary<string,object>{{"action","actions"}});
+            if (data == null || revision != queryRevision || eventsClosed.IsCancellationRequested) return;
+            var scope = Map(data,"scope");
+            if (scope == null) return;
+            if (scopeWindow != null) scopeWindow.Close();
+            ExpandTask();
+            var picker = scopeWindow = new Window { Title="EmberOS desktop actions", Width=720, Height=520,
+                Owner=window, WindowStartupLocation=WindowStartupLocation.CenterOwner,
+                Background=BrushFor("Ink"), Foreground=BrushFor("Text") };
+            var layout = new DockPanel { Margin=new Thickness(16) };
+            var choices = new ListBox { Height=128, Background=BrushFor("Control"), Foreground=BrushFor("Text") };
+            System.Windows.Automation.AutomationProperties.SetName(choices,"Desktop action records");
+            DockPanel.SetDock(choices,Dock.Top);
+            layout.Children.Add(choices);
+            var rows = new List<Dictionary<string,object>>();
+            foreach (var item in (System.Collections.IEnumerable)scope["records"]) {
+                var row = (Dictionary<string,object>)item;
+                rows.Add(row);
+                choices.Items.Add(row["timestamp"] + " · " + row["state"] + " · " + row["id"]);
+            }
+            var bottom = new StackPanel { Margin=new Thickness(0,8,0,0) };
+            DockPanel.SetDock(bottom,Dock.Bottom);
+            layout.Children.Add(bottom);
+            var confirm = new CheckBox { Content="I checked the result in the application.",
+                Foreground=BrushFor("Text"), Margin=new Thickness(0,8,0,8) };
+            bottom.Children.Add(confirm);
+            var review = new Button { Content="Record manual review", IsEnabled=false };
+            bottom.Children.Add(review);
+            var detail = new TextBox { IsReadOnly=true, TextWrapping=TextWrapping.Wrap,
+                VerticalScrollBarVisibility=ScrollBarVisibility.Auto, Background=BrushFor("Control"),
+                Foreground=BrushFor("Text") };
+            layout.Children.Add(detail);
+            choices.SelectionChanged += (s,e) => {
+                confirm.IsChecked=false;
+                var row = choices.SelectedIndex < 0 ? null : rows[choices.SelectedIndex];
+                detail.Text=row == null ? "No desktop action selected." : json.Serialize(row);
+                review.IsEnabled=row != null && Object.Equals(row["state"],"uncertain");
+            };
+            review.Click += async (s,e) => {
+                if (scopePending || busy || serviceBusy || voiceCapture || conversationPending ||
+                        confirm.IsChecked != true || choices.SelectedIndex < 0) return;
+                var row = rows[choices.SelectedIndex];
+                if (!Object.Equals(row["state"],"uncertain")) return;
+                scopePending=true;
+                review.IsEnabled=false;
+                UpdateDialogueControls();
+                bool saved=false;
+                try {
+                    var result=await ScopeRequest(new Dictionary<string,object>{{"action","review_action"},
+                        {"record_id",row["id"]},{"reviewed",true}});
+                    saved=result != null && Map(result,"scope") != null;
+                    if (saved) {
+                        if (scopeWindow == picker) picker.Close();
+                        Find<TextBlock>("Hint").Text="Manual desktop action review saved. Share the window again.";
+                    }
+                } finally {
+                    scopePending=false;
+                    review.IsEnabled=true;
+                    UpdateDialogueControls();
+                }
+            };
+            picker.Content=layout;
+            picker.Closed += (s,e) => { if (scopeWindow == picker) scopeWindow=null; };
+            picker.PreviewKeyDown += EscapeKey;
+            picker.Show();
+            if (rows.Count>0) choices.SelectedIndex=0;
+            else detail.Text="No desktop action records.";
+            choices.Focus();
+        } catch (Exception) {
+            Find<TextBlock>("Hint").Text="Desktop action history is unavailable.";
+        } finally {
+            scopePending=false;
+            UpdateDialogueControls();
         }
     }
 

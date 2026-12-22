@@ -1,4 +1,6 @@
 """Service-side scope, expiry and process controls for desktop perception."""
+import copy
+from datetime import datetime, timedelta, timezone
 import json
 import queue
 import subprocess
@@ -22,6 +24,11 @@ MEMORY_MIB = 384
 ADDRESS_SPACE_MIB = 768
 
 
+def _native_id(value):
+    return (isinstance(value, str) and len(value) == 32
+            and all(char in "0123456789abcdef" for char in value))
+
+
 class DesktopScope:
     """Keep one explicit grant and one native helper per service."""
 
@@ -36,6 +43,7 @@ class DesktopScope:
         self._replies = None
         self._deadline = 0
         self._window = None
+        self._observation = None
         self._crop = None
         self._revoked = threading.Event()
 
@@ -174,6 +182,7 @@ class DesktopScope:
                 self._timer = None
             process = self._process
             self._window = None
+            self._observation = None
             self._crop = None
             self._deadline = 0
             if self._job is not None:
@@ -258,8 +267,7 @@ class DesktopScope:
 
     def grant(self, window_id):
         with self._lock:
-            if (not isinstance(window_id, str) or len(window_id) != 32
-                    or any(char not in "0123456789abcdef" for char in window_id)):
+            if not _native_id(window_id):
                 raise ObservationError("Invalid window identity.")
             self._window = self._call("grant", window_id=window_id)
             self._set_expiry(SCOPE_SECONDS)
@@ -279,11 +287,92 @@ class DesktopScope:
         with self._lock:
             if self.binding() != expected:
                 raise ObservationError("The desktop scope changed. Request a new preview.")
+            self._observation = None
+            started = time.monotonic()
             result = self._call("observe")
             if result.get("window") != self._window or self.binding() != expected:
                 self.close()
                 raise ObservationError("The shared window changed during observation.")
+            self._observation = (copy.deepcopy(result), started + result["valid_for_seconds"])
             return result
+
+    def checkbox_offer(self):
+        observed = self._observation
+        if not self.available or observed is None or time.monotonic() >= observed[1]:
+            return None
+        result = observed[0]
+        if (result.get("checkbox_execution") is not True or result["window"] != self._window
+                or observed is not self._observation):
+            return None
+        targets = [control["control_id"] for control in result["controls"]
+                   if control.get("role") == "checkbox" and control.get("enabled") is True
+                   and type(control.get("checked")) is bool]
+        return (result["observation_id"], targets) if targets else None
+
+    def checkbox_target(self, observation_id, control_id, checked):
+        with self._lock:
+            offer = self.checkbox_offer()
+            if (offer is None or observation_id != offer[0] or control_id not in offer[1]
+                    or type(checked) is not bool):
+                raise ObservationError("Request a fresh observation of an enabled checkbox.")
+            self.binding()
+            if self.checkbox_offer() != offer:
+                raise ObservationError("The checkbox observation expired.")
+            observed = self._observation[0]
+            target = next(control for control in observed["controls"] if control["control_id"] == control_id)
+            if target["checked"] is checked:
+                raise ObservationError("The observed checkbox already has the requested state.")
+            return {"observation_id": observation_id, "window": copy.deepcopy(observed["window"]),
+                    "target": copy.deepcopy(target)}
+
+    def execute_checkbox(self, observation_id, control_id, checked, approval, journal, job_id):
+        with self._lock:
+            before = self.checkbox_target(observation_id, control_id, checked)
+            if digest(before) != approval.observation_id or time.monotonic() >= approval.expires:
+                raise ObservationError("The approved checkbox or approval changed.")
+            expires = min(approval.expires, self._deadline, self._observation[1])
+            self._observation = None
+            try:
+                armed = self._call("prepare_checkbox", observation_id=observation_id,
+                                   control_id=control_id, checked=checked, expires=expires)
+                ticket = armed.pop("ticket", None)
+                if armed != before or not _native_id(ticket):
+                    raise ObservationError("The native checkbox action changed.")
+                self._checkpoint()
+                if time.monotonic() >= expires:
+                    raise ObservationError("The approval expired.")
+
+                def dispatch():
+                    self._checkpoint()
+                    if time.monotonic() >= expires:
+                        return {"state": "aborted", "detail": "The approval expired."}
+                    result = self._call("execute_checkbox", ticket=ticket)
+                    if result.get("state") == "committed":
+                        target = result.get("target")
+                        if (set(result) != {"state", "observation_id", "window", "target"}
+                                or result.get("window") != before["window"] or not isinstance(target, dict)
+                                or target.get("checked") is not checked
+                                or not _native_id(target.get("control_id")) or target["control_id"] == control_id
+                                or not _native_id(result.get("observation_id")) or result["observation_id"] == observation_id
+                                or {k: v for k, v in target.items() if k not in ("checked", "control_id")}
+                                != {k: v for k, v in before["target"].items() if k not in ("checked", "control_id")}):
+                            raise ObservationError("The result lacks an independent checkbox observation.")
+                    elif (result.get("state") not in ("aborted", "uncertain")
+                          or not isinstance(result.get("detail"), str)):
+                        raise ObservationError("Invalid native action result.")
+                    return result
+
+                authorization = {"request_id": approval.job_id, "generation": approval.generation,
+                                 "plan_digest": approval.plan_digest, "target_digest": approval.observation_id,
+                                 "valid_until": (datetime.now(timezone.utc) + timedelta(
+                                     seconds=max(0, expires - time.monotonic()))).isoformat()}
+                record = journal.run_desktop_action(before, checked, job_id, authorization, dispatch)
+                if record["state"] != "committed":
+                    self.close()
+                return record
+            except BaseException:
+                self.close()
+                raise
 
     def share_crop(self, path, bounds):
         with self._lock:
@@ -335,4 +424,5 @@ class DesktopScope:
         """Return current evidence only. An effect needs independent policy checks."""
         with self._lock:
             self.binding()
+            self._observation = None
             return self._call("revalidate", observation_id=observation_id, control_id=control_id)

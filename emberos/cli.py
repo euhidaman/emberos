@@ -301,23 +301,30 @@ def operation_cmd(tool, arguments):
 
 
 @cli.command("desktop-scope")
-@click.argument("action", type=click.Choice(["list", "grant", "crop", "revoke"]))
-@click.argument("window_id", required=False)
+@click.argument("action", type=click.Choice(["list", "grant", "crop", "revoke", "actions", "review_action"]))
+@click.argument("identity", required=False)
 @click.option("--image", type=click.Path(dir_okay=False))
 @click.option("--bounds", type=click.Tuple([int, int, int, int]))
 @click.option("--non-private", is_flag=True, help="Confirm that this scope contains no private data.")
-def desktop_scope_cmd(action, window_id, image, bounds, non_private):
-    """List window identities or share one non-private window or image crop."""
-    if action == "grant":
-        if not window_id or not non_private or image is not None or bounds is not None:
+@click.option("--reviewed", is_flag=True, help="Confirm manual review of an uncertain desktop action.")
+def desktop_scope_cmd(action, identity, image, bounds, non_private, reviewed):
+    """Manage desktop scopes and review desktop action records."""
+    if action == "review_action":
+        if not identity or not reviewed or non_private or image is not None or bounds is not None:
+            raise click.UsageError("Specify the exact record ID and confirm --reviewed.")
+        payload = {"action": action, "record_id": identity, "reviewed": True}
+    elif reviewed:
+        raise click.UsageError("Use --reviewed with review_action.")
+    elif action == "grant":
+        if not identity or not non_private or image is not None or bounds is not None:
             raise click.UsageError("Specify the exact window ID and confirm --non-private.")
-        payload = {"action": action, "window_id": window_id, "non_private": True}
+        payload = {"action": action, "window_id": identity, "non_private": True}
     elif action == "crop":
-        if window_id is not None or not image or bounds is None or not non_private:
+        if identity is not None or not image or bounds is None or not non_private:
             raise click.UsageError("Specify --image, --bounds X Y WIDTH HEIGHT and --non-private.")
         payload = {"action": action, "path": image, "bounds": list(bounds), "non_private": True}
     else:
-        if window_id is not None or non_private or image is not None or bounds is not None:
+        if identity is not None or non_private or image is not None or bounds is not None:
             raise click.UsageError("This control takes no scope arguments.")
         payload = {"action": action}
     try:

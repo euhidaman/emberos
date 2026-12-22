@@ -24,6 +24,9 @@ Use the Python environment from the [quick start](../README.md#quick-start). In 
 | Acoustic echo cancellation | Native audio unverified | Native audio unverified | Native filter lifecycle passed. Acoustic effect unverified. |
 | ARM64 execution | Unverified | Unverified | Unverified |
 | Native window observation and exact target revalidation | UI Automation source check. Native test pending. | Accessibility source check. Native test pending. | Real isolated AT-SPI and X11 checks passed |
+| Verified native checkbox actions | UI Automation source check. Native test pending. | Accessibility source check. Native test pending. | Real isolated AT-SPI checkbox actions and result observations passed. Wayland unavailable. |
+| Native input takeover | Raw input source check. Native test pending. | HID event counter source check. Native test pending. | Private X11 input event check passed. Physical input hardware unverified. |
+| Desktop action recovery | Source check. Native test pending. | Source check. Native test pending. | Real Stop, process crash, durable records, and manual review passed. |
 | Native permission checks | Unverified | Unverified | Real headless denial and protected-field denial passed. Wayland pending. |
 | CPU OCR of an explicit image crop | Native runtime and model unverified | Native runtime and model unverified | Real crop and trust-boundary checks. OCR execution unverified. |
 | Native scope picker | WPF and Tk source checks. Native tests pending. | Tk source check. Native test pending. | Tk source check. Native test pending. |
@@ -34,11 +37,79 @@ The Linux integration tests use actual loopback services and copies of project f
 
 The host reported CPU test 3178897 with Needle 3 and Cactus 4.2.2. It used 47 live capabilities, two CPU threads, and a 768 MiB child limit. The model selected uptime for a request about recent CPU load. No actions ran. The context check blocked a follow-up. Current model comprehension remains unverified.
 
-The registry offers native observation only after an authenticated manual grant. Focus, screen capture, clipboard access, and window input remain unavailable. Windows, macOS, and Wayland require native tests of permissions and placement.
+The registry offers native observation only after an authenticated manual grant. Native execution currently supports enabled two-state checkboxes. The service requires clear placement and an exact approval for each action. Focus, screen capture, clipboard access, and general input injection remain unavailable. Windows, macOS, and Wayland require native tests of permissions and placement.
+
+## Phase 09 native execution checks
+
+Use an isolated desktop and disposable project copies. The execution test uses a real native app and the authenticated local service. It uses actual input events on the private Linux display to check takeover. Physical input hardware requires a separate test.
+
+```sh
+python -B tests/native_observation_smoke.py --linux --execute
+python -B tests/native_observation_smoke.py --linux --execute --expiry
+```
+
+Install the phase 08 local dependencies. Install the local XInput 2.2 and XTest libraries for the Linux execution check. The script starts Zenity with a copy of README.md and a native checkbox. It uses two allowed CPU cores and a 4 GiB address-space limit.
+
+For Windows and macOS, use an authorized isolated desktop. Open a real native application with one visible enabled checkbox and disposable project data. Identify its process ID. Grant the native permissions from the [desktop guide](../desktop/README.md#execute-a-desktop-action). Use the following command.
+
+```sh
+python -B tests/native_observation_smoke.py --isolated-desktop --pid "$EMBER_TEST_PID" --execute
+```
+
+Use `$env:EMBER_TEST_PID` in PowerShell. Check permission denial before you grant permission. Revoke permission during a separate native test. Check overlap, physical mouse and keyboard takeover, and Stop on each OS. Use the native scope and action review controls in the desktop client. Verify that file Undo retains its existing behavior.
+
+An action needs a complete observation, correct process and control identity, clear placement, and verified user approval. The service consumes the observation. The native worker checks the target again before it admits the effect. It permits one effect and up to three fresh result observations within the native request limit.
+
+The service saves a prepared record before native dispatch. The record includes the approved request generation, action and target digests, and effective expiry time. It saves committed, aborted, or uncertain results in the local desktop action journal. A crash leaves a prepared record for manual review. The journal blocks new native effects until the user inspects an uncertain result and records a manual review. It retains at most 128 records and bounds the result file to 1 MiB. The prepared record remains separate until the result is durable.
+
+### Phase 09 observed results
+
+The Linux tests used Python 3.11.4, glibc 2.37, and an AMD EPYC 9655 x86-64 CPU. The kernel was `5.14.0-741.37.1.el9_9.0.1.x86_64`. Each run used two allowed CPU cores and a 4,294,967,296-byte address-space limit per process. A minimum system RAM requirement remains unverified.
+
+The native checks used a private 1600 × 1000 pixel X11 display with 24-bit color. Installed library versions were PyGObject 3.44.1, AT-SPI 2.48.3, GTK 3.24.38, XInput 1.8.1, XTest 1.2.4, and X11 1.8.6.
+
+| Isolated Linux execution measurement | Prior draft | Repeat after repair |
+| --- | --- | --- |
+| Approved action and result verification | 65.91 ms | 73.45 ms |
+| Helper peak resident memory | 26,968 KiB | 27,128 KiB |
+| Helper idle interval | 1,000.06 ms | 1,000.06 ms |
+| Helper idle CPU | 0 ticks at 100 ticks/s | 0 ticks at 100 ticks/s |
+| Action Stop acknowledgement | 0.58 ms | 0.53 ms |
+| Observation expiry check | 60.15 s | 60.15 s |
+| Live registered capabilities | 51 | 51 |
+| Largest six-tool Needle schema offer | 4,317 bytes | 4,317 bytes |
+| Model child processes | 0 | 0 |
+
+The resume passed all 244 regression tests before and after the process exclusion repair. Both runs used hash seed 17 and UTC. The process exclusion test started real workers with short and extended interpreter options. Both invocations passed after the repair. All 69 Python syntax checks, seven XML syntax checks, and two documentation tests passed.
+
+Both repeated native execution and expiry checks passed. Both retained the host's XDG_DATA_DIRS value. The original native observation test also passed with nine controls. It rejected revoked scopes, overlapping windows, closed targets, and protected fields.
+
+The service set and restored the actual native checkbox. An independent observer verified its state. The isolated test rejected an argument outside the offer, an old observation, a changed checkbox, an overlapping window, and a revoked or expired approval. The XTest pointer event caused a native takeover rejection before the action.
+
+A real Stop closed the native helper during an approved action and retained an uncertain record. The journal blocked a new effect. The CLI saved a manual review after an independent read of the actual checkbox. A separate service process crash left a prepared record. Its native helper exited, and the next journal review converted the record to uncertain.
+
+A separate test removed write permission from the disposable journal after the service saved its intent. The result file update failed. The actual checkbox state differed from its earlier observed state. The prepared record survived, and the service required manual review before a new effect.
+
+The prior draft records the following model-free service measurements. The resume did not repeat this startup test.
+
+| Model-free foreground service measurement | Result |
+| --- | --- |
+| Startup to authenticated status | 225.03 ms |
+| Idle interval | 3,000.06 ms |
+| Idle CPU | 0 ticks at 100 ticks/s |
+| Peak resident memory | 39,016 KiB |
+| Copied project source and assets | 1,515,965 bytes |
+| Model state | Stopped |
+| Model child processes | 0 |
+| Process exit code | 0 |
+
+The source size comes from the disposable copy before the last test and evidence edits. It excludes installed dependencies and model data. The service process maps contained none of the checked accelerator or inference libraries.
+
+Native Windows and macOS execution, physical input devices, ARM64, and Wayland execution remain unverified. Wayland desktop effects remain unavailable without verified placement. The installed Python 3.11 environment lacked Tk, and the host lacked a Windows desktop compiler. Tk and WPF action review controls have source checks only. Live model comprehension, OCR inference, audio, and accelerator use remain unverified.
 
 ## Phase 08 native observation checks
 
-Use disposable project copies on authorized test computers. The native smoke test requires an isolated desktop. It sends no mouse or keyboard input. The Linux test starts a private X11 display and a new local D-Bus session.
+Use disposable project copies on authorized test computers. The native smoke test requires an isolated desktop. The default observation check sends no mouse or keyboard input. The Linux test starts a private X11 display and a new local D-Bus session.
 
 1. Install the optional native packages from local media.
 2. Use the Python environment from the quick start.

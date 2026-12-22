@@ -19,6 +19,8 @@ MAX_CALLS = 8
 
 # Each callable needs an explicit policy entry. New tools fail closed.
 DESKTOP_READS = frozenset({"observe_desktop", "ocr_shared_crop"})
+DESKTOP_EFFECTS = frozenset({"set_desktop_checkbox"})
+DESKTOP_TOOLS = DESKTOP_READS | DESKTOP_EFFECTS
 READ_ONLY = frozenset("""
 disk_usage ram_status system_uptime cpu_info cpu_temperature battery_status
 get_volume get_brightness running_processes get_open_windows get_system_info
@@ -49,7 +51,7 @@ REVIEW_EFFECTS = frozenset("""
 search_web open_file launch_app move_file rename_file delete_file
 organize_folder lock_screen sleep_system shutdown_system restart_system cancel_shutdown
 take_screenshot remove_task clear_completed_tasks clear_all_tasks delete_files focus_window undo
-""".split())
+""".split()) | DESKTOP_EFFECTS
 # These require a stronger native target identity or have unrestricted effects.
 DENIED = frozenset({"run_shell", "kill_process", "close_window"})
 WINDOWS_ONLY = frozenset("""

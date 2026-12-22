@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from emberos.config import ROOT_DIR, MODEL_CATALOG_PATH, protected_model_path
@@ -22,7 +23,7 @@ class ObservationBoundaries(unittest.TestCase):
         registry = ToolRegistry()
         self.addCleanup(registry.desktop.close)
         names = {tool["name"] for tool in registry.list_tools()}
-        self.assertFalse(names & {"observe_desktop", "ocr_shared_crop", "get_open_windows",
+        self.assertFalse(names & {"observe_desktop", "ocr_shared_crop", "set_desktop_checkbox", "get_open_windows",
                                   "get_active_window", "focus_window", "take_screenshot"})
         for name in ("observe_desktop", "ocr_shared_crop"):
             result = registry.execute_tool(name, {})
@@ -35,16 +36,46 @@ class ObservationBoundaries(unittest.TestCase):
                                   capture_output=True, timeout=5, check=True)
         self.assertIn("List the native windows", json.loads(response.stdout)["error"])
 
+    def test_worker_refuses_effects_before_window_list(self):
+        ident = hashlib.sha256((ROOT_DIR / "README.md").read_bytes()).hexdigest()[:32]
+        for data in (
+            {"action": "prepare_checkbox", "observation_id": ident, "control_id": ident,
+             "checked": True, "expires": 0},
+            {"action": "execute_checkbox", "ticket": ident},
+        ):
+            response = subprocess.run([sys.executable, "-B", "-m", "emberos.observation_worker"],
+                                      cwd=ROOT_DIR, input=json.dumps(data) + "\n", text=True,
+                                      capture_output=True, timeout=5, check=True)
+            self.assertIn("List the native windows", json.loads(response.stdout)["error"])
+
     def test_real_emberos_process_is_excluded(self):
-        with subprocess.Popen([sys.executable, "-B", "-m", "emberos.observation_worker"],
-                              cwd=ROOT_DIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL) as child:
-            try:
-                self.assertIsNone(process_identity(child.pid))
-                self.assertIsNone(child.poll())
-            finally:
-                child.terminate()
-                child.wait(timeout=5)
+        for options in (["-B"], ["-X", "dev", "-X", "utf8", "-X", "warn_default_encoding", "-B"]):
+            with self.subTest(options=options):
+                with subprocess.Popen([sys.executable, *options, "-m", "emberos.observation_worker"],
+                                      cwd=ROOT_DIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL) as child:
+                    try:
+                        # A platform interpreter launcher can perform another exec
+                        # after Popen succeeds. Check the actual module invocation.
+                        if sys.platform.startswith("linux"):
+                            proc = Path("/proc") / str(child.pid)
+                            deadline = time.monotonic() + 5
+                            while True:
+                                with (proc / "cmdline").open("rb") as stream:
+                                    args = stream.read(8193).split(b"\0")
+                                executable = Path(os.readlink(proc / "exe")).name
+                                if (executable.startswith("python") and b"-m" in args
+                                        and b"emberos.observation_worker" in args):
+                                    break
+                                self.assertIsNone(child.poll())
+                                if time.monotonic() >= deadline:
+                                    self.fail("The real module invocation did not become available.")
+                                time.sleep(0.005)
+                        self.assertIsNone(process_identity(child.pid))
+                        self.assertIsNone(child.poll())
+                    finally:
+                        child.terminate()
+                        child.wait(timeout=5)
 
     def test_headless_linux_reader_fails_without_native_access(self):
         if not sys.platform.startswith("linux"):

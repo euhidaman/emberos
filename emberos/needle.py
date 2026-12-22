@@ -232,7 +232,7 @@ def schemas(descriptors):
                     prop["type"] = [spec["type"], "null"]
             if spec.get("constraint"):
                 prop["description"] += " " + spec["constraint"]
-            for key in ("items", "maxLength", "maxItems"):
+            for key in ("items", "maxLength", "maxItems", "enum"):
                 if key in spec:
                     prop[key] = spec[key]
             for key, field in (("min", "minimum"), ("max", "maximum")):

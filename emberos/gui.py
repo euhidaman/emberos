@@ -247,6 +247,7 @@ class EmberGUI:
         actions.add_command(label="Mute", command=lambda: self._voice_command("mute"))
         actions.add_command(label="Share window…", command=self._share_window)
         actions.add_command(label="Revoke desktop scope", command=self._revoke_scope)
+        actions.add_command(label="Review desktop actions", command=self._review_desktop_actions)
         actions.add_command(label="History", command=self._show_history)
         actions.add_command(label="New conversation", command=self._new_conversation)
         actions.add_command(label="Exit", command=self._on_close)
@@ -1452,6 +1453,59 @@ class EmberGUI:
     def _revoke_scope(self):
         self._scope_request({"action": "revoke"})
 
+    def _review_desktop_actions(self):
+        self._scope_request({"action": "actions"})
+
+    def _show_desktop_actions(self, records):
+        if self.scope_window is not None and self.scope_window.winfo_exists():
+            self.scope_window.destroy()
+        self._expand_task()
+        window = self.scope_window = tk.Toplevel(self.root)
+        window.title("EmberOS desktop actions")
+        window.geometry("720x500")
+        window.bind("<Escape>", self._on_escape)
+        window.bind("<KeyRelease-Escape>", self._release_escape)
+        choices = tk.Listbox(window, exportselection=False, height=6, bg=self.theme["bg2"],
+                             fg=self.theme["text"], selectbackground=self.theme["accent"])
+        choices.pack(fill=tk.X, padx=12, pady=8)
+        for record in records:
+            choices.insert(tk.END, f'{record["timestamp"]} · {record["state"]} · {record["id"]}')
+        detail = scrolledtext.ScrolledText(window, wrap=tk.WORD, bg=self.theme["bg2"], fg=self.theme["text"])
+        detail.pack(fill=tk.BOTH, expand=True, padx=12)
+        confirmed = tk.BooleanVar(window, False)
+        tk.Checkbutton(window, text="I checked the result in the application.",
+                       variable=confirmed, bg=self.theme["bg"], fg=self.theme["text"],
+                       selectcolor=self.theme["bg2"], activebackground=self.theme["bg"]).pack(pady=6)
+        review = tk.Button(window, text="Record manual review", state=tk.DISABLED,
+                           bg=self.theme["btn_bg"], fg=self.theme["btn_text"],
+                           activebackground=self.theme["accent"])
+        review.pack(pady=8)
+
+        def select(event=None):
+            selected = choices.curselection()
+            confirmed.set(False)
+            detail.configure(state=tk.NORMAL)
+            detail.delete("1.0", tk.END)
+            record = records[selected[0]] if len(selected) == 1 else None
+            detail.insert(tk.END, json.dumps(record, ensure_ascii=True, indent=2) if record
+                          else "No desktop action selected.")
+            detail.configure(state=tk.DISABLED)
+            review.configure(state=tk.NORMAL if record and record["state"] == "uncertain"
+                             else tk.DISABLED)
+
+        def submit():
+            selected = choices.curselection()
+            if len(selected) == 1 and confirmed.get() and records[selected[0]]["state"] == "uncertain":
+                self._scope_request({"action": "review_action", "record_id": records[selected[0]]["id"],
+                                     "reviewed": True})
+
+        review.configure(command=submit)
+        choices.bind("<<ListboxSelect>>", select)
+        if records:
+            choices.selection_set(0)
+        select()
+        choices.focus_set()
+
     def _poll_scope(self):
         try:
             action, revision, code, data = self.scope_results.get_nowait()
@@ -1461,6 +1515,15 @@ class EmberGUI:
             self.scope_pending = False
         if code != 200 or "error" in data:
             self._append_chat(data.get("error", "The desktop scope changed."), "system")
+            return
+        if action == "actions" and revision == self.query_revision:
+            self._show_desktop_actions(data["scope"]["records"])
+            return
+        if action == "review_action":
+            if self.scope_window is not None and self.scope_window.winfo_exists():
+                self.scope_window.destroy()
+            self.scope_window = None
+            self._append_chat("Manual desktop action review saved. Share the window again.", "system")
             return
         if action == "revoke" or action == "grant":
             if self.scope_window is not None and self.scope_window.winfo_exists():

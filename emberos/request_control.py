@@ -3,7 +3,7 @@ import threading
 import socket
 import time
 from emberos.local_access import LocalAccess
-from emberos.policy import DESKTOP_READS
+from emberos.policy import DESKTOP_TOOLS
 from http.server import ThreadingHTTPServer
 from uuid import uuid4
 
@@ -21,6 +21,7 @@ class Job:
         self.pause_generation = 0
         self.language_generation = None
         self.failed = False
+        self.desktop_uncertain_id = None
         self.request_context = None
         self.plan = None
         self.revision_pending = False
@@ -48,7 +49,7 @@ class Job:
             self.progress["reported"] += 1
             if status == "settled":
                 self.progress["verified"] += 1
-            elif status in ("failed", "incomplete"):
+            elif status in ("failed", "incomplete", "uncertain"):
                 self.progress["exceptions"] += 1
             self.changed()
 
@@ -192,6 +193,7 @@ class AgentServer(ThreadingHTTPServer):
                 return {"request_id": ident, "state": "canceled",
                         "status": "Request canceled before start."}
             if job is not None and job.ident == ident and job.control("interrupt"):
+                self.agent.tools.desktop.invalidate()
                 self.agent.interrupt_flag = True
                 return {"request_id": ident, "generation": job.generation, "state": "stopping",
                         "status": "Stop requested."}
@@ -199,6 +201,7 @@ class AgentServer(ThreadingHTTPServer):
                 if self.approval_id is not None or self.agent.pending_confirmation is not None:
                     self.approval_id = None
                     self.agent.pending_confirmation = None
+                    self.agent.tools.desktop.invalidate()
                     self._last_task = {**self._last_task, "preview_discarded": True}
                     self.task_changed()
                     return {"request_id": ident, "generation": self._last_task["generation"],
@@ -306,6 +309,8 @@ class AgentServer(ThreadingHTTPServer):
                     self.approval_id = None
                     code = 200
                     response = "Stopped. An action that started before Stop may have completed."
+                    if job.desktop_uncertain_id:
+                        response += f" Review desktop action {job.desktop_uncertain_id}."
                     detail = "detail" in data
                     data = {"response": response, "pending_confirmation": False}
                     if detail:
@@ -420,13 +425,13 @@ class AgentServer(ThreadingHTTPServer):
             self.agent.tools.desktop.invalidate()
             pending = self.agent.pending_confirmation
             if (self._active is None and pending and pending["action"] == "registry"
-                    and any(call["tool"] in DESKTOP_READS for call in pending["params"]["calls"])):
+                    and any(call["tool"] in DESKTOP_TOOLS for call in pending["params"]["calls"])):
                 self.agent.pending_confirmation = None
                 self.approval_id = None
                 if self._last_task is not None:
                     self._last_task = {**self._last_task, "preview_discarded": True}
             if (self._revision is not None
-                    and any(call["tool"] in DESKTOP_READS for call in self._revision["draft"]["calls"])):
+                    and any(call["tool"] in DESKTOP_TOOLS for call in self._revision["draft"]["calls"])):
                 self._revision = None
             self.task_changed()
 
@@ -436,6 +441,7 @@ class AgentServer(ThreadingHTTPServer):
             self.task_changed()
             job = self._active
             if job is not None and job.control("interrupt"):
+                self.agent.tools.desktop.invalidate()
                 self.agent.interrupt_flag = True
 
     def active_job(self):

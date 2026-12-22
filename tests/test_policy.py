@@ -127,6 +127,39 @@ class PolicyIntegration(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(result["status"], "revoked")
 
+    def test_desktop_action_review_is_authenticated_and_model_free(self):
+        action = {"action": "actions"}
+        code, _ = self.request("POST", "/desktop-scope", action, headers={})
+        self.assertEqual(code, 403)
+        code, results = self.request("POST", "/desktop-scope", action)
+        self.assertEqual(code, 200)
+        self.assertEqual(results["scope"]["records"], [])
+        ident = self.agent.snapshot_mgr.new_job()
+        review = {"action": "review_action", "record_id": ident, "reviewed": True}
+        code, _ = self.request("POST", "/desktop-scope", review, headers={})
+        self.assertEqual(code, 403)
+        code, _ = self.request("POST", "/desktop-scope", {**review, "reviewed": False})
+        self.assertEqual(code, 400)
+        code, _ = self.request("POST", "/desktop-scope", review)
+        self.assertEqual(code, 409)
+        result = self.propose("set_desktop_checkbox", observation_id=ident,
+                              control_id=ident, checked=True)
+        self.assertFalse(result["pending_confirmation"])
+        self.assertEqual(result["task_state"], "failed")
+        self.assertIsNone(self.agent.tools.desktop._process)
+        self.assertIsNone(self.agent.bitnet._proc)
+
+    def test_invalid_desktop_intent_blocks_effects_without_native_access(self):
+        marker = self.agent.snapshot_mgr.root / "desktop-active.json"
+        shutil.copy2(ROOT_DIR / "config" / "default.json", marker)
+        code, _ = self.request("POST", "/desktop-scope", {"action": "actions"})
+        self.assertEqual(code, 409)
+        with self.assertRaisesRegex(ValueError, "prepared desktop action record"):
+            self.agent.snapshot_mgr.desktop_action_blocked()
+        self.assertEqual(marker.read_bytes(), (ROOT_DIR / "config" / "default.json").read_bytes())
+        self.assertIsNone(self.agent.tools.desktop._process)
+        self.assertIsNone(self.agent.bitnet._proc)
+
     def test_cli_review_commands_and_new_conversation(self):
         # Use the real CLI in a disposable installation with this listener.
         client_root = self.root / "client"
@@ -167,6 +200,12 @@ class PolicyIntegration(unittest.TestCase):
         recovery = cli("recover")
         cli(*approval_args(recovery.stdout))
         self.assert_originals()
+        history = cli("desktop-scope", "actions")
+        self.assertEqual(json.loads(history.stdout)["records"], [])
+        record_id = self.agent.snapshot_mgr.new_job()
+        self.assertNotEqual(cli("desktop-scope", "review_action", record_id, check=False).returncode, 0)
+        self.assertNotEqual(cli("desktop-scope", "review_action", record_id, "--reviewed",
+                                check=False).returncode, 0)
 
     def test_protected_endpoints_require_current_user_credential(self):
         headers = (

@@ -1,6 +1,7 @@
-"""Private, bounded native observation session. No action dispatch."""
+"""Private native observations and single-use checkbox execution."""
 from dataclasses import dataclass
 import json
+import math
 import sys
 import time
 from uuid import uuid4
@@ -10,8 +11,12 @@ from emberos.native_observation import (
     ElementState, ObservationError, ProcessIdentity, inside, native_reader, process_identity,
 )
 
+from emberos.native_input import input_guard
+
 MAX_MESSAGE = 65536
 OBSERVATION_SECONDS = 60
+VERIFY_ATTEMPTS = 3
+VERIFY_INTERVAL = 0.05
 
 
 @dataclass(frozen=True)
@@ -34,11 +39,15 @@ class Control:
     reference: object
     key: tuple
     state: ElementState
+    checked: bool | None = None
 
     def public(self, window):
-        return {"control_id": self.ident, "window_id": window.ident,
-                "role": self.state.role, "bounds": self.state.bounds,
-                "enabled": self.state.enabled, "label": self.state.label}
+        result = {"control_id": self.ident, "window_id": window.ident,
+                  "role": self.state.role, "bounds": self.state.bounds,
+                  "enabled": self.state.enabled, "label": self.state.label}
+        if self.checked is not None:
+            result["checked"] = self.checked
+        return result
 
 
 class Observer:
@@ -47,6 +56,7 @@ class Observer:
         self.candidates = {}
         self.shared = None
         self.last = None
+        self.armed = None
 
     def _windows(self, target_pid=None):
         for index, node in enumerate(self.reader.windows(target_pid)):
@@ -178,7 +188,16 @@ class Observer:
                         or ElementState(state.pid, state.role, state.bounds, state.enabled,
                                         state.visible, state.protected) != control.state):
                     raise ObservationError("A control changed during observation.")
-                controls[index] = Control(control.ident, control.reference, control.key, state)
+                checked = None
+                if state.role == "checkbox" and state.enabled is True:
+                    try:
+                        checked = self.reader.checkbox_state(control.reference)
+                    except Exception:
+                        # A missing optional action pattern must not suppress
+                        # the existing read capability. A later effect needs
+                        # a known boolean state on every fresh check.
+                        checked = None
+                controls[index] = Control(control.ident, control.reference, control.key, state, checked)
         return controls, complete
 
     def observe(self):
@@ -190,11 +209,31 @@ class Observer:
         self._live(window)
         placement = self.reader.placement(window.reference, window.state)
         ident = uuid4().hex
+        reason = None
+        if not complete:
+            reason = "The observation is incomplete."
+        elif placement != "clear":
+            reason = "Desktop placement is blocked or unverified."
+        elif not any(control.checked is not None for control in controls):
+            reason = "No supported enabled checkbox is visible."
+        else:
+            try:
+                with input_guard() as unchanged:
+                    if not unchanged():
+                        reason = "Native input changed. Observe the window again."
+            except ObservationError as exc:
+                reason = str(exc)
+            except Exception:
+                reason = "Native input takeover notifications are unavailable."
         self.last = (ident, time.monotonic() + OBSERVATION_SECONDS, window, controls)
-        return {"observation_id": ident, "window": window.public(),
-                "controls": [control.public(window) for control in controls],
-                "coordinate_space": self.reader.space, "placement": placement,
-                "complete": complete, "valid_for_seconds": OBSERVATION_SECONDS}
+        result = {"observation_id": ident, "window": window.public(),
+                  "controls": [control.public(window) for control in controls],
+                  "coordinate_space": self.reader.space, "placement": placement,
+                  "complete": complete, "checkbox_execution": reason is None,
+                  "valid_for_seconds": OBSERVATION_SECONDS}
+        if reason:
+            result["execution_unavailable"] = reason
+        return result
 
     def revalidate(self, observation_id, control_id):
         """Check a retained identity against a fresh native observation."""
@@ -212,11 +251,7 @@ class Observer:
             if len(matches) != 1:
                 raise ObservationError("The control does not belong to the observation.")
             expected = matches[0]
-            fresh, _ = self._scan(current, labels=True)
-            matches = [control for control in fresh if control.key == expected.key
-                       and self.reader.same(expected.reference, control.reference)]
-            if len(matches) != 1 or matches[0].state != expected.state:
-                raise ObservationError("The control identity or state changed. Observe the window again.")
+            self._fresh_control(current, expected, checked=expected.checked)
             target = expected.public(current)
         self._live(current)
         placement = self.reader.placement(current.reference, current.state)
@@ -226,8 +261,125 @@ class Observer:
                 "process": current.process.public(), "placement": placement,
                 "coordinate_space": self.reader.space}
 
+    def _fresh_control(self, window, expected, *, checked, complete_required=False, allow_previous=False):
+        fresh, complete = self._scan(window, labels=True)
+        matches = [control for control in fresh if control.key == expected.key
+                   and self.reader.same(expected.reference, control.reference)]
+        if (len(matches) != 1 or matches[0].state != expected.state
+                or (matches[0].checked is not checked
+                    and not (allow_previous and matches[0].checked is expected.checked))
+                or (complete_required and not complete)):
+            raise ObservationError("The control identity or state changed. Observe the window again.")
+        return matches[0]
+
+    def _check_action(self, window, expected, checked, *, allow_previous=False):
+        current = self._live(window)
+        actual = self._fresh_control(current, expected, checked=checked, complete_required=True,
+                                     allow_previous=allow_previous)
+        self._live(current)
+        if (self.reader.placement(current.reference, current.state) != "clear"
+                or not self._in_window(actual, current)
+                or self.reader.describe(actual.reference, labels=True) != expected.state
+                or self.reader.checkbox_state(actual.reference) is not actual.checked
+                or process_identity(current.process.pid) != current.process):
+            raise ObservationError("The target placement or identity is unverified.")
+        return actual
+
+    def prepare_checkbox(self, observation_id, control_id, checked, expires):
+        """Consume the observation and arm takeover before journal publication."""
+        last, self.last = self.last, None
+        if (last is None or last[0] != observation_id or type(checked) is not bool
+                or type(expires) not in (int, float) or not math.isfinite(expires)
+                or time.monotonic() >= min(last[1], expires)):
+            raise ObservationError("The checkbox observation or approval expired.")
+        _, deadline, window, controls = last
+        expected = next((control for control in controls if control.ident == control_id), None)
+        if (expected is None or expected.state.role != "checkbox"
+                or expected.state.enabled is not True or expected.checked is None
+                or expected.checked is checked):
+            raise ObservationError("Select an observed, enabled checkbox with a different state.")
+        guard = input_guard()
+        unchanged = guard.__enter__()
+        try:
+            deadline = min(deadline, expires)
+            self._check_action(window, expected, expected.checked)
+            if not unchanged() or time.monotonic() >= deadline:
+                raise ObservationError("Input or approval changed. Request a new preview.")
+            ticket = uuid4().hex
+            self.armed = (ticket, deadline, window, expected, checked, guard, unchanged)
+            return {"ticket": ticket, "observation_id": observation_id,
+                    "window": window.public(), "target": expected.public(window)}
+        except BaseException:
+            guard.__exit__(None, None, None)
+            raise
+
+    def execute_checkbox(self, ticket):
+        """Perform at most one native action and independently observe the result."""
+        armed, self.armed = self.armed, None
+        if armed is None or ticket != armed[0]:
+            raise ObservationError("The desktop action ticket is unavailable.")
+        _, deadline, window, expected, checked, guard, unchanged = armed
+        attempted = False
+
+        def permitted():
+            self.reader.permission()
+            return time.monotonic() < deadline and unchanged() and time.monotonic() < deadline
+
+        try:
+            if not permitted():
+                raise ObservationError("Input or approval changed. Request a new preview.")
+            actual = self._check_action(window, expected, expected.checked)
+            if not permitted():
+                raise ObservationError("Input or approval changed. Request a new preview.")
+            def before_effect():
+                nonlocal attempted
+                current = self._live(window)
+                allowed = (not attempted and self._in_window(actual, current)
+                           and self.reader.describe(actual.reference, labels=True) == expected.state
+                           and self.reader.checkbox_state(actual.reference) is expected.checked
+                           and self.reader.placement(current.reference, current.state) == "clear"
+                           and process_identity(current.process.pid) == current.process
+                           and permitted())
+                # No native action retry is permitted after admission.
+                if allowed:
+                    attempted = True
+                return allowed
+
+            self.reader.toggle_checkbox(actual.reference, expected.checked, before_effect)
+            if not attempted:
+                raise ObservationError("The native action did not start.")
+            # Some providers publish the result asynchronously. Retry only
+            # the observation, and only while the same target is unchanged.
+            for attempt in range(VERIFY_ATTEMPTS):
+                if not permitted():
+                    raise ObservationError("Input or approval changed during the action.")
+                observed = self._check_action(window, expected, checked, allow_previous=True)
+                if not permitted():
+                    raise ObservationError("Input or approval changed during the action.")
+                if observed.checked is checked:
+                    return {"state": "committed", "observation_id": uuid4().hex,
+                            "window": window.public(), "target": observed.public(window)}
+                if attempt + 1 < VERIFY_ATTEMPTS:
+                    time.sleep(min(VERIFY_INTERVAL, max(0, deadline - time.monotonic())))
+            raise ObservationError("The native checkbox result is unverified.")
+        except ObservationError as exc:
+            return {"state": "uncertain" if attempted else "aborted", "detail": str(exc)}
+        except Exception:
+            return {"state": "uncertain" if attempted else "aborted",
+                    "detail": "The native provider failed during the action."}
+        finally:
+            guard.__exit__(None, None, None)
+
     def dispatch(self, request):
         action = request.get("action")
+        if self.armed is not None and action != "execute_checkbox":
+            raise ObservationError("The armed desktop action requires its exact ticket.")
+        if action == "prepare_checkbox" and set(request) == {
+                "action", "observation_id", "control_id", "checked", "expires"}:
+            return self.prepare_checkbox(request["observation_id"], request["control_id"],
+                                         request["checked"], request["expires"])
+        if action == "execute_checkbox" and set(request) == {"action", "ticket"}:
+            return self.execute_checkbox(request["ticket"])
         if action == "list" and set(request) == {"action"}:
             return self.list_windows()
         if action == "grant" and set(request) == {"action", "window_id"}:

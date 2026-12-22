@@ -17,7 +17,7 @@ from typing import Any, Callable, Optional
 from emberos.config import ROOT_DIR
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, PolicyError,
                             authorize, normalize_arguments, path_observation,
-                            validate_value, OUTPUT_KEYS, DENIED, DESKTOP_READS, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY, ROOT_KEYS, PATH_KEYS, PATH_LIST_KEYS, ARGUMENT_LIMITS, UNREVIEWED_METRICS, REQUEST_ONLY, VALUE_SCHEMAS)
+                            validate_value, OUTPUT_KEYS, DENIED, DESKTOP_READS, DESKTOP_EFFECTS, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY, ROOT_KEYS, PATH_KEYS, PATH_LIST_KEYS, ARGUMENT_LIMITS, UNREVIEWED_METRICS, REQUEST_ONLY, VALUE_SCHEMAS)
 
 
 logger = logging.getLogger("emberos.tools")
@@ -40,6 +40,7 @@ class ToolResult:
     success: bool
     result: Any = None
     error: str = ""
+    status: str | None = None
 
     def to_dict(self) -> dict:
         return {"success": self.success, "result": self.result, "error": self.error}
@@ -57,11 +58,12 @@ class ToolDef:
 class ToolRegistry:
     """Central registry of callable tools."""
 
-    def __init__(self, task_manager=None, notes_manager=None, cancelled=lambda: False):
+    def __init__(self, task_manager=None, notes_manager=None, cancelled=lambda: False, snapshot_mgr=None):
         self.task_manager = task_manager
         self.notes_manager = notes_manager
         from emberos.desktop_observation import DesktopScope
         self.desktop = DesktopScope(cancelled)
+        self._snapshot_mgr = snapshot_mgr
         self._desktop_dispatch = threading.local()
         self._tools: dict[str, ToolDef] = {}
         self._register_builtins()
@@ -81,6 +83,13 @@ class ToolRegistry:
             return self.desktop.available
         if name == "ocr_shared_crop":
             return self.desktop.crop_available
+        if name in DESKTOP_EFFECTS:
+            if self._snapshot_mgr is None or self.desktop.checkbox_offer() is None:
+                return False
+            try:
+                return not self._snapshot_mgr.desktop_action_blocked()
+            except (OSError, ValueError):
+                return False
         if name in WINDOWS_ONLY and os.name != "nt":
             return False
         # These operations need a native permission or exact window identity
@@ -130,6 +139,12 @@ class ToolRegistry:
                     params[key]["constraint"] = "Absolute local path; no redirected paths."
                 if key in ARGUMENT_LIMITS:
                     params[key]["min"], params[key]["max"] = ARGUMENT_LIMITS[key]
+            if tool.name in DESKTOP_EFFECTS:
+                offer = self.desktop.checkbox_offer()
+                if offer is None:
+                    continue
+                params["observation_id"].update(enum=[offer[0]], maxLength=32)
+                params["control_id"].update(enum=offer[1], maxLength=32)
             result.append({"name": tool.name, "group": tool.group,
                            "description": tool.description, "parameters": params,
                            "effect": "read" if tool.name in READ_ONLY else "effect",
@@ -202,6 +217,8 @@ class ToolRegistry:
             observation = self.desktop.binding()
         if name == "ocr_shared_crop":
             observation = self.desktop.crop_binding()
+        if name in DESKTOP_EFFECTS:
+            observation = digest(self.desktop.checkbox_target(**args))
         if name in ("complete_task", "remove_task"):
             manager = self.task_manager() if self.task_manager else _get_task_manager()
             records = manager.select_ids([args["task_id"]])
@@ -251,6 +268,21 @@ class ToolRegistry:
                     output = _complete_task(manager, args["task_id"], expected=records[0])
                 else:
                     output = _run_task_tool(manager, name, args)
+            elif name in DESKTOP_EFFECTS:
+                if cancelled():
+                    return ToolResult(False, error="Stopped.")
+                self._desktop_dispatch.binding = (name, approval, self._snapshot_mgr, journal_job_id)
+                try:
+                    record = self._tools[name].func(**args)
+                finally:
+                    self._desktop_dispatch.binding = None
+                if record["state"] == "committed":
+                    return ToolResult(True, record)
+                detail = record.get("detail", "The native action result is unavailable.")
+                if record["state"] == "uncertain":
+                    detail += f" Review desktop action {record['id']} before a new desktop action."
+                    return ToolResult(False, record, detail, "uncertain")
+                return ToolResult(False, record, detail)
             elif name in DESKTOP_READS:
                 # A registered read has no public arguments. Bind the exact
                 # consumed approval to this dispatch on the current thread.
@@ -324,10 +356,25 @@ class ToolRegistry:
         return binding[1]
 
     def _observe_desktop(self):
-        return self.desktop.observe(self._approved_desktop_binding("observe_desktop"))
+        result = self.desktop.observe(self._approved_desktop_binding("observe_desktop"))
+        if self._snapshot_mgr is not None:
+            try:
+                if self._snapshot_mgr.desktop_action_blocked():
+                    result["action_blocked"] = "Review the uncertain desktop action before a new effect."
+            except (OSError, ValueError):
+                result["action_blocked"] = "The desktop action journal is unavailable."
+        return result
 
     def _ocr_shared_crop(self):
         return self.desktop.read_crop(self._approved_desktop_binding("ocr_shared_crop"))
+
+    def _set_desktop_checkbox(self, observation_id, control_id, checked):
+        binding = getattr(self._desktop_dispatch, "binding", None)
+        self._desktop_dispatch.binding = None
+        if binding is None or binding[0] != "set_desktop_checkbox":
+            raise PolicyError("The desktop action requires an exact approval.")
+        _, approval, journal, job_id = binding
+        return self.desktop.execute_checkbox(observation_id, control_id, checked, approval, journal, job_id)
 
     def _register_builtins(self) -> None:
         """Register all built-in tools."""
@@ -392,6 +439,18 @@ class ToolRegistry:
                         "Return exact window and control IDs, roles, bounds and states.",
             parameters={},
             func=self._observe_desktop,
+        )
+        self.register(
+            name="set_desktop_checkbox",
+            group="windows",
+            description="Set one enabled checkbox to a specified state in the shared window. "
+                        "Use the current observation and control IDs. Requires a separate approval.",
+            parameters={
+                "observation_id": {"type": "string", "description": "Current desktop observation ID"},
+                "control_id": {"type": "string", "description": "Observed checkbox control ID"},
+                "checked": {"type": "boolean", "description": "Required checked state"},
+            },
+            func=self._set_desktop_checkbox,
         )
         self.register(
             name="ocr_shared_crop",

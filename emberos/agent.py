@@ -16,7 +16,7 @@ from emberos.memory import ConversationStore, ContextWindowManager
 from emberos.snapshot import SnapshotManager
 from emberos.tools import ToolRegistry, RECOVERABLE_OUTPUTS
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL,
-                            PolicyError, authorize, digest, local_path, READ_ONLY, REQUEST_ONLY, DESKTOP_READS)
+                            PolicyError, authorize, digest, local_path, READ_ONLY, REQUEST_ONLY, DESKTOP_READS, DESKTOP_EFFECTS)
 from emberos.interpreter import interpret, validate_steps, validate_observations, MAX_OBSERVATION_ROUNDS
 from emberos.needle import route
 
@@ -53,7 +53,8 @@ class EmberAgent:
 
         self.tools = ToolRegistry(task_manager=lambda: self._task_mgr,
                                   notes_manager=lambda: self.notes_mgr,
-                                  cancelled=lambda: self._model_cancelled() or self._model_paused())
+                                  cancelled=lambda: self._model_cancelled() or self._model_paused(),
+                                  snapshot_mgr=self.snapshot_mgr)
         self.tools.register(
             "analyze_files", "Answer a question about selected documents.",
             {"file_paths": {"type": "array", "description": "Absolute file paths"},
@@ -447,6 +448,12 @@ class EmberAgent:
             if name in DESKTOP_READS:
                 scope = self.tools.desktop.review(name, observation)
                 lines.append("    Shared scope " + json.dumps(scope, ensure_ascii=True))
+            if name in DESKTOP_EFFECTS:
+                target = self.tools.desktop.checkbox_target(**args)
+                if digest(target) != observation:
+                    raise PolicyError("The checkbox observation changed.")
+                lines.append("    Exact checkbox " + json.dumps(target, ensure_ascii=True))
+                lines.append("    The application can make irreversible changes. Check the result in the application.")
             if call["depends_on"]:
                 lines.append(f"    After steps {', '.join(call['depends_on'])}")
             if (name not in READ_ONLY and name not in RECOVERABLE_OUTPUTS and
@@ -760,6 +767,8 @@ class EmberAgent:
         descriptors = registry.list_tools()
         validate = validate_observations if observations_only else validate_steps
         validate(calls, {item["name"]: item for item in descriptors})
+        if len(calls) != 1 and any(call["tool"] in DESKTOP_EFFECTS for call in calls):
+            raise PolicyError("Request each desktop action separately with a fresh observation.")
         prepared, decisions = [], []
         seen_effects = set()
         for call in calls:
@@ -885,14 +894,18 @@ class EmberAgent:
             if result.success:
                 status = ("requested" if call["tool"] in REQUEST_ONLY else
                           "model_answer" if call["tool"] in ("analyze_files", "summarize_file") else "settled")
-            output = result.result if result.success else result.error
+            if result.status == "uncertain":
+                status = "uncertain"
+                if job is not None:
+                    job.desktop_uncertain_id = result.result["id"]
+            output = result.result if result.success or status == "uncertain" else result.error
             recorded = self._record_outcome(call["tool"], call["params"], status, output, call=call)
             if job is not None:
                 job.report_progress(recorded["status"])
             if recorded["status"] == "incomplete":
                 results.append(recorded["detail"])
                 break
-            results.append(f"Step {call['id']}. " + (str(output) if result.success else f"Error: {output}"))
+            results.append(f"Step {call['id']}. " + (str(output) if result.success else f"Error: {result.error}"))
             if not result.success:
                 break
         return "\n".join(results) or "Stopped."
@@ -914,7 +927,7 @@ class EmberAgent:
             status = "incomplete"
             result = record["detail"]
         self._outcomes.append(record)
-        if status in ("failed", "incomplete"):
+        if status in ("failed", "incomplete", "uncertain"):
             self._failed(str(result))
         role = {"settled": "tool_result", "requested": "tool_request", "model_answer": "assistant"}.get(
             status, "tool_failure")
