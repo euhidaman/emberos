@@ -6,7 +6,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet("Auto", "NSIS", "WiX")]
-    [string]$Format = "Auto",
+    [string]$Format = "NSIS",
     [ValidatePattern('^\d{1,3}\.\d{1,3}\.\d{1,5}$')]
     [string]$Version = "1.0.0",
     [string]$PythonExecutable,
@@ -38,7 +38,7 @@ try {
     $versionParts = $Version.Split(".")
     if ([int]$versionParts[0] -gt 255 -or [int]$versionParts[1] -gt 255 -or
             [int]$versionParts[2] -gt 65535) {
-        throw "Use an MSI version in the range 0.0.0 to 255.255.65535."
+        throw "Use a version in the range 0.0.0 to 255.255.65535."
     }
 
     $programFolders = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) |
@@ -97,8 +97,8 @@ try {
     if ($Format -eq "NSIS") {
         $script = Join-Path $output "emberos.nsi"
         $setup = Join-Path $output "EmberOS-Windows-Setup.exe"
-        Invoke-Checked $python @("-B", $package, "nsis", $script, $setup, "--icon", $icon)
-        Invoke-Checked $nsis @($script)
+        Invoke-Checked $python @("-B", $package, "nsis", $script, $setup, "--icon", $icon, "--version", $Version)
+        Invoke-Checked $nsis @("/WX", $script)
     } else {
         $object = Join-Path $output "emberos.wixobj"
         $setup = Join-Path $output "EmberOS-Windows-Setup.msi"

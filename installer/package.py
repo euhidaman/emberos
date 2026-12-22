@@ -1,7 +1,7 @@
 """Build and install the offline source payload with the standard library."""
 import argparse
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
@@ -295,33 +295,58 @@ def nsis_quote(value):
     return str(value).replace("$", "$$").replace('"', '$\\"')
 
 
-def render_nsis(root, output, icon):
+def nsis_checks(paths):
+    return "\n".join(
+        f'    !insertmacro CheckPackagePath "${{PREFIX}}" "$INSTDIR\\{PureWindowsPath(path)}"'
+        for path in paths
+    )
+
+
+def render_nsis(root, output, icon, version="1.0.0"):
+    # Only the Windows EXE build needs the artwork module and Pillow.
+    from wizard_art import write_bitmaps
+
+    if (not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}", version)
+            or any(int(n) > limit for n, limit in zip(version.split("."), (255, 255, 65535)))):
+        raise ValueError("Use a version from 0.0.0 to 255.255.65535.")
+    version = ".".join(str(int(n)) for n in version.split("."))
     paths = source_paths(root)
+    parents = sorted({parent for relative in paths for parent in relative.parents
+                      if parent != Path(".")}, key=lambda path: (len(path.parts), path.as_posix()))
     install_lines = []
     uninstall_lines = []
+    last_directory = None
     for relative in paths:
-        directory = str(relative.parent).replace("/", "\\")
-        if directory == ".":
-            directory = ""
-        destination = "$INSTDIR" + ("\\" + directory if directory else "")
-        install_lines.append(f'    SetOutPath "{destination}"')
+        name = PureWindowsPath(relative)
+        if name.parent != last_directory:
+            destination = "$INSTDIR" + ("\\" + str(name.parent) if name.parent.parts else "")
+            install_lines.append(f'    SetOutPath "{destination}"')
+            install_lines.append("    IfErrors install_failed")
+            last_directory = name.parent
         if relative in CONFIG_FILES:
+            install_lines.append(f'    ${{IfNot}} ${{FileExists}} "$INSTDIR\\{name}"')
             install_lines.append("    SetOverwrite off")
         install_lines.append(f'    File "{nsis_quote(root / relative)}"')
+        install_lines.append("    IfErrors install_failed")
         if relative in CONFIG_FILES:
             install_lines.append("    SetOverwrite on")
+            install_lines.append("    ${EndIf}")
         else:
-            name = relative.as_posix().replace("/", "\\")
             uninstall_lines.append(f'    Delete "$INSTDIR\\{name}"')
-    parents = {parent for relative in paths if relative not in CONFIG_FILES
-               for parent in relative.parents if parent != Path(".")}
-    for parent in sorted(parents, key=lambda path: (-len(path.parts), path.as_posix())):
-        directory = parent.as_posix().replace("/", "\\")
-        uninstall_lines.append(f'    RMDir "$INSTDIR\\{directory}"')
+    # A locked file must stop removal. A folder with user files can stay.
+    uninstall_lines.append("    IfErrors remove_failed")
+    for parent in reversed(parents):
+        uninstall_lines.append(f'    RMDir "$INSTDIR\\{PureWindowsPath(parent)}"')
     template = (root / "installer/emberos.nsi.in").read_text(encoding="utf-8")
     if not icon.is_file():
         raise FileNotFoundError("Generate the blue installer icon before the NSIS build.")
-    return (template.replace("@OUTPUT@", nsis_quote(output))
+    header, sidebar = write_bitmaps(icon, output.parent)
+    return (template.replace("@VERSION@", version)
+            .replace("@CHECK_DIRECTORIES@", nsis_checks(parents))
+            .replace("@CHECK_FILES@", nsis_checks(paths))
+            .replace("@HEADER@", nsis_quote(header))
+            .replace("@SIDEBAR@", nsis_quote(sidebar))
+            .replace("@OUTPUT@", nsis_quote(output))
             .replace("@ICON@", nsis_quote(icon.resolve()))
             .replace("@INSTALL_PAYLOAD@", "\n".join(install_lines))
             .replace("@UNINSTALL_PAYLOAD@", "\n".join(uninstall_lines)))
@@ -338,6 +363,7 @@ def main():
     nsis.add_argument("script", type=Path)
     nsis.add_argument("output", type=Path)
     nsis.add_argument("--icon", required=True, type=Path)
+    nsis.add_argument("--version", default="1.0.0")
     args = parser.parse_args()
 
     try:
@@ -350,7 +376,8 @@ def main():
         elif args.command == "verify-wix":
             count = verify_wix(ROOT)
         else:
-            args.script.write_text(render_nsis(ROOT, args.output.absolute(), args.icon), encoding="utf-8-sig")
+            script = render_nsis(ROOT, args.output.absolute(), args.icon, args.version)
+            args.script.write_text(script, encoding="utf-8-sig")
             count = len(source_paths(ROOT))
         print(f"{args.command}: {count} package files.")
     except (OSError, ValueError, ElementTree.ParseError) as exc:

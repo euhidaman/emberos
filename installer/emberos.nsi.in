@@ -1,47 +1,662 @@
 Unicode true
 !include "MUI2.nsh"
+!include "nsDialogs.nsh"
+!include "LogicLib.nsh"
+
 !define MUI_ICON "@ICON@"
 !define MUI_UNICON "@ICON@"
+!define MUI_TEXTCOLOR "102B57"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP "@HEADER@"
+!define MUI_HEADERIMAGE_UNBITMAP "@HEADER@"
+!define MUI_HEADERIMAGE_BITMAP_STRETCH AspectFitHeight
+!define MUI_HEADERIMAGE_UNBITMAP_STRETCH AspectFitHeight
+!define MUI_WELCOMEFINISHPAGE_BITMAP "@SIDEBAR@"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "@SIDEBAR@"
+!define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH AspectFitHeight
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP_STRETCH AspectFitHeight
+!define MUI_ABORTWARNING
 
-Name "EmberOS-Windows"
+!define INSTALL_KEY "Software\EmberOS\NSIS"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\EmberOS"
+
+Name "EmberOS"
+Caption "EmberOS Setup"
+UninstallCaption "EmberOS Uninstall"
+BrandingText "Zevion Labs"
 OutFile "@OUTPUT@"
 InstallDir "$LOCALAPPDATA\EmberOS"
-InstallDirRegKey HKCU "Software\EmberOS\NSIS" "InstallDir"
+InstallDirRegKey HKCU "${INSTALL_KEY}" "InstallDir"
 RequestExecutionLevel user
+SetCompressor /SOLID lzma
+CRCCheck force
+AllowSkipFiles off
+ManifestDPIAware true
 
+VIProductVersion "@VERSION@.0"
+VIFileVersion "@VERSION@.0"
+VIAddVersionKey /LANG=1033 "ProductName" "EmberOS"
+VIAddVersionKey /LANG=1033 "CompanyName" "Zevion Labs"
+VIAddVersionKey /LANG=1033 "FileDescription" "EmberOS Setup"
+VIAddVersionKey /LANG=1033 "LegalCopyright" ""
+VIAddVersionKey /LANG=1033 "FileVersion" "@VERSION@"
+VIAddVersionKey /LANG=1033 "ProductVersion" "@VERSION@"
+
+Var FinishText
+Var SetupRequested
+Var PythonPath
+Var WheelPath
+Var FilesRadio
+Var SetupRadio
+Var PythonEdit
+Var PythonBrowse
+Var WheelsEdit
+Var WheelsBrowse
+Var CheckedPath
+Var PathOK
+Var ProbePath
+Var ExpectedType
+Var LocationMessage
+
+!define MUI_WELCOMEPAGE_TITLE "Welcome to EmberOS"
+!define MUI_WELCOMEPAGE_TEXT "Install EmberOS @VERSION@ for your account.$\r$\n$\r$\nFor offline setup, prepare Python 3.11 and a local folder of Windows wheels. You can also install the files now and finish setup later.$\r$\n$\r$\nClose EmberOS and stop its service before an update.$\r$\n$\r$\nSelect Next to continue."
 !insertmacro MUI_PAGE_WELCOME
+
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryLeave
+!define MUI_DIRECTORYPAGE_TEXT_TOP "Select a new or empty folder. To update EmberOS, use the current installation folder."
 !insertmacro MUI_PAGE_DIRECTORY
+Page custom OfflinePage OfflineLeave
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_TITLE "EmberOS files installed"
+!define MUI_FINISHPAGE_TEXT "$FinishText"
 !insertmacro MUI_PAGE_FINISH
 
+!define MUI_WELCOMEPAGE_TITLE "Remove EmberOS"
+!define MUI_WELCOMEPAGE_TEXT "Remove the EmberOS package and its Start menu shortcuts from your account.$\r$\n$\r$\nRemoval keeps your configuration, local dependencies, models, and user files.$\r$\n$\r$\nSelect Next to continue."
+!insertmacro MUI_UNPAGE_WELCOME
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
+!define MUI_FINISHPAGE_TITLE "EmberOS removal complete"
+!define MUI_FINISHPAGE_TEXT "The uninstaller removed the package and its shortcuts. It kept your configuration and local files."
+!insertmacro MUI_UNPAGE_FINISH
 
 !insertmacro MUI_LANGUAGE "English"
 
+; Check a local absolute path. Reject device paths, alternate streams, and reparse points.
+; The path can be absent. Check each existing parent before a file operation.
+!macro LocalPathFunction PREFIX
+Function ${PREFIX}CheckLocalPath
+    StrCpy $PathOK 0
+    ; Leave room for quotes, arguments and the script name in the NSIS command buffer.
+    StrLen $0 $CheckedPath
+    ${If} $0 > 240
+        Goto done
+    ${EndIf}
+    StrCpy $0 $CheckedPath 2 1
+    StrCmp $0 ":\" 0 done
+    StrCpy $0 $CheckedPath 3
+    System::Call 'shlwapi::PathGetDriveNumberW(w r0) i.r1'
+    StrCmp $1 -1 done
+    System::Call 'kernel32::GetDriveTypeW(w r0) i.r1'
+    ${If} $1 != 2
+    ${AndIf} $1 != 3
+    ${AndIf} $1 != 5
+        Goto done
+    ${EndIf}
+    StrCpy $0 3
+    ${Do}
+        StrCpy $1 $CheckedPath 1 $0
+        ${If} $1 == ""
+            ${ExitDo}
+        ${EndIf}
+        ${If} $1 == '$\"'
+        ${OrIf} $1 == ":"
+        ${OrIf} $1 == "*"
+        ${OrIf} $1 == "?"
+        ${OrIf} $1 == "|"
+        ${OrIf} $1 == "<"
+        ${OrIf} $1 == ">"
+        ${OrIf} $1 == "/"
+        ${OrIf} $1 == "$\r"
+        ${OrIf} $1 == "$\n"
+        ${OrIf} $1 == "$\t"
+            Goto done
+        ${EndIf}
+        IntOp $0 $0 + 1
+    ${Loop}
+
+    ClearErrors
+    GetFullPathName $CheckedPath "$CheckedPath"
+    IfErrors done
+    StrLen $1 $CheckedPath
+    ${If} $1 <= 3
+    ${OrIf} $1 > 240
+        Goto done
+    ${EndIf}
+    StrCpy $1 $CheckedPath 1 -1
+    ${If} $1 == "\"
+        StrCpy $CheckedPath $CheckedPath -1
+    ${EndIf}
+
+    StrCpy $0 $CheckedPath
+    ${Do}
+        StrLen $1 $0
+        ${If} $1 <= 3
+            ${ExitDo}
+        ${EndIf}
+        StrCpy $1 $0 1 -1
+        ${If} $1 == "."
+        ${OrIf} $1 == " "
+            Goto done
+        ${EndIf}
+        System::Call 'kernel32::GetFileAttributesW(w r0) i.r1 ?e'
+        Pop $3
+        ${If} $1 == -1
+            ${If} $3 != 2
+            ${AndIf} $3 != 3
+                Goto done
+            ${EndIf}
+        ${Else}
+            IntOp $2 $1 & 0x400
+            ${If} $2 != 0
+                Goto done
+            ${EndIf}
+            ${If} $0 != $CheckedPath
+                IntOp $2 $1 & 0x10
+                ${If} $2 == 0
+                    Goto done
+                ${EndIf}
+            ${EndIf}
+        ${EndIf}
+        ClearErrors
+        GetFullPathName $0 "$0\.."
+        IfErrors done
+    ${Loop}
+    StrCpy $PathOK 1
+done:
+FunctionEnd
+
+; Check only the paths that the package owns. Unrelated files can remain.
+; The renderer lists parent directories before their children.
+Function ${PREFIX}CheckPackagePath
+    StrCpy $PathOK 0
+    StrCpy $0 $ProbePath
+    System::Call 'kernel32::GetFileAttributesW(w r0) i.r1 ?e'
+    Pop $2
+    ${If} $1 == -1
+        ${If} $2 == 2
+        ${OrIf} $2 == 3
+            StrCpy $PathOK 1
+        ${EndIf}
+        Return
+    ${EndIf}
+    ; Reject reparse points and conflicts between files and folders.
+    IntOp $1 $1 & 0x410
+    StrCmp $1 $ExpectedType 0 done
+    ${If} $ExpectedType == 0
+        ; Do not overwrite a file that has another name outside the package.
+        System::Call 'kernel32::CreateFileW(w r0, i 0, i 7, p 0, i 3, i 0x00200000, p 0) p.r1'
+        StrCmp $1 -1 done
+        System::Alloc 52
+        Pop $2
+        ${If} $2 == 0
+            System::Call 'kernel32::CloseHandle(p r1)'
+            Return
+        ${EndIf}
+        System::Call 'kernel32::GetFileInformationByHandle(p r1, p r2) i.r3'
+        System::Call 'kernel32::CloseHandle(p r1)'
+        ${If} $3 != 0
+            ; NumberOfLinks follows ten 32-bit fields in BY_HANDLE_FILE_INFORMATION.
+            System::Call '*$2(i,i,i,i,i,i,i,i,i,i,i.r3)'
+        ${EndIf}
+        System::Free $2
+        StrCmp $3 1 0 done
+    ${EndIf}
+    StrCpy $PathOK 1
+done:
+FunctionEnd
+!macroend
+!insertmacro LocalPathFunction ""
+!insertmacro LocalPathFunction "un."
+
+!macro CheckPackagePath PREFIX PATH
+    StrCpy $ProbePath "${PATH}"
+    Call ${PREFIX}CheckPackagePath
+    StrCmp $PathOK 1 +2
+    Return
+!macroend
+
+!macro PackagePathsFunction PREFIX
+Function ${PREFIX}CheckPackagePaths
+    StrCpy $CheckedPath $INSTDIR
+    Call ${PREFIX}CheckLocalPath
+    StrCmp $PathOK 1 0 done
+    StrCmp $CheckedPath $INSTDIR 0 invalid
+    StrLen $0 $INSTDIR
+    ${If} $0 > 180
+        Goto invalid
+    ${EndIf}
+    StrCmp $SMPROGRAMS "" invalid
+    StrCpy $CheckedPath "$SMPROGRAMS\EmberOS"
+    Call ${PREFIX}CheckLocalPath
+    StrCmp $PathOK 1 0 done
+    IfFileExists "$INSTDIR\.emberos-update" invalid
+    IfFileExists "$INSTDIR\.emberos-update\*.*" invalid
+    IfFileExists "$INSTDIR\.git" invalid
+    IfFileExists "$INSTDIR\.git\*.*" invalid
+    StrCpy $ExpectedType 16
+    !insertmacro CheckPackagePath "${PREFIX}" "$INSTDIR"
+    !insertmacro CheckPackagePath "${PREFIX}" "$SMPROGRAMS\EmberOS"
+@CHECK_DIRECTORIES@
+    StrCpy $ExpectedType 0
+    !insertmacro CheckPackagePath "${PREFIX}" "$INSTDIR\Uninstall.exe"
+    !insertmacro CheckPackagePath "${PREFIX}" "$SMPROGRAMS\EmberOS\EmberOS Launch.lnk"
+    !insertmacro CheckPackagePath "${PREFIX}" "$SMPROGRAMS\EmberOS\EmberOS Setup.lnk"
+    !insertmacro CheckPackagePath "${PREFIX}" "$SMPROGRAMS\EmberOS\Uninstall.lnk"
+@CHECK_FILES@
+    Return
+invalid:
+    StrCpy $PathOK 0
+done:
+FunctionEnd
+!macroend
+!insertmacro PackagePathsFunction ""
+!insertmacro PackagePathsFunction "un."
+
+!macro InstallerMutex
+    System::Call 'kernel32::SetLastError(i 0)'
+    System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\ZevionLabs.EmberOS.Installer") p.r0 ?e'
+    Pop $1
+    ${If} $0 == 0
+    ${OrIf} $1 == 183
+        MessageBox MB_OK|MB_ICONEXCLAMATION "Close the other EmberOS installer or uninstaller and try again." /SD IDOK
+        SetErrorLevel 1
+        Abort
+    ${EndIf}
+!macroend
+
+Function .onInit
+    SetShellVarContext current
+    !insertmacro InstallerMutex
+    StrCpy $SetupRequested 0
+FunctionEnd
+
+Function ValidateInstallLocation
+    StrCpy $LocationMessage "Select a local folder without redirected paths."
+    StrCpy $CheckedPath $INSTDIR
+    Call CheckLocalPath
+    StrCmp $PathOK 1 0 done
+    StrCpy $INSTDIR $CheckedPath
+
+    ReadRegStr $4 HKCU "${INSTALL_KEY}" "InstallDir"
+    ${If} $4 != ""
+    ${AndIf} $4 != $INSTDIR
+        StrCpy $LocationMessage "Use your current EmberOS installation folder: $4"
+        StrCpy $PathOK 0
+        Goto done
+    ${EndIf}
+
+    ${If} $4 == ""
+        IfFileExists "$SMPROGRAMS\EmberOS\EmberOS Launch.lnk" conflict
+        IfFileExists "$SMPROGRAMS\EmberOS\EmberOS Setup.lnk" conflict
+        IfFileExists "$SMPROGRAMS\EmberOS\Uninstall.lnk" conflict
+        ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "UninstallString"
+        StrCmp $0 "" +2
+        Goto conflict
+    ${EndIf}
+
+    ; A registered installation can contain files. Other destinations must be empty.
+    StrCpy $0 $INSTDIR
+    System::Call 'kernel32::GetFileAttributesW(w r0) i.r1'
+    ${If} $1 != -1
+        IntOp $1 $1 & 0x10
+        ${If} $1 == 0
+            StrCpy $PathOK 0
+            StrCpy $LocationMessage "Select a folder. A file already uses this path."
+            Goto done
+        ${EndIf}
+        ${If} $4 != ""
+            IfFileExists "$INSTDIR\Uninstall.exe" 0 check_empty
+            ; Keep partial installs removable. Older releases have a payload manifest.
+            ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+            StrCmp $0 $INSTDIR check_paths
+            IfFileExists "$INSTDIR\installer\payload.txt" check_paths
+        ${EndIf}
+check_empty:
+        ClearErrors
+        FindFirst $0 $1 "$INSTDIR\*"
+        ${If} ${Errors}
+            StrCpy $PathOK 0
+        ${Else}
+            ${Do}
+                ${If} $1 != "."
+                ${AndIf} $1 != ".."
+                    StrCpy $PathOK 0
+                    ${ExitDo}
+                ${EndIf}
+                ClearErrors
+                FindNext $0 $1
+                ${If} ${Errors}
+                    ${ExitDo}
+                ${EndIf}
+            ${Loop}
+            FindClose $0
+        ${EndIf}
+        ${If} $PathOK == 0
+            StrCpy $LocationMessage "This folder contains files. Select an empty folder or the registered EmberOS installation."
+            Goto done
+        ${EndIf}
+    ${EndIf}
+    Goto check_paths
+conflict:
+    StrCpy $PathOK 0
+    StrCpy $LocationMessage "The Start menu or Installed apps already has an EmberOS entry. Check the previous installation."
+    Return
+check_paths:
+    StrCpy $LocationMessage "Check the folder length, file permissions, links, and incomplete updates. Use a local installation path of at most 180 characters."
+    Call CheckPackagePaths
+done:
+FunctionEnd
+
+Function DirectoryLeave
+    Call ValidateInstallLocation
+    ${If} $PathOK != 1
+        MessageBox MB_OK|MB_ICONEXCLAMATION "$LocationMessage"
+        Abort
+    ${EndIf}
+FunctionEnd
+
+Function OfflinePage
+    !insertmacro MUI_HEADER_TEXT "Offline setup" "Choose when to prepare EmberOS for use."
+    nsDialogs::Create 1018
+    Pop $0
+    ${If} $0 == error
+        MessageBox MB_OK|MB_ICONSTOP "Windows could not open the offline setup page. Restart the installer."
+        SetErrorLevel 1
+        Quit
+    ${EndIf}
+
+    ${NSD_CreateFirstRadioButton} 0 0 100% 12u "Install &files only"
+    Pop $FilesRadio
+    ${NSD_CreateLabel} 12u 14u 92% 12u "Set up the local environment later."
+    Pop $0
+    ${NSD_CreateAdditionalRadioButton} 0 32u 100% 12u "Install files and &set up now"
+    Pop $SetupRadio
+    ${NSD_CreateLabel} 12u 48u 92% 10u "&Python 3.11 executable"
+    Pop $0
+    ${NSD_CreateText} 12u 59u 76% 13u "$PythonPath"
+    Pop $PythonEdit
+    ${NSD_CreateBrowseButton} 82% 58u 18% 15u "B&rowse..."
+    Pop $PythonBrowse
+    ${NSD_CreateLabel} 12u 78u 92% 10u "Local &wheel folder"
+    Pop $0
+    ${NSD_CreateText} 12u 89u 76% 13u "$WheelPath"
+    Pop $WheelsEdit
+    ${NSD_CreateBrowseButton} 82% 88u 18% 15u "Br&owse..."
+    Pop $WheelsBrowse
+    ${NSD_CreateLabel} 12u 110u 92% 27u "Use trusted local files. Setup checks Python and installs local wheels. The EXE contains no Python or models."
+    Pop $0
+
+    ${NSD_OnClick} $FilesRadio OfflineChoiceChanged
+    ${NSD_OnClick} $SetupRadio OfflineChoiceChanged
+    ${NSD_OnClick} $PythonBrowse ChoosePython
+    ${NSD_OnClick} $WheelsBrowse ChooseWheels
+    ${NSD_OnChange} $PythonEdit SaveOfflinePaths
+    ${NSD_OnChange} $WheelsEdit SaveOfflinePaths
+    ${If} $SetupRequested == ${BST_CHECKED}
+        ${NSD_Check} $SetupRadio
+    ${Else}
+        ${NSD_Check} $FilesRadio
+    ${EndIf}
+    Call UpdateOfflineControls
+    nsDialogs::Show
+FunctionEnd
+
+Function OfflineChoiceChanged
+    Pop $0
+    Call UpdateOfflineControls
+FunctionEnd
+
+Function UpdateOfflineControls
+    ${NSD_GetState} $SetupRadio $SetupRequested
+    EnableWindow $PythonEdit $SetupRequested
+    EnableWindow $PythonBrowse $SetupRequested
+    EnableWindow $WheelsEdit $SetupRequested
+    EnableWindow $WheelsBrowse $SetupRequested
+FunctionEnd
+
+Function SaveOfflinePaths
+    Pop $0
+    ${NSD_GetText} $PythonEdit $PythonPath
+    ${NSD_GetText} $WheelsEdit $WheelPath
+FunctionEnd
+
+Function ChoosePython
+    Pop $0
+    ${NSD_GetText} $PythonEdit $PythonPath
+    nsDialogs::SelectFileDialog open "$PythonPath" "Python 3.11 (python.exe)|python.exe;python3.11.exe"
+    Pop $0
+    ${If} $0 != error
+        ${NSD_SetText} $PythonEdit "$0"
+    ${EndIf}
+FunctionEnd
+
+Function ChooseWheels
+    Pop $0
+    ${NSD_GetText} $WheelsEdit $WheelPath
+    nsDialogs::SelectFolderDialog "Select the local wheel folder" "$WheelPath"
+    Pop $0
+    ${If} $0 != error
+        ${NSD_SetText} $WheelsEdit "$0"
+    ${EndIf}
+FunctionEnd
+
+Function ValidateOfflineInputs
+    StrCpy $LocationMessage "Select a local Python 3.11 executable."
+    StrCpy $CheckedPath $PythonPath
+    Call CheckLocalPath
+    StrCmp $PathOK 1 0 done
+    StrCpy $PathOK 0
+    StrCpy $PythonPath $CheckedPath
+    StrCpy $0 $PythonPath 11 -11
+    StrCmp $0 "\python.exe" python_name_ok
+    StrCpy $0 $PythonPath 15 -15
+    StrCmp $0 "\python3.11.exe" 0 done
+python_name_ok:
+    StrCpy $0 $PythonPath
+    System::Call 'kernel32::GetFileAttributesW(w r0) i.r1'
+    StrCmp $1 -1 done
+    IntOp $1 $1 & 0x10
+    StrCmp $1 0 0 done
+
+    StrCpy $LocationMessage "Select a local folder that contains wheel files."
+    StrCpy $CheckedPath $WheelPath
+    Call CheckLocalPath
+    StrCmp $PathOK 1 0 done
+    StrCpy $PathOK 0
+    StrCpy $WheelPath $CheckedPath
+    StrCpy $0 $WheelPath
+    System::Call 'kernel32::GetFileAttributesW(w r0) i.r1'
+    StrCmp $1 -1 done
+    IntOp $1 $1 & 0x10
+    StrCmp $1 0 done
+    ClearErrors
+    FindFirst $0 $1 "$WheelPath\*.whl"
+    IfErrors done
+    ${Do}
+        StrCpy $2 "$WheelPath\$1"
+        System::Call 'kernel32::GetFileAttributesW(w r2) i.r3'
+        IntOp $3 $3 & 0x410
+        ${If} $3 == 0
+            StrCpy $PathOK 1
+        ${Else}
+            StrCpy $PathOK 0
+            ${ExitDo}
+        ${EndIf}
+        ClearErrors
+        FindNext $0 $1
+        ${If} ${Errors}
+            ${ExitDo}
+        ${EndIf}
+    ${Loop}
+    FindClose $0
+done:
+FunctionEnd
+
+Function OfflineLeave
+    ${NSD_GetState} $SetupRadio $SetupRequested
+    ${NSD_GetText} $PythonEdit $PythonPath
+    ${NSD_GetText} $WheelsEdit $WheelPath
+    ${If} $SetupRequested == ${BST_CHECKED}
+        Call ValidateOfflineInputs
+        ${If} $PathOK != 1
+            MessageBox MB_OK|MB_ICONEXCLAMATION "$LocationMessage"
+            Abort
+        ${EndIf}
+        ; Check the version only after the user requests offline setup.
+        nsExec::ExecToStack /TIMEOUT=15000 "$\"$PythonPath$\" -I -S -B -c $\"import sys, venv, ensurepip; sys.stdout.write(sys.platform + '-' + str(sys.version_info.major) + '.' + str(sys.version_info.minor))$\""
+        Pop $0
+        Pop $1
+        ${If} $0 != "0"
+        ${OrIf} $1 != "win32-3.11"
+            MessageBox MB_OK|MB_ICONEXCLAMATION "Select native Windows Python 3.11 with venv and pip from local media."
+            Abort
+        ${EndIf}
+    ${EndIf}
+FunctionEnd
+
 Section "Install"
     SetShellVarContext current
+    Call ValidateInstallLocation
+    ${If} $PathOK != 1
+        MessageBox MB_OK|MB_ICONSTOP "$LocationMessage" /SD IDOK
+        SetErrorLevel 1
+        Abort
+    ${EndIf}
+
+    ; Record ownership before extraction so the user can remove a partial installation.
+    ClearErrors
+    SetOutPath "$INSTDIR"
+    IfErrors install_failed
+    WriteUninstaller "$INSTDIR\Uninstall.exe"
+    IfErrors install_failed
+    WriteRegStr HKCU "${INSTALL_KEY}" "InstallDir" "$INSTDIR"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "EmberOS"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "@VERSION@"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "Zevion Labs"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" '$\"$INSTDIR\Uninstall.exe$\",0'
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '$\"$INSTDIR\Uninstall.exe$\" /S'
+    WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
+    WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+    IfErrors install_failed
+
     SetOverwrite on
 @INSTALL_PAYLOAD@
 
     SetOutPath "$INSTDIR"
     CreateDirectory "$SMPROGRAMS\EmberOS"
-    WriteUninstaller "$INSTDIR\Uninstall.exe"
-    CreateShortCut "$SMPROGRAMS\EmberOS\EmberOS Launch.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-ExecutionPolicy Bypass -File $\"$INSTDIR\scripts\windows\launch.ps1$\"" "$INSTDIR\Uninstall.exe"
-    CreateShortCut "$SMPROGRAMS\EmberOS\EmberOS Setup.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-ExecutionPolicy Bypass -File $\"$INSTDIR\scripts\windows\setup.ps1$\"" "$INSTDIR\Uninstall.exe" 0 SW_SHOWNORMAL "" "Run first-time setup"
-    WriteRegStr HKCU "Software\EmberOS\NSIS" "InstallDir" "$INSTDIR"
+    IfErrors install_failed
+    CreateShortCut "$SMPROGRAMS\EmberOS\EmberOS Launch.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile -File $\"$INSTDIR\scripts\windows\launch.ps1$\"" "$INSTDIR\Uninstall.exe" 0 SW_SHOWNORMAL "" "Launch EmberOS"
+    CreateShortCut "$SMPROGRAMS\EmberOS\EmberOS Setup.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile -File $\"$INSTDIR\scripts\windows\setup.ps1$\" -SkipShortcuts" "$INSTDIR\Uninstall.exe" 0 SW_SHOWNORMAL "" "Run first-time setup"
     CreateShortCut "$SMPROGRAMS\EmberOS\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
+    IfErrors install_failed
+
+    StrCpy $FinishText "You chose files only. This run did not set up Python.$\r$\n$\r$\nFor first use, open this installer again. Select Install files and set up now. Use local Python 3.11 and the wheel folder."
+    IfSilent install_done
+    StrCmp $SetupRequested ${BST_CHECKED} 0 install_done
+
+    SetDetailsView show
+    DetailPrint "Check local setup files..."
+    Call ValidateOfflineInputs
+    ${If} $PathOK != 1
+        Goto setup_failed
+    ${EndIf}
+    ; The setup script can reuse an interpreter from a previous installation.
+    StrCpy $LocationMessage "Check the local Python environment for redirected paths."
+    StrCpy $CheckedPath "$INSTDIR\env\python-embed\python.exe"
+    Call CheckLocalPath
+    StrCmp $PathOK 1 0 setup_failed
+    StrCpy $CheckedPath "$INSTDIR\env\venv\Scripts\python.exe"
+    Call CheckLocalPath
+    StrCmp $PathOK 1 0 setup_failed
+    StrCpy $LocationMessage "Check Windows PowerShell, Python 3.11 and the local wheels."
+    DetailPrint "Set up the local Python environment..."
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -File "$INSTDIR\scripts\windows\setup.ps1" -PythonExecutable "$PythonPath" -OfflineWheels "$WheelPath" -SkipShortcuts'
+    Pop $0
+    ${If} $0 != "0"
+        DetailPrint "Local setup failed. Exit code: $0"
+        Goto setup_failed
+    ${EndIf}
+    DetailPrint "Local setup is complete."
+    StrCpy $FinishText "The local Python environment is ready.$\r$\n$\r$\nOpen EmberOS Launch from the Start menu. Select Task control from the tray menu."
+    Goto install_done
+
+setup_failed:
+    SetDetailsView show
+    DetailPrint "$LocationMessage"
+    DetailPrint "The files remain installed. Check the error before you retry."
+    MessageBox MB_OK|MB_ICONSTOP "Local setup failed. The files remain installed.$\r$\n$\r$\nCheck the details and your local media. Run this installer again before the first launch." /SD IDOK
+    SetErrorLevel 2
+    Abort
+
+install_failed:
+    MessageBox MB_OK|MB_ICONSTOP "Installation failed. Check the setup details and try again." /SD IDOK
+    SetErrorLevel 1
+    Abort
+install_done:
 SectionEnd
+
+Function un.onInit
+    SetShellVarContext current
+    !insertmacro InstallerMutex
+    ReadRegStr $0 HKCU "${INSTALL_KEY}" "InstallDir"
+    ReadRegStr $1 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+    ${If} $0 == ""
+    ${OrIf} $1 != $INSTDIR
+    ${OrIf} $0 != $INSTDIR
+        MessageBox MB_OK|MB_ICONSTOP "This folder does not match your registered EmberOS installation." /SD IDOK
+        SetErrorLevel 1
+        Abort
+    ${EndIf}
+    Call un.CheckPackagePaths
+    ${If} $PathOK != 1
+        MessageBox MB_OK|MB_ICONSTOP "A package path is redirected or invalid. Check the installation folder before removal." /SD IDOK
+        SetErrorLevel 1
+        Abort
+    ${EndIf}
+FunctionEnd
 
 Section "Uninstall"
     SetShellVarContext current
+    Call un.CheckPackagePaths
+    ${If} $PathOK != 1
+        MessageBox MB_OK|MB_ICONSTOP "A package path is redirected or invalid. Check the installation folder before removal." /SD IDOK
+        SetErrorLevel 1
+        Abort
+    ${EndIf}
+    SetOutPath "$TEMP"
+    ClearErrors
     ; Remove only package resources. Keep configuration and local user files.
 @UNINSTALL_PAYLOAD@
-    Delete "$INSTDIR\Uninstall.exe"
+    ClearErrors
     Delete "$SMPROGRAMS\EmberOS\EmberOS Launch.lnk"
     Delete "$SMPROGRAMS\EmberOS\EmberOS Setup.lnk"
     Delete "$SMPROGRAMS\EmberOS\Uninstall.lnk"
+    IfErrors remove_failed
+    Delete "$INSTDIR\Uninstall.exe"
+    IfErrors remove_failed
     RMDir "$SMPROGRAMS\EmberOS"
-    DeleteRegKey HKCU "Software\EmberOS\NSIS"
+    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+    DeleteRegKey HKCU "${INSTALL_KEY}"
     RMDir "$INSTDIR"
+    Goto removed
+
+remove_failed:
+    MessageBox MB_OK|MB_ICONSTOP "Removal failed. Close EmberOS and stop the service. Check file permissions before you retry." /SD IDOK
+    SetErrorLevel 1
+    Abort
+removed:
 SectionEnd

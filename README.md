@@ -8,11 +8,34 @@ EmberOS is a private desktop assistant for Windows, Linux, and macOS. It uses lo
 
 ## Quick start
 
-Use native Python 3.11 and an authorized directory of local wheels for your OS and CPU architecture. Set `EMBER_WHEELS` to the absolute path of that directory. Install Tk from local media for the portable desktop. Stop the service before setup. No model download is necessary for startup.
+The Windows EXE can install the files and set up the local CPU environment. The [offline package guide](docs/packaging.md) also covers portable installation, upgrades, and removal.
 
-Run the commands from the project directory. See the [offline package guide](docs/packaging.md) for installation from local media, upgrades, and removal.
+### Windows EXE
 
-### Linux and macOS
+**Caution.** This build has no digital signature. Verify the EXE hash against the trusted release record before use. Use only trusted local Python and wheel files.
+
+1. Install native Python 3.11 for Windows with pip, venv, and Tk from local media.
+2. Prepare the [Windows wheels](docs/packaging.md#windows-exe) for your CPU architecture.
+3. Stop the service before an upgrade.
+4. Close all EmberOS clients.
+5. Open `EmberOS-Windows-Setup.exe` as the current user.
+6. Accept the default folder or select a new local folder.
+7. On **Offline setup**, select **Install files and set up now**.
+8. Select the installed `python.exe`.
+9. Select the local wheel folder.
+10. Select **Install**.
+11. After setup succeeds, open **EmberOS Launch** from the Start menu.
+12. Select **Task control** from the tray menu.
+
+The wizard uses Windows PowerShell 5.1. The default folder is `%LOCALAPPDATA%\EmberOS`. The EXE contains no Python interpreter, wheels, speech engine, model, or model runtime. CPU startup needs no model.
+
+**Install files only** defers setup. For first use, run the EXE again with local media or follow the [manual setup procedure](docs/packaging.md#manual-windows-setup). Use the same procedure if setup fails.
+
+### Source packages
+
+Use native Python 3.11 and local wheels for your OS and CPU architecture. Set `EMBER_WHEELS` to the absolute path of the wheel folder. Install Tk from local media for the portable desktop. Stop the service before setup. Run the commands from the project directory.
+
+#### Linux and macOS
 
 ```sh
 python3.11 -B scripts/portable.py setup --wheels "$EMBER_WHEELS"
@@ -28,11 +51,11 @@ python -B -m emberos.cli status
 python -B -m emberos.gui
 ```
 
-### Windows
+#### Windows from source
 
 For CLI and Tk with the base wheels, use the [portable setup](docs/packaging.md#windows).
 
-Use PowerShell 5.1 or later. The Windows setup uses an existing embedded Python or native Python 3.11. Shortcut creation requires the Windows .NET Framework compiler.
+Use Windows PowerShell 5.1. The optional WPF shortcuts require the .NET Framework 4.8 compiler.
 
 ```powershell
 .\scripts\windows\setup.ps1 -OfflineWheels $env:EMBER_WHEELS -CpuOnly

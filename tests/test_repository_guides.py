@@ -1,4 +1,5 @@
 """Static checks for documentation and installer resources."""
+import hashlib
 import re
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -143,6 +144,71 @@ class RepositoryGuides(unittest.TestCase):
         self.assertTrue(all(path.parts[0] not in {"env", "models", "data", "logs", "build", "tests"}
                             for path in installed))
 
+    def test_nsis_release_artwork_and_metadata(self):
+        from PIL import Image, ImageOps
+
+        builder = (ROOT_DIR / "installer/build_installer.ps1").read_text(encoding="utf-8")
+        self.assertIn('[string]$Format = "NSIS"', builder)
+        self.assertIn('"--version", $Version', builder)
+        logo = ROOT_DIR / "installer/assets/zevion-logo.png"
+        self.assertEqual(hashlib.sha256(logo.read_bytes()).hexdigest(),
+                         "1c0a5e404bf899d5e5acac1517cc4292e21275b3f51ea33b756182339a529b7b")
+        with tempfile.TemporaryDirectory(prefix="EmberOS setup ") as directory:
+            root = Path(directory).resolve()
+            script = root / "EmberOS.nsi"
+            icon = root / "blue.ico"
+            output = root / "EmberOS-Windows-Setup.exe"
+            subprocess.run([sys.executable, "-B", ROOT_DIR / "scripts/generate_icon.py", icon],
+                           cwd=root, check=True, capture_output=True, timeout=20)
+            subprocess.run([sys.executable, "-B", ROOT_DIR / "installer/package.py",
+                            "nsis", script, output, "--icon", icon, "--version", "2.17.609"],
+                           cwd=root, check=True, capture_output=True, timeout=20)
+            text = script.read_text(encoding="utf-8-sig")
+            self.assertNotRegex(text, r"@[A-Z_]+@")
+            self.assertIn('VIProductVersion "2.17.609.0"', text)
+            self.assertIn('VIFileVersion "2.17.609.0"', text)
+            for key, value in (("CompanyName", "Zevion Labs"), ("ProductName", "EmberOS"),
+                               ("FileVersion", "2.17.609"), ("ProductVersion", "2.17.609")):
+                self.assertIn(f'VIAddVersionKey /LANG=1033 "{key}" "{value}"', text)
+            for key, value in (("Publisher", "Zevion Labs"), ("DisplayVersion", "2.17.609"),
+                               ("DisplayName", "EmberOS")):
+                self.assertIn(f'WriteRegStr HKCU "${{UNINSTALL_KEY}}" "{key}" "{value}"', text)
+            for name, size, keys in (
+                    ("header", (150, 57), ("HEADERIMAGE_BITMAP", "HEADERIMAGE_UNBITMAP")),
+                    ("sidebar", (164, 314), ("WELCOMEFINISHPAGE_BITMAP", "UNWELCOMEFINISHPAGE_BITMAP"))):
+                path = root / f"EmberOS-{name}.bmp"
+                for key in keys:
+                    self.assertIn(f'!define MUI_{key} "{str(path).replace("$", "$$")}"', text)
+                self.assertEqual(int.from_bytes(path.read_bytes()[28:30], "little"), 24)
+                with Image.open(path) as bitmap:
+                    self.assertEqual((bitmap.format, bitmap.size), ("BMP", size))
+                    if name == "header":
+                        with Image.open(logo) as original:
+                            mark = original.convert("RGBA")
+                        mark = ImageOps.contain(mark.crop(mark.getchannel("A").getbbox()),
+                                                (124, 42), Image.Resampling.LANCZOS)
+                        expected = Image.new("RGB", size, "white")
+                        expected.paste(mark, (75 - mark.width // 2, 28 - mark.height // 2), mark)
+                        self.assertEqual(bitmap.tobytes(), expected.tobytes())
+                    else:
+                        red, green, blue = bitmap.getpixel((0, 0))
+                        self.assertLess(red, green)
+                        self.assertLess(green, blue)
+                        self.assertGreater(len(bitmap.getcolors(100000)), 256)
+
+    def test_nsis_rejects_invalid_versions_before_output(self):
+        with tempfile.TemporaryDirectory(prefix="EmberOS versions ") as directory:
+            root = Path(directory)
+            for version in ("1.2", "1.2.3.4", "256.0.0", "0.256.0", "1.2.65536", '1.0.0"'):
+                with self.subTest(version=version):
+                    result = subprocess.run(
+                        [sys.executable, "-B", ROOT_DIR / "installer/package.py", "nsis",
+                         root / "build.nsi", root / "Setup.exe", "--icon", ROOT_DIR / "desktop/EmberOS.ico",
+                         "--version", version], cwd=root, capture_output=True, text=True, timeout=20)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Use a version", result.stderr)
+                    self.assertEqual(list(root.iterdir()), [])
+
     def test_nsis_destinations_and_shortcuts(self):
         with tempfile.TemporaryDirectory(prefix="emberos NSIS ") as directory:
             script_path = Path(directory) / "emberos.nsi"
@@ -163,7 +229,13 @@ class RepositoryGuides(unittest.TestCase):
             for define in ("MUI_ICON", "MUI_UNICON"):
                 self.assertIn(f'!define {define} "{quoted}"', script)
 
+        self.assertIn('VIProductVersion "1.0.0.0"', script)
         self.assertIn("RequestExecutionLevel user", script)
+        self.assertIn("AllowSkipFiles off", script)
+        self.assertIn("CRCCheck force", script)
+        self.assertNotIn("-ExecutionPolicy", script)
+        self.assertNotIn("RMDir /r", script)
+        self.assertNotIn("HKLM", script)
         install = script.split('Section "Install"\n', 1)[1].split("SectionEnd", 1)[0]
         uninstall = script.split('Section "Uninstall"\n', 1)[1].split("SectionEnd", 1)[0]
         installed = set()
@@ -191,6 +263,14 @@ class RepositoryGuides(unittest.TestCase):
                     preserved.add(target)
 
         self.assert_installed_paths(installed)
+        # The same checks protect each package file and its parents in both sections.
+        checks = {PurePosixPath(name.replace("\\", "/")) for name in re.findall(
+            r'!insertmacro CheckPackagePath "\$\{PREFIX\}" "\$INSTDIR\\([^"]+)"', script)}
+        parents = {folder for path in installed for folder in path.parents if folder.parts}
+        self.assertEqual(checks, installed | parents | {PurePosixPath("Uninstall.exe")})
+        self.assertLess(install.index("Call ValidateInstallLocation"), install.index("WriteUninstaller"))
+        self.assertLess(uninstall.index("Call un.CheckPackagePaths"), uninstall.index("Delete "))
+        self.assertLess(uninstall.index("IfErrors remove_failed"), uninstall.index("DeleteRegKey"))
         self.assertEqual(preserved, {PurePosixPath("config/default.json"),
                                      PurePosixPath("config/emberos.toml")})
         deleted = {PurePosixPath(path.replace("\\", "/")) for path in
@@ -219,6 +299,32 @@ class RepositoryGuides(unittest.TestCase):
         for link in links:
             self.assertIn(f'Delete "{link}"', uninstall)
         self.assertIn(r'RMDir "$SMPROGRAMS\EmberOS"', uninstall)
+
+    def test_offline_wizard_requires_consent_and_stops_on_failure(self):
+        template = (ROOT_DIR / "installer/emberos.nsi.in").read_text(encoding="utf-8")
+        self.assertIn("Page custom OfflinePage OfflineLeave", template)
+        self.assertIn("nsDialogs::SelectFileDialog", template)
+        self.assertIn("nsDialogs::SelectFolderDialog", template)
+        self.assertIn(r'FindFirst $0 $1 "$WheelPath\*.whl"', template)
+        self.assertIn("StrCpy $SetupRequested 0", template)
+        leave = template.split("Function OfflineLeave\n")[1].split("FunctionEnd")[0]
+        self.assertLess(leave.index("${If} $SetupRequested == ${BST_CHECKED}"),
+                        leave.index("Call ValidateOfflineInputs"))
+        self.assertLess(leave.index("Call ValidateOfflineInputs"), leave.index("nsExec::ExecToStack"))
+        self.assertIn('${OrIf} $1 != "win32-3.11"', leave)
+        install = template.split('Section "Install"\n')[1].split("SectionEnd")[0]
+        start = install.index("nsExec::ExecToLog")
+        for guard in ("IfSilent install_done", "StrCmp $SetupRequested ${BST_CHECKED} 0 install_done",
+                      "Call ValidateOfflineInputs"):
+            self.assertLess(install.index(guard), start)
+        command = install[start:].splitlines()[0]
+        self.assertIn(r'"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive', command)
+        self.assertIn(r'-File "$INSTDIR\scripts\windows\setup.ps1" -PythonExecutable "$PythonPath" '
+                      r'-OfflineWheels "$WheelPath" -SkipShortcuts', command)
+        self.assertRegex(install[start:], r'Pop \$0\s+\$\{If\} \$0 != "0"\s+DetailPrint "[^"]+"\s+Goto setup_failed')
+        failure = install.split("\nsetup_failed:\n")[1].split("\ninstall_failed:\n")[0]
+        self.assertRegex(failure, r"SetErrorLevel [1-9]\d*\s+Abort\s*$")
+        self.assertNotIn("install_done", failure)
 
     def test_current_script_references(self):
         active = [path for path in self.guide_paths() if "history" not in path.parts]
