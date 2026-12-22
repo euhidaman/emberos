@@ -491,7 +491,7 @@ class ToolRegistry:
         self.register(
             name="system_uptime",
             group='system',
-            description="Get how long the system has been running",
+            description="Report elapsed time since system boot.",
             parameters={},
             func=_tool_system_uptime,
         )
@@ -537,7 +537,7 @@ class ToolRegistry:
         self.register(
             name="grep_folder",
             group='documents',
-            description="Search for a text pattern or regex inside all readable files in a folder (PDFs, DOCX, TXT, etc.)",
+            description="Search text or a regex in readable documents at the top level of a folder. Results have a file limit.",
             parameters={
                 "folder": {"type": "string", "description": "Folder path to search in"},
                 "pattern": {"type": "string", "description": "Regex or literal search pattern"},
@@ -860,7 +860,7 @@ class ToolRegistry:
         self.register(
             name="list_tasks",
             group='tasks',
-            description="List pending or all tasks",
+            description="List pending tasks in the local database. The show_all option includes completed tasks.",
             parameters={
                 "show_all": {"type": "boolean", "description": "Show completed tasks too (default: false)"},
             },
@@ -897,9 +897,8 @@ class ToolRegistry:
             name="batch_read_folder",
             group='document_output',
             description=(
-                "Read all readable documents in a folder "
-                "(PDF, DOCX, XLSX, PPTX, TXT, CSV, Markdown, etc.) "
-                "and return their combined text content"
+                "Read text from readable documents at the top level of a folder. "
+                "Results have size limits and include skipped entries."
             ),
             parameters={
                 "folder": {"type": "string", "description": "Folder path to read documents from"},

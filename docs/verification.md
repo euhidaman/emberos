@@ -12,7 +12,8 @@ Use the Python environment from the [quick start](../README.md#quick-start). In 
 | --- | --- | --- | --- |
 | Current-user API and listener proof | DPAPI and WPF native checks pending | Native check pending | Real loopback and POSIX permission checks passed |
 | Typed program policy and separate approvals | Native check pending | Native check pending | Real loopback and file effects passed |
-| Language interpretation with a verified pack | Unverified | Unverified | Earlier Needle CPU test exposed tool selection errors. Current tree unverified. |
+| Language interpretation with a verified pack | Unverified | Unverified | Earlier CPU tests exposed selection errors. Current offer boundaries passed model-free checks. Comprehension remains unverified. |
+| Model process supervision | Native check pending | Native check pending | Real exit races, Stop, pause, timeouts, memory limits, and child process checks passed. |
 | Installed application discovery and launch | Unverified | Unverified | Headless unavailable path only |
 | Shared task control and preview cancellation | Native test pending | Native test pending | Real loopback checks passed |
 | File recovery | Native test pending | Native test pending | Real file effects, process exits, and exact job recovery passed |
@@ -57,6 +58,82 @@ The process maps contained none of the checked libraries (`libcuda`, `libcudart`
 
 The size excludes installed Python, dependencies, and model data. Native Windows and macOS checks, desktop and audio measurements, ARM64, live inference, and accelerator recovery remain pending.
 
+## Phase 07 routing evidence
+
+### Earlier host results
+
+The host reported that MiniLM put the correct tool first in 7 of 10 cases. Needle put the correct tool first in 1 of 10 cases. MiniLM missed three relevant tools in lists of six candidates.
+
+The host also reported 5 to 8 false selections across 14 deferrals in its binary test. One selection violated a prohibition. These results support candidate review only. An alternative instruction model requires separate verification.
+
+### Current model-free checks
+
+The disposable Linux copy used Python 3.11.4 and glibc 2.37 on x86-64 with kernel `5.14.0-741.37.1.el9_9.0.1.x86_64`. The CPU was an AMD EPYC 9655. Each run had two allowed CPU cores and a 4 GiB address-space limit. This is a per-process limit. A minimum system RAM requirement remains unverified.
+
+All 233 tests passed in three constrained runs with zero skips. All 62 Python syntax checks passed. Eight new tests cover schema offers, context limits, retained process identity, and actual child processes. The runs used hash seeds 17, 31, and 83. The second run used America/Toronto. The first and third runs used UTC. The third run used reverse test order and a 1 ms Python thread interval.
+
+The total includes the earlier fixture regressions. The new evidence uses actual registry metadata, copies of project files, real loopback services, and native child processes. The copy had no model packs.
+
+### Schema input sizes
+
+The registry had 47 available tools in 10 groups. The measurement used the current live descriptors, the actual project default configuration as request text, and the default context budget. The earlier prompt used the group directory and each full group schema.
+
+| Input size | Earlier group offer | Current schema offer |
+| --- | ---: | ---: |
+| Initial capability directory JSON, bytes | 862 | 3,456 |
+| Initial complete message content, bytes | 3,641 | 6,731 |
+| Final message content for one selected tool, bytes | 4,163–9,311 | 4,375–5,038 |
+| Single-tool final inputs that fit | 47 of 47 | 47 of 47 |
+
+The current initial directory costs more bytes. The paired final messages saved up to 4,808 bytes and added up to 496 bytes. These are UTF-8 byte counts. Native tokenizer counts, actual model calls, and inference latency remain unverified.
+
+| Maximum schemas per offer | Tools represented | Offers that fit |
+| ---: | ---: | ---: |
+| 1 | 47 | 47 of 47 |
+| 6 | 47 | 8 of 8 |
+| 8 | 47 | 6 of 6 |
+
+Each batch used the actual registry order. This check establishes schema access and input size. Model selection accuracy and recall require verified model runs.
+
+### Linux process review
+
+The status read can succeed without a `VmRSS` field before `waitid` confirms exit. Real process samples confirmed this sequence. The monitor retries only an absent RSS field. A missing field requires a valid later sample or confirmed exit.
+
+Each test child read the copied README and used a 256 MiB address-space limit. The private leader PID remained reserved until group cleanup. The experiments used actual file reads and SHA-256 digests.
+
+| Process check | Observation |
+| --- | --- |
+| Normal exits with absent RSS and a subsequent live `waitid` result | 128 of 128 |
+| Normal exits with the new RSS retry checkpoints | 64 of 64 |
+| Final repeat of normal exits with retry checkpoints | 64 of 64 |
+| Checkpoint calls in those retry trials | 128 |
+| Maximum observed retry check duration | 5.078 ms |
+| Stop during an actual RSS retry | 64 of 64 |
+| Process cleanup | All tested children reaped |
+
+The regression suite also covers memory excess, unsupported child creation, a nonzero exit, timeout, Pause, Stop, and stale approvals. A persistent missing RSS sample did not occur. Retry expiry with a live child remains unverified.
+
+Periodic memory checks cover the leader and can miss transient peaks or child processes. POSIX CPU time enforcement requires a separate native check. Windows and macOS resource limits and process cleanup require native runs.
+
+### Model-free service
+
+| Measurement | Observation |
+| --- | --- |
+| Startup to authenticated status | 235.13 ms |
+| Idle interval | 3.0 s |
+| Idle CPU | 0 ticks at 100 ticks/s |
+| Idle resident memory | 38,564 KiB |
+| Peak resident memory after query and New conversation | 38,580 KiB |
+| Copied source and resources at measurement time | 1,292,360 bytes |
+| Local service data and logs after shutdown | 12,869 bytes |
+| Model child processes at three sample points | 0 |
+| Service exit code | 0 |
+| Disposable credential files after exit | 0 |
+
+The configured thread count was two. The GPU layer count was zero. The process maps contained none of the checked GPU, ONNX, llama.cpp, or Cactus libraries. The query reported unavailable inference. New conversation reset the active context.
+
+Native Windows and macOS, ARM64, live model comprehension, and accelerator recovery remain unverified. Model cold and warm latency, peak model memory, valid proposals, and abstention require authorized local inference.
+
 ## Shared checks
 
 Run these commands in a disposable source copy with Python 3.11 and no model packs.
@@ -84,7 +161,7 @@ The service stores a new credential for each listener. The current OS account is
 
 An explicit `EMBEROS_RUNTIME_DIR` selects a user-owned directory. Use the same value for each client and the service. DPAPI protects the Windows credential. On POSIX systems, the directory must have mode 0700 and the credential file must have mode 0600.
 
-The service has one capability registry. The interpreter gets capability groups and exact schemas from this registry. It accepts a structured answer, clarification, group request, or plan.
+The service has one capability registry. The interpreter gets the capability directory and exact schemas from this registry. It accepts a structured answer, clarification, group request, tool list, observation request, or plan. A group request expands descriptions. A tool list selects up to eight full schemas.
 
 Each plan step has a unique ID, earlier dependencies, a registered tool, and typed arguments. The service validates the complete plan before an effect. It rejects unknown tools, invalid values, and stale targets. It checks each target again at the execution boundary.
 
@@ -236,6 +313,30 @@ Use an authorized CPU test computer and disposable project copies. Keep the user
 13. Record actual startup, CPU, memory, disk, inference, and acoustic measurements.
 
 Run the native checks on Windows, macOS, and Linux with x86-64 and ARM64 configurations when available. Use the platform permission prompts. Record denied permissions and unavailable capabilities. The next dependency is authorized native execution with the verified text and speech packs.
+
+## Routing native acceptance
+
+Use authorized offline computers with verified local packs. Use two CPU cores and 4 GiB of system RAM as the engineering target. Retain the 768 MiB Needle child limit. Use inference only.
+
+1. Run the full suite on Windows, macOS, and Linux.
+2. Test rapid child exits with real project files.
+3. Check memory excess, child creation, nonzero exit, timeout, Stop, Pause, and cleanup on each OS.
+4. Check x86-64 and ARM64 where available.
+5. Prepare fresh requests based on actual project copies.
+6. Label the correct or unavailable capabilities independently.
+7. Compare different candidate list sizes within the measured context limit.
+8. Record recall at each size.
+9. Compare verified text models and Needle separately with identical candidate lists.
+10. Vary the order of the candidate lists.
+11. Include exclusions, prohibitions, ambiguity, incomplete arguments, corrections, and unsupported requests.
+12. Record valid proposals, abstentions, false selections, and resource errors.
+13. Record actual input tokens, model calls, cold and warm latency, and peak memory.
+14. Check the exact review state and reject every incorrect proposal.
+15. Change an actual target after a preview.
+16. Check that the old approval expires.
+17. Verify the result of each correct approved request with actual project data.
+
+Adopt an alternative instruction model only after valid proposals improve without additional unsafe selections or resource violations. Keep MiniLM limited to candidate review if a verified integration becomes available. Run live inference on authorized CPUs, outside the shared login node.
 
 ## Desktop native acceptance
 

@@ -12,6 +12,14 @@ from pathlib import Path
 from emberos.model_packs import ModelError
 
 
+RSS_RETRY_SECONDS = 0.05
+RSS_RETRY_INTERVAL = 0.005
+
+
+class MissingResidentSample(ModelError):
+    """Linux status exists but has no VmRSS entry."""
+
+
 class ProcessMonitor:
     """Inspect only the native child that the service owns."""
 
@@ -54,8 +62,11 @@ class ProcessMonitor:
             with open(f"/proc/{self.pid}/status", encoding="ascii") as stream:
                 for line in stream:
                     if line.startswith("VmRSS:"):
-                        return int(line.split()[1]) * 1024
-            raise ModelError("Cannot inspect the local model memory.")
+                        fields = line.split()
+                        if len(fields) != 3 or fields[2] != "kB" or not fields[1].isdecimal():
+                            raise ModelError("Invalid local model memory reading.")
+                        return int(fields[1]) * 1024
+            raise MissingResidentSample("Cannot inspect the local model memory.")
         try:
             return self._native.memory_info().rss
         except Exception as exc:
@@ -69,7 +80,13 @@ class ProcessMonitor:
                     if (thread / "children").read_text(encoding="ascii").strip():
                         return True
                 except FileNotFoundError:
-                    continue
+                    # A thread may exit after enumeration. A live thread with
+                    # no children file is an inspection failure.
+                    try:
+                        thread.stat()
+                    except FileNotFoundError:
+                        continue
+                    raise
             return False
         try:
             return bool(self._native.children())
@@ -203,20 +220,35 @@ def release_process(process, *, private_session=False):
             process.wait(timeout=2)
 
 
-def check_resident(monitor, capacity_bytes):
+def check_resident(monitor, capacity_bytes, checkpoint):
     from emberos.model_http import RuntimeFailure
     if not monitor.is_running():
         return
-    try:
-        resident = monitor.resident_bytes()
-        children = monitor.has_children()
-    except (OSError, ModelError):
-        if monitor.is_running():
-            raise
-        return
+    retry_deadline = None
+    while True:
+        try:
+            resident = monitor.resident_bytes()
+            break
+        except MissingResidentSample:
+            # Linux can release the address space before waitid reports exit.
+            # Only an absent VmRSS entry permits this bounded retry.
+            if retry_deadline is None:
+                retry_deadline = time.monotonic() + RSS_RETRY_SECONDS
+            checkpoint()
+            if not monitor.is_running():
+                return
+            remaining = retry_deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(RSS_RETRY_INTERVAL, remaining))
+            checkpoint()
+            if not monitor.is_running():
+                return
+            if time.monotonic() >= retry_deadline:
+                raise
     if resident > capacity_bytes:
         raise RuntimeFailure("The local model exceeded its resident memory limit.")
-    if children:
+    if monitor.is_running() and monitor.has_children():
         raise RuntimeFailure("The local model started an unsupported child process.")
 
 
@@ -270,7 +302,7 @@ def supervise(process, operation, checkpoint, capacity_bytes, *, pause=None, wai
     try:
         monitor = ProcessMonitor(process, retain_leader=private_session)
         checkpoint()
-        check_resident(monitor, capacity_bytes)
+        check_resident(monitor, capacity_bytes, checkpoint)
         if monitor.is_running():
             job_handle = windows_job(process, capacity_bytes, cpu_seconds=cpu_seconds)
         if private_session and os.name == "nt" and job_handle is None:
@@ -297,10 +329,10 @@ def supervise(process, operation, checkpoint, capacity_bytes, *, pause=None, wai
             try:
                 success, result = results.get(timeout=0.05)
             except queue.Empty:
-                check_resident(monitor, capacity_bytes)
+                check_resident(monitor, capacity_bytes, checkpoint)
                 continue
             checkpoint()
-            check_resident(monitor, capacity_bytes)
+            check_resident(monitor, capacity_bytes, checkpoint)
             if not success:
                 raise result
             return result

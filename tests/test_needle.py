@@ -19,7 +19,9 @@ from emberos.agent import EmberAgent
 from emberos.config import Config, ROOT_DIR, NEEDLE_TRUST_FILES
 from emberos.interpreter import validate_steps
 from emberos.model_catalog import MIB, ModelError, load_catalog, read_json_file, native_arch
-from emberos.model_process import bounded_command, supervise
+from emberos.model_http import RuntimeFailure
+from emberos.model_process import (MissingResidentSample, ProcessMonitor, bounded_command,
+                                   check_resident, release_process, supervise)
 from emberos.model_runtime import check_native_binary
 from emberos.needle import (MANIFEST, MANIFEST_SHA256, WORKER, WORKER_SHA256, MAX_CAPABILITIES,
                             capacity_mib, decode, install_engine, propose, runtime, schemas,
@@ -283,6 +285,115 @@ class NeedleBoundary(unittest.TestCase):
             self.assertEqual(response, self.source.read_bytes())
         self.assertTrue(child.stdin.closed)
         self.assertTrue(child.stdout.closed)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux retained process RSS check")
+    def test_normal_exit_has_no_rss_and_retains_the_leader(self):
+        deadline = time.monotonic() + 10
+
+        def checkpoint():
+            if time.monotonic() >= deadline:
+                raise ModelError("File read time limit.")
+
+        with self.child() as child:
+            monitor = ProcessMonitor(child, retain_leader=True)
+            try:
+                check_resident(monitor, 256 * MIB, checkpoint)
+                child.stdin.write((str(self.source) + "\n").encode())
+                child.stdin.flush()
+                self.assertEqual(child.stdout.read(), self.source.read_bytes())
+                while monitor.is_running():
+                    checkpoint()
+                    check_resident(monitor, 256 * MIB, checkpoint)
+                status = Path(f"/proc/{child.pid}/status").read_text(encoding="ascii")
+                self.assertNotIn("VmRSS:", status)
+                self.assertIsNone(child.returncode)
+                with self.assertRaises(MissingResidentSample):
+                    monitor.resident_bytes()
+                check_resident(monitor, 256 * MIB, checkpoint)
+                self.assertFalse(monitor.is_running())
+            finally:
+                release_process(child, private_session=True)
+            self.assertEqual(child.returncode, 0)
+            with self.assertRaises(ChildProcessError):
+                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux retained process identity check")
+    def test_reaped_leader_does_not_prove_exit_through_waitid(self):
+        with self.child() as child:
+            monitor = ProcessMonitor(child, retain_leader=True)
+            contents, _ = child.communicate((str(self.source) + "\n").encode(), timeout=10)
+            self.assertEqual(contents, self.source.read_bytes())
+            self.assertEqual(child.returncode, 0)
+            with self.assertRaises(ChildProcessError):
+                check_resident(monitor, 256 * MIB, lambda: None)
+
+    def test_private_file_read_failure_retains_nonzero_exit(self):
+        deadline = time.monotonic() + 10
+
+        def checkpoint():
+            if time.monotonic() >= deadline:
+                raise ModelError("File read time limit.")
+
+        with self.child() as child:
+            def exchange(monitor):
+                # The file reader rejects a real directory.
+                child.stdin.write((str(self.root) + "\n").encode())
+                child.stdin.flush()
+                contents = child.stdout.read()
+                while monitor.is_running():
+                    checkpoint()
+                    time.sleep(0.005)
+                return contents
+
+            result = supervise(child, exchange, checkpoint, 256 * MIB,
+                               private_session=True, cpu_seconds=10)
+            self.assertEqual(result, b"")
+            self.assertIsNotNone(child.returncode)
+            self.assertNotEqual(child.returncode, 0)
+        self.assertTrue(child.stdin.closed)
+        self.assertTrue(child.stdout.closed)
+
+    def test_monitor_rejects_a_live_child_process(self):
+        reader = ("import hashlib, sys; from pathlib import Path; "
+                  "print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest(), flush=True); "
+                  "sys.stdin.buffer.read(1)")
+        parent_code = """
+import subprocess
+import sys
+with subprocess.Popen([sys.executable, "-I", "-B", "-S", "-c", sys.argv[1], sys.argv[2]],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+    try:
+        value = child.stdout.readline()
+        sys.stdout.buffer.write(value)
+        sys.stdout.buffer.flush()
+        sys.stdin.buffer.read(1)
+    finally:
+        child.stdin.close()
+        child.wait(timeout=5)
+"""
+        command = [sys.executable, "-I", "-B", "-S", "-c", parent_code, reader, str(self.source)]
+        with subprocess.Popen(bounded_command(command, 256),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              start_new_session=os.name != "nt",
+                              creationflags=background_process_flags()) as parent:
+            try:
+                monitor = ProcessMonitor(parent, retain_leader=True)
+                deadline = time.monotonic() + 5
+                while monitor.is_running() and not monitor.has_children() and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertTrue(monitor.is_running())
+                self.assertTrue(monitor.has_children())
+                with self.assertRaisesRegex(RuntimeFailure, "unsupported child process"):
+                    check_resident(monitor, 256 * MIB, lambda: None)
+            finally:
+                # Close the control pipe so the parent reaps its own child.
+                try:
+                    observed, _ = parent.communicate(input=b"", timeout=5)
+                    self.assertEqual(observed.decode().strip(),
+                                     hashlib.sha256(self.source.read_bytes()).hexdigest())
+                    self.assertEqual(parent.returncode, 0)
+                finally:
+                    release_process(parent)
 
     def test_stop_releases_private_process_before_file_request(self):
         job = Job("file-read", 1, True)

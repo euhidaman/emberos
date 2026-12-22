@@ -14,6 +14,10 @@ class RuntimeFailure(ModelError):
     """The native server cannot perform inference."""
 
 
+class ContextLimit(ModelError):
+    """The intact request and prompt exceed the input budget."""
+
+
 def completion_payload(messages, temperature, max_tokens, context_size):
     if (not isinstance(messages, list) or not 1 <= len(messages) <= 64
             or any(not isinstance(m, dict) or set(m) != {"role", "content"}
@@ -31,7 +35,7 @@ def completion_payload(messages, temperature, max_tokens, context_size):
     except UnicodeError as exc:
         raise ModelError("Invalid local model text.") from exc
     if text_bytes + 64 * len(messages) > 4 * (context_size - max_tokens):
-        raise ModelError("The request exceeds the local model input limit.")
+        raise ContextLimit("The request exceeds the local model input limit.")
     return {"messages": messages, "temperature": temperature,
             "max_tokens": max_tokens, "stream": False}
 

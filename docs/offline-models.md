@@ -154,6 +154,18 @@ Text inference uses an authenticated loopback connection to the owned child. The
 
 The embedding capability requires its own verified catalog and runtime. `EMBEROS_EMBEDDING_PATH` cannot activate an uncataloged model. SQLite memory remains available.
 
+## Text capability selection
+
+The local text model receives a directory of capabilities from the live registry. The directory includes compact descriptions of the available tools.
+
+If the descriptions exceed the input budget or reduce available history, the initial directory can contain group names and tool names alone. The model can request the descriptions of a group. The model can also request up to eight exact tool schemas.
+
+Each tool list replaces the previous schema offer. The interpreter permits at most five model calls per pass under its supplied deadline. It preserves the complete latest request. It rejects an offer that would omit history records from an earlier call.
+
+The model can answer, ask a question, request capabilities, or propose typed steps. The registry validates each proposal against the full schemas in the current offer. The service checks the policy, current targets, permissions, task identity, and approval before effects.
+
+Candidate scores cannot give permission to execute a tool. The catalog has no verified integration for MiniLM or Open Decision Model. The reported MiniLM results support candidate review only. The host has yet to verify an alternative instruction model.
+
 ## Needle 3
 
 Needle 3 can propose one typed action with the pinned Cactus 4.2.2 CPU library. It uses a private pipe. The text runtime accepts GGUF packs. The Cactus worker accepts the exact catalog file in native .cact format.
@@ -216,6 +228,8 @@ The Cactus process has a maximum budget of 768 MiB, subject to the configured li
 The worker uses a private directory before it opens the native library. Linux and Windows limit CPU affinity to at most two allowed CPUs. POSIX limits CPU time. Linux also limits the address space. Windows applies a job memory and process limit before the pipe frame.
 
 macOS uses resident memory checks and the CPU time limit. The macOS checks have finite intervals because the OS reserves large virtual address ranges for system libraries.
+
+On Linux, the memory monitor can retry a missing `VmRSS` field in the process status. The retry limit is 50 ms. The wait interval is at most 5 ms. The monitor checks Stop and the request deadline during each retry. It requires a valid sample or a confirmed process exit. Other inspection errors stop the request.
 
 A pause invalidates the pending Needle proposal. The native worker exits before the service waits at the pause boundary. Stop and task identity checks apply before the pipe frame and before preview publication. After abrupt service exit, private `.needle-*` directories can remain in the Cactus pack directory. Remove abandoned launch copies only after all EmberOS processes stop.
 

@@ -10,9 +10,10 @@ import unittest
 from emberos import snapshot
 from emberos.agent import EmberAgent
 from emberos.config import Config, ROOT_DIR
-from emberos.interpreter import parse_proposal, validate_steps, validate_observations
+from emberos.interpreter import CapabilityOffer, SYSTEM, parse_proposal, validate_steps, validate_observations
+from emberos.model_http import ContextLimit
 from emberos.model_packs import ModelError
-from emberos.policy import PolicyError
+from emberos.policy import DENIED, MAX_CALLS, PolicyError
 from use_cases.file_analysis import read_document_text
 
 
@@ -57,6 +58,115 @@ class LanguageBoundary(unittest.TestCase):
             self.agent.ctx_manager.get_messages_for_llm(
                 self.agent.session_id, "Interpret the request.",
                 (ROOT_DIR / "emberos" / "tools.py").read_text(encoding="utf-8"), 512)
+        self.assertEqual(self.agent.bitnet.get_server_status(), "stopped")
+
+    def test_compact_catalog_and_shortlist_use_exact_live_descriptors(self):
+        descriptors = self.agent.tools.list_tools()
+        offer = CapabilityOffer(descriptors)
+        request = {"request": (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")}
+        initial = offer.messages(self.agent, SYSTEM, request, 512)
+        directory = json.loads(initial[0]["content"].split("\nCapability directory: ", 1)[1])
+        self.assertEqual({name for members in directory.values() for name in members}, set(offer.registry))
+        self.assertEqual(directory, offer.directory(offer.detailed))
+        detailed = offer.directory(set(offer.groups))
+        for descriptor in descriptors:
+            group = detailed[descriptor["group"]]
+            self.assertEqual(group[descriptor["name"]], descriptor["description"])
+        self.assertNotIn("Offered tool schemas:", initial[0]["content"])
+        self.assertEqual(json.loads(initial[-1]["content"])["latest"], request)
+
+        selected = ["read_file", "list_tasks"]
+        offer.select_tools(selected)
+        narrowed = offer.messages(self.agent, SYSTEM, request, 512)
+        schemas = json.loads(narrowed[0]["content"].split("\nOffered tool schemas: ", 1)[1])
+        self.assertEqual(schemas, [offer.registry[name] for name in selected])
+        self.assertEqual(json.loads(narrowed[-1]["content"])["latest"], request)
+        read = {"id": "read", "depends_on": [], "tool": "read_file",
+                "params": {"path": str(self.source)}}
+        self.assertEqual(validate_steps([read], offer.offered), [read])
+
+        offer.select_tools(["list_tasks"])
+        offer.messages(self.agent, SYSTEM, request, 512)
+        with self.assertRaises(PolicyError):
+            validate_steps([read], offer.offered)
+        offer.select_tools(list(reversed(selected)))
+        with self.assertRaisesRegex(ModelError, "repeated"):
+            offer.messages(self.agent, SYSTEM, request, 512)
+        self.assertIsNone(self.agent.pending_confirmation)
+
+    def test_group_expansion_preserves_request_at_context_limit(self):
+        descriptors = self.agent.tools.list_tools()
+        request = {"request": self.source.read_text(encoding="utf-8")}
+        expanded = CapabilityOffer(descriptors)
+        expanded.expand_groups(["tasks"])
+        messages = expanded.messages(self.agent, SYSTEM, request, 512)
+        size = sum(len(message["content"].encode("utf-8")) + 64 for message in messages)
+        # Derive the limit from the actual scoped input.
+        self.agent.config.context_size = (size + 3) // 4 + 512
+
+        offer = CapabilityOffer(descriptors)
+        compact = offer.messages(self.agent, SYSTEM, request, 512)
+        self.assertEqual(offer.detailed, set())
+        self.assertEqual(json.loads(compact[-1]["content"])["latest"], request)
+        self.assertEqual(offer.directory(set()), json.loads(
+            compact[0]["content"].split("\nCapability directory: ", 1)[1]))
+        offer.expand_groups(["tasks"])
+        scoped = offer.messages(self.agent, SYSTEM, request, 512)
+        self.assertEqual(scoped, messages)
+        self.assertEqual(offer.offered, {})
+        with self.assertRaisesRegex(ModelError, "repeated"):
+            offer.messages(self.agent, SYSTEM, request, 512)
+
+        oversized = {"request": (ROOT_DIR / "emberos" / "tools.py").read_text(encoding="utf-8")}
+        with self.assertRaises(ContextLimit):
+            CapabilityOffer(descriptors).messages(self.agent, SYSTEM, oversized, 512)
+
+    def test_initial_directory_preserves_available_history(self):
+        descriptors = self.agent.tools.list_tools()
+        request = {"request": (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")}
+        previous = self.source.read_text(encoding="utf-8")
+        self.agent.conv_store.add(self.agent.session_id, "user", previous)
+        compact = CapabilityOffer(descriptors)
+        compact.detailed = set()
+        messages = compact.messages(self.agent, SYSTEM, request, 512)
+        history = json.loads(messages[-1]["content"])
+        self.assertTrue(history["history_complete"])
+        size = sum(len(message["content"].encode("utf-8")) + 64 for message in messages)
+        self.agent.config.context_size = (size + 3) // 4 + 512
+
+        offer = CapabilityOffer(descriptors)
+        actual = offer.messages(self.agent, SYSTEM, request, 512)
+        self.assertEqual(offer.detailed, set())
+        self.assertEqual(actual, messages)
+        self.assertEqual(history["history"][0]["data"], previous)
+        offer.select_tools(["read_file"])
+        with self.assertRaisesRegex(ContextLimit, "context limit for prior records"):
+            offer.messages(self.agent, SYSTEM, request, 512)
+        self.assertIsNone(self.agent.pending_confirmation)
+
+    def test_capability_selection_rejects_prohibited_and_invalid_ids(self):
+        offer = CapabilityOffer(self.agent.tools.list_tools())
+        available = list(offer.registry)
+        for names in ([], [available[0], available[0]], available[:MAX_CALLS + 1], sorted(DENIED)):
+            with self.subTest(names=names):
+                with self.assertRaises(PolicyError):
+                    offer.select_tools(names)
+        for denied in DENIED:
+            self.assertNotIn(denied, offer.registry)
+            with self.assertRaises(PolicyError):
+                offer.select_tools([denied])
+        with self.assertRaises(PolicyError):
+            offer.expand_groups([available[0]])
+        self.assertEqual(offer.offered, {})
+        # Every live capability can enter a bounded schema offer.
+        seen = set()
+        for index in range(0, len(available), MAX_CALLS):
+            names = available[index:index + MAX_CALLS]
+            offer.select_tools(names)
+            self.assertEqual(offer.offered, {name: offer.registry[name] for name in names})
+            seen.update(offer.offered)
+        self.assertEqual(seen, set(available))
+        self.assertIsNone(self.agent.pending_confirmation)
         self.assertEqual(self.agent.bitnet.get_server_status(), "stopped")
 
     def test_document_limit_uses_actual_file_size(self):

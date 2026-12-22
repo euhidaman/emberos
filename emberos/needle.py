@@ -37,7 +37,7 @@ MIN_CONFIDENCE = 0.60
 UNCERTAIN = "I could not verify a single action. Can you specify the action and its target?"
 CONTEXT_REQUIRED = ("Needle 3 can propose one action from a single request. "
                     "Use a verified local text model for conversation context or documents. "
-                    "Start a new service process for an independent Needle request.")
+                    "Use New conversation while idle for an independent Needle request.")
 
 
 @dataclass(frozen=True)
