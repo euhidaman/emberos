@@ -49,11 +49,12 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         return self.server.agent
 
     def _exclusive(self, handler, ident=None, *, interruptible=True,
-                   expected_generation=None, preview=None):
+                   expected_generation=None, preview=None, revision=None):
         job = self.server.start_job(ident, interruptible=interruptible,
-                                    expected_generation=expected_generation, preview=preview)
+                                    expected_generation=expected_generation, preview=preview,
+                                    revision=revision)
         if job is None:
-            self._send_json(409, {"error": "A task is active, the preview expired, or the task identity changed."})
+            self._send_json(409, {"error": "A task or dialogue is active, or the review or task identity expired."})
             return
         try:
             code, data = handler()
@@ -124,6 +125,10 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self._handle_query()
         elif self.path == "/operations":
             self._handle_operations()
+        elif self.path == "/dialogue":
+            self._handle_dialogue()
+        elif self.path == "/revision":
+            self._handle_revision()
         elif self.path == "/approval":
             self._handle_approval()
         elif self.path == "/restart":
@@ -182,7 +187,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             data = parse_json(self.rfile.read(length).decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError()
-            for key in ("request_id", "approval_id", "preview_request_id"):
+            for key in ("request_id", "approval_id", "preview_request_id", "task_request_id",
+                        "dialogue_id", "revision_id"):
                 ident = data.get(key)
                 if ident is not None and (not isinstance(ident, str) or not 1 <= len(ident) <= 80):
                     raise ValueError()
@@ -191,16 +197,31 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "Invalid request."})
             return None
 
+    def _valid_text(self, data):
+        user_input = data.get("input", "")
+        attached_files = data.get("attached_files", [])
+        return (isinstance(user_input, str) and len(user_input) <= 65536
+                and isinstance(attached_files, list) and len(attached_files) <= 32
+                and all(isinstance(path, str) and 0 < len(path) <= 4096 for path in attached_files)
+                and bool(user_input.strip() or attached_files)
+                and type(data.get("voice", False)) is bool)
+
     def _handle_query(self):
         data = self._read_request()
         if data is None:
             return
-        if set(data) - {"input", "attached_files", "request_id", "expected_generation"}:
+        if set(data) - {"input", "attached_files", "request_id", "expected_generation", "voice"}:
             self._send_json(400, {"error": "Unknown query field."})
             return
         generation = data.get("expected_generation")
         if generation is not None and (type(generation) is not int or generation < 0):
             self._send_json(400, {"error": "Invalid task generation."})
+            return
+        if not self._valid_text(data):
+            self._send_json(400, {"error": "Invalid or missing input."})
+            return
+        if data.get("voice") and generation is None:
+            self._send_json(400, {"error": "A voice request requires its observed generation."})
             return
         self._exclusive(lambda: self._query(data), data.get("request_id"),
                         expected_generation=generation)
@@ -208,21 +229,84 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
     def _query(self, data):
         user_input = data.get("input", "")
         attached_files = data.get("attached_files", [])
-        if (not isinstance(user_input, str) or len(user_input) > 65536
-                or not isinstance(attached_files, list) or len(attached_files) > 32
-                or any(not isinstance(path, str) or not path or len(path) > 4096
-                       for path in attached_files)):
-            return 400, {"error": "Invalid input."}
-        if not user_input.strip() and not attached_files:
-            return 400, {"error": "Missing input."}
         if not self.agent:
             return 503, {"error": "Agent not initialized."}
         self._invalidate_preview()
-        if self.agent.job_token.checkpoint():
+        job = self.agent.job_token
+        job.request_context = {"input": user_input, "attached_files": attached_files}
+        job.language_generation = job.pause_generation
+        if job.checkpoint():
             return 200, {"response": "Stopped.", "pending_confirmation": False}
-        response = (self.agent.analyze_attachments(attached_files, user_input) if attached_files
-                    else self.agent.run_once(user_input))
+        if attached_files and data.get("voice"):
+            response = self.agent.analyze_attachments(attached_files, user_input, voice=True)
+        elif attached_files:
+            response = self.agent.analyze_attachments(attached_files, user_input)
+        elif data.get("voice"):
+            response = self.agent.run_once(user_input, voice=True)
+        else:
+            response = self.agent.run_once(user_input)
         return 200, self._result(response)
+
+    def _handle_dialogue(self):
+        data = self._read_request()
+        if data is None:
+            return
+        required = {"request_id", "generation", "pause_generation", "dialogue_id", "input"}
+        if (not required <= set(data) or set(data) - (required | {"voice", "attached_files"})
+                or not data["request_id"] or not data["dialogue_id"]
+                or type(data["generation"]) is not int or data["generation"] < 1
+                or type(data["pause_generation"]) is not int or data["pause_generation"] < 1
+                or not self._valid_text(data)):
+            self._send_json(400, {"error": "Invalid dialogue fields."})
+            return
+        ticket = self.server.start_dialogue(data["request_id"], data["generation"],
+                                            data["pause_generation"], data["dialogue_id"])
+        if ticket is None:
+            self._send_json(409, {"error": "The task pause changed, is unconfirmed, or has an active dialogue."})
+            return
+        try:
+            if not ticket[0].wait_for_pause(ticket[1], 5):
+                raise InterruptedError("The task pause is not confirmed.")
+            result = self.agent.interpret_dialogue(
+                ticket[0], data["input"], lambda: self.server.dialogue_obsolete(ticket),
+                attachments=data.get("attached_files", ()))
+            voice = self.agent.dialogue_privacy(data.get("voice", False))
+            if "revision" in result:
+                result["revision"]["voice"] = voice
+            result = self.server.settle_dialogue(ticket, result)
+            if result is None:
+                code, result = 409, {"error": "The dialogue expired. Check the task state."}
+            else:
+                self.agent.record_dialogue(data["input"], result, voice=voice,
+                                           context=ticket[0].dialogue_context(),
+                                           attachments=data.get("attached_files", ()))
+                code = 200
+        except InterruptedError:
+            code, result = 409, {"error": "The dialogue expired or the pause is unconfirmed. Check the task state."}
+        except Exception:
+            code, result = 500, {"error": "The dialogue failed. Check the task state."}
+        finally:
+            self.server.finish_dialogue(ticket)
+        self._send_json(code, result)
+
+    def _handle_revision(self):
+        data = self._read_request()
+        if data is None:
+            return
+        required = {"revision_id", "task_request_id", "task_generation"}
+        if (not required <= set(data) or set(data) - (required | {"request_id"})
+                or not data["revision_id"] or not data["task_request_id"]
+                or type(data["task_generation"]) is not int or data["task_generation"] < 1):
+            self._send_json(400, {"error": "Invalid revision fields."})
+            return
+        self._exclusive(self._revision, data.get("request_id"), revision=data)
+
+    def _revision(self):
+        self._invalidate_preview()
+        job = self.agent.job_token
+        job.request_context = {"input": job.revision["request"], "attached_files": job.revision["attachments"]}
+        job.plan = {"calls": job.revision["calls"]}
+        return 200, self._result(self.agent.review_revision(job.revision))
 
     def _invalidate_preview(self):
         self.server.approval_id = None
@@ -240,6 +324,7 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
 
     def _operations(self, data):
         self._invalidate_preview()
+        self.agent.job_token.request_context = {"steps": data["steps"]}
         return 200, self._result(self.agent.run_operations(data["steps"]))
 
     def _handle_approval(self):
@@ -262,6 +347,9 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         # start_job checked the token and identity under the task lock.
         self.server.approval_id = None
         identity = (LOCAL_PRINCIPAL, data["preview_request_id"], data["preview_generation"])
+        pending = self.agent.pending_confirmation
+        if pending:
+            self.agent.job_token.plan = {"action": pending["action"], "params": pending["params"]}
         response = self.agent.decide_preview(data["decision"], identity, data.get("file_index"))
         return 200, self._result(response)
 
@@ -332,13 +420,13 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                     and (not isinstance(voice_id, str) or not 1 <= len(voice_id) <= 80)):
                 self._send_json(400, {"error": "Invalid or missing voice ID."})
                 return
-            if self.server.control(action, data.get("request_id"), data.get("generation"),
-                                   voice_id):
+            control = self.server.control(action, data.get("request_id"), data.get("generation"), voice_id)
+            if control:
                 status = {"interrupt": "Stop requested.", "pause": "Pause requested.",
                           "resume": "Resume requested.", "voice_pause": "Pause requested.",
                           "voice_keep": "Task remains paused.",
                           "discard_preview": "Preview canceled."}
-                self._send_json(200, {"status": status[action]})
+                self._send_json(200, {"status": status[action], **control})
             else:
                 self._send_json(409, {"error": "No matching task or invalid task state."})
         elif action == "rollback":

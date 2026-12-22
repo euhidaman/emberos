@@ -1,6 +1,7 @@
 """Local SQLite records and bounded model context."""
 
 import json
+from collections import deque
 import logging
 import os
 import sqlite3
@@ -22,6 +23,9 @@ class ConversationStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._lock = threading.Lock()
         self._create_table()
+        self._volatile = deque(maxlen=24)
+        self._volatile_lost = set()
+        self._volatile_sequence = 0
 
     def _create_table(self):
         self._conn.execute("""
@@ -40,33 +44,60 @@ class ConversationStore:
 
     def add(self, session_id: str, role: str, content: str,
             tool_calls: Optional[str] = None, context_snapshot: Optional[str] = None,
-            is_summary: bool = False) -> int:
+            is_summary: bool = False, *, volatile=False) -> int:
         with self._lock:
             ts = datetime.now(timezone.utc).isoformat()
+            if volatile:
+                # Keep raw transcripts and any answer derived from them in RAM.
+                total = sum(len(value.encode("utf-8")) for value in
+                            (content, tool_calls or "", context_snapshot or ""))
+                if total > 1024 * 1024:
+                    self._volatile_lost.add(session_id)
+                    return 0
+                if len(self._volatile) == self._volatile.maxlen:
+                    self._volatile_lost.add(self._volatile[0]["session_id"])
+                row = self._conn.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'conversations'").fetchone()
+                self._volatile_sequence += 1
+                sequence = self._volatile_sequence
+                record = self._row_to_dict((-sequence, session_id, ts, role, content,
+                                            tool_calls, context_snapshot, is_summary))
+                record["_order"] = (row[0] if row else 0, sequence)
+                self._volatile.append(record)
+                return record["id"]
             cur = self._conn.execute(
                 "INSERT INTO conversations (session_id, timestamp, role, content, tool_calls, context_snapshot, is_summary) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (session_id, ts, role, content, tool_calls, context_snapshot, 1 if is_summary else 0),
-            )
+                (session_id, ts, role, content, tool_calls, context_snapshot, is_summary))
             self._conn.commit()
             return cur.lastrowid
 
     def get_recent(self, session_id: str, n: int = 50) -> list[dict]:
         with self._lock:
+            if n <= 0:
+                return []
             rows = self._conn.execute(
                 "SELECT id, session_id, timestamp, role, content, tool_calls, context_snapshot, is_summary "
                 "FROM conversations WHERE session_id = ? ORDER BY id DESC LIMIT ?",
                 (session_id, n),
             ).fetchall()
-        rows.reverse()  # chronological order
-        return [self._row_to_dict(r) for r in rows]
+            records = [self._row_to_dict(row) for row in rows]
+            records.extend(row.copy() for row in self._volatile if row["session_id"] == session_id)
+            records = sorted(records, key=lambda row: row.get("_order", (row["id"], 0)))[-n:]
+            for record in records:
+                record.pop("_order", None)
+            return records
+
+    def history_lost(self, session_id):
+        with self._lock:
+            return session_id in self._volatile_lost
 
     def get_all_sessions(self) -> list[str]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT DISTINCT session_id FROM conversations"
             ).fetchall()
-        return [r[0] for r in rows]
+            return sorted({r[0] for r in rows} | {row["session_id"] for row in self._volatile})
 
     def get_session_count(self, session_id: str) -> int:
         with self._lock:
@@ -74,12 +105,18 @@ class ConversationStore:
                 "SELECT COUNT(*) FROM conversations WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
-        return row[0]
+            return row[0] + sum(record["session_id"] == session_id for record in self._volatile)
 
     def mark_as_summarized(self, row_ids: list[int]):
         if not row_ids:
             return
         with self._lock:
+            removed = set(row_ids)
+            for row in self._volatile:
+                if row["id"] in removed:
+                    self._volatile_lost.add(row["session_id"])
+            self._volatile = deque((row for row in self._volatile if row["id"] not in removed),
+                                   maxlen=self._volatile.maxlen)
             placeholders = ",".join("?" for _ in row_ids)
             self._conn.execute(
                 f"DELETE FROM conversations WHERE id IN ({placeholders})",
@@ -110,6 +147,7 @@ class ConversationStore:
 
     def close(self):
         try:
+            self._volatile.clear()
             self._conn.close()
         except Exception:
             pass
@@ -161,7 +199,7 @@ class ContextWindowManager:
             request = {"request": request}
 
         def messages(records):
-            data = {"history": records, "history_complete": len(records) == count,
+            data = {"history": records, "history_complete": len(records) == count and not self.conv_store.history_lost(session_id),
                     "latest": request}
             return [system, {"role": "user", "content": json.dumps(
                 data, ensure_ascii=False, separators=(",", ":"))}]
@@ -169,9 +207,27 @@ class ContextWindowManager:
         completion_payload(messages([]), 0, output_tokens, context)
         prior = []
         for row in reversed(history):
-            record = {"history_role": row["role"], "data": row["content"]}
+            role = row["role"]
+            # Prior builds used tool_result for status text, including failures.
+            if role == "tool_result" and not row["tool_calls"]:
+                role = "status"
+            record = {"history_role": role, "data": row["content"]}
+            if row["tool_calls"]:
+                try:
+                    outcome = json.loads(row["tool_calls"])
+                except (ValueError, RecursionError):
+                    record["history_role"] = "status"
+                else:
+                    if isinstance(outcome, dict) and outcome.get("status") == "settled" and role == "tool_result":
+                        record = {"history_role": role, "outcome": outcome}
+                    elif isinstance(outcome, dict):
+                        record = {"history_role": role if role != "tool_result" else "status",
+                                  "outcome": outcome}
+                    else:
+                        record["history_role"] = "status"
             if row["context_snapshot"]:
                 record["context"] = row["context_snapshot"]
+            record["timestamp"] = row["timestamp"]
             candidate = [record, *prior]
             try:
                 completion_payload(messages(candidate), 0, output_tokens, context)

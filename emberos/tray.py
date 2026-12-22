@@ -5,7 +5,7 @@ import os
 import threading
 from pathlib import Path
 import requests
-from emberos.local_access import api_base, api_get, api_post
+from emberos.local_access import api_base, api_get, api_post, api_language
 from emberos.platform_runtime import runtime_python, background_process_flags
 
 logger = logging.getLogger("emberos.tray")
@@ -20,13 +20,12 @@ def _query_agent(text: str) -> str:
     """Send a query to the agent service via HTTP."""
     base = _load_api_base()
     try:
-        resp = api_post(
-            f"{base}/query",
-            json={"input": text},
-            timeout=120,
-        )
+        resp = api_language(base, text, timeout=120)
         if resp.status_code == 200:
-            return resp.json().get("response", "(no response)")
+            data = resp.json()
+            if data.get("pending_confirmation") or data.get("revision_id"):
+                return data.get("response", "") + "\nUse the desktop or CLI to request a fresh review."
+            return data.get("response", "(no response)")
         return f"[Error {resp.status_code}]: {resp.text}"
     except requests.ConnectionError:
         return "[Error] Cannot connect to EmberOS service. Is it running?"

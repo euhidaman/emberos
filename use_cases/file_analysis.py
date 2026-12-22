@@ -871,7 +871,7 @@ _READABLE_EXTENSIONS = _TEXT_EXTENSIONS | {
 
 def batch_read_folder(folder: str, extensions: list = None,
                       max_chars_per_file: int = 4000,
-                      max_total_chars: int = 40000) -> dict:
+                      max_total_chars: int = 40000, *, strict=False) -> dict:
     """Read all readable documents in a folder.
 
     Returns:
@@ -904,11 +904,12 @@ def batch_read_folder(folder: str, extensions: list = None,
             skipped.append(f"{p.name} (budget exhausted)")
             continue
         try:
-            text = _read_full(p, max_chars=max_chars_per_file)
+            text = (read_document_text(str(p), min(max_chars_per_file, max_total_chars - total_chars))
+                    if strict else _read_full(p, max_chars=max_chars_per_file))
         except Exception as e:
             skipped.append(f"{p.name} (read error: {e})")
             continue
-        if not text or text.startswith("[Binary") or text.startswith("[Image"):
+        if not strict and (not text or text.startswith("[Binary") or text.startswith("[Image")):
             skipped.append(f"{p.name} (not readable)")
             continue
         remaining = max_total_chars - total_chars
@@ -956,8 +957,8 @@ def folder_explain(folder: str) -> dict:
                 continue
             try:
                 size = p.stat().st_size
-            except OSError:
-                size = 0
+            except OSError as exc:
+                return {"error": f"Cannot read file size: {exc}"}
             total_size += size
             ext = p.suffix.lower()
             category = "Other"
@@ -993,7 +994,7 @@ def folder_explain(folder: str) -> dict:
 
 def grep_folder(folder: str, pattern: str, extensions: list = None,
                 case_sensitive: bool = False, max_files: int = 50,
-                max_snippets_per_file: int = 3) -> dict:
+                max_snippets_per_file: int = 3, *, strict=False) -> dict:
     """Search for text or a regex pattern across all readable files in a folder.
 
     Only searches top-level files (no recursion), consistent with batch_read_folder.
@@ -1042,22 +1043,25 @@ def grep_folder(folder: str, pattern: str, extensions: list = None,
 
     searched = 0
     matches = []
+    skipped = []
 
     for p in candidates[:max_files]:
         # Extract readable text from the file
         try:
-            text = _read_full(p, max_chars=20000)
-        except Exception:
+            text = read_document_text(str(p), 20000) if strict else _read_full(p, max_chars=20000)
+        except Exception as exc:
+            skipped.append({"path": str(p), "reason": str(exc)})
             continue
 
-        # Skip files whose text extraction failed or returned a non-text sentinel
-        if not text:
-            continue
-        text_lower = text[:60].lower()
-        if (text_lower.startswith("[binary")
-                or text_lower.startswith("[image")
-                or text_lower.startswith("error reading")):
-            continue
+        if not strict:
+            # Preserve the legacy reader behavior for non-registry callers.
+            if not text:
+                continue
+            text_lower = text[:60].lower()
+            if (text_lower.startswith("[binary")
+                    or text_lower.startswith("[image")
+                    or text_lower.startswith("error reading")):
+                continue
 
         searched += 1
 
@@ -1091,4 +1095,6 @@ def grep_folder(folder: str, pattern: str, extensions: list = None,
         "matches": matches,
         "searched": searched,
         "matched": len(matches),
+        "skipped": skipped,
+        "more": len(candidates) > max_files,
     }

@@ -4,6 +4,7 @@ import inspect
 import importlib.util
 import shutil
 import sys
+import time
 from uuid import uuid4
 import logging
 import os
@@ -125,7 +126,10 @@ class ToolRegistry:
                            "description": tool.description, "parameters": params,
                            "effect": "read" if tool.name in READ_ONLY else "effect",
                            "approval_required": tool.name not in UNREVIEWED_METRICS,
-                           "request_only": tool.name in REQUEST_ONLY})
+                           "request_only": tool.name in REQUEST_ONLY,
+                           "model_answer": tool.name in ("analyze_files", "summarize_file"),
+                           "observation": tool.name in READ_ONLY
+                           and tool.name not in ("analyze_files", "summarize_file")})
         return result
 
     def prepare(self, name, params, source="proposal"):
@@ -171,6 +175,9 @@ class ToolRegistry:
             inputs.extend(args.get("file_paths", []))
             if any(not Path(path).exists() for path in inputs):
                 raise PolicyError("A requested input path does not exist.")
+            root_key = ROOT_KEYS.get(name)
+            if root_key and not Path(args[root_key]).is_dir():
+                raise PolicyError("The search scope must be a directory.")
         return args, paths, overwrites
 
     def decision(self, name, params, identity, source):
@@ -212,8 +219,9 @@ class ToolRegistry:
                     return ToolResult(False, error="The action requires an exact approval.")
             if cancelled():
                 return ToolResult(False, error="Stopped.")
-            if self.decision(name, args, identity, source)[1] != observation:
-                return ToolResult(False, error="The target changed.")
+            if (self.decision(name, args, identity, source) != (args, observation, decision)
+                    or (approval is not None and time.monotonic() >= approval.expires)):
+                return ToolResult(False, error="The target, permission or approval changed.")
             if name == "delete_files":
                 return ToolResult(False, error="Request an exact batch deletion preview.")
             if name == "undo":
@@ -379,7 +387,7 @@ class ToolRegistry:
         self.register(
             name="find_files",
             group='files',
-            description="Find files by name or type with optional date filter",
+            description="Find up to 50 matching files in an explicit folder scope",
             parameters={
                 "query": {"type": "string", "description": "File name substring to match"},
                 "search_root": {"type": "string", "description": "Absolute local directory to search"},
@@ -474,7 +482,7 @@ class ToolRegistry:
         self.register(
             name="running_processes",
             group='system',
-            description="List running processes, optionally filtered by name",
+            description="List up to 15 observed processes, optionally filtered by name",
             parameters={
                 "filter_name": {"type": "string", "description": "Optional process name filter"},
             },
@@ -1439,7 +1447,7 @@ def _run_task_tool(manager, name, args):
 def _tool_batch_read_folder(folder: str, extensions: list = None,
                              max_chars_per_file: int = 4000) -> dict:
     from use_cases.file_analysis import batch_read_folder
-    return batch_read_folder(folder, extensions, max_chars_per_file)
+    return batch_read_folder(folder, extensions, max_chars_per_file, strict=True)
 
 
 def _tool_folder_explain(folder: str) -> dict:
@@ -1455,4 +1463,4 @@ def _tool_write_document(path: str, content: str, fmt: str = None) -> str:
 def _tool_grep_folder(folder: str, pattern: str, extensions: list = None,
                       case_sensitive: bool = False) -> dict:
     from use_cases.file_analysis import grep_folder
-    return grep_folder(folder, pattern, extensions=extensions, case_sensitive=case_sensitive)
+    return grep_folder(folder, pattern, extensions=extensions, case_sensitive=case_sensitive, strict=True)

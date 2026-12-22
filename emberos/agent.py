@@ -3,6 +3,8 @@
 import json
 import logging
 import threading
+import time
+from datetime import datetime, timezone
 import uuid
 from typing import Optional
 
@@ -13,9 +15,9 @@ from emberos.model_packs import ModelError
 from emberos.memory import ConversationStore, ContextWindowManager
 from emberos.snapshot import SnapshotManager
 from emberos.tools import ToolRegistry, RECOVERABLE_OUTPUTS
-from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, MAX_CALLS,
-                            PolicyError, authorize, digest, local_path, READ_ONLY)
-from emberos.interpreter import interpret, validate_steps
+from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL,
+                            PolicyError, authorize, digest, local_path, READ_ONLY, REQUEST_ONLY)
+from emberos.interpreter import interpret, validate_steps, validate_observations, MAX_OBSERVATION_ROUNDS
 from emberos.needle import route
 
 logger = logging.getLogger("emberos.agent")
@@ -27,6 +29,8 @@ class EmberAgent:
 
     def __init__(self, config: Optional[Config] = None):
         self._lock = threading.RLock()
+        self._dialogue = threading.local()
+        self._voice_context = False
         self.config = config or load_config()
 
         # Components
@@ -113,10 +117,18 @@ class EmberAgent:
 
     def _model_cancelled(self):
         """Check Stop without blocking a native process at a pause boundary."""
+        guard = getattr(self._dialogue, "obsolete", None)
+        if guard is not None:
+            return guard()
         job = getattr(self, "job_token", None)
-        return job.cancelled.is_set() if job is not None else self.interrupt_flag
+        if job is None:
+            return self.interrupt_flag
+        return (job.cancelled.is_set() or (job.language_generation is not None
+                                          and job.language_generation != job.pause_generation))
 
     def _model_paused(self):
+        if getattr(self._dialogue, "obsolete", None) is not None:
+            return False
         job = getattr(self, "job_token", None)
         return job is not None and job.state in ("pausing", "paused")
 
@@ -148,8 +160,10 @@ class EmberAgent:
             self._task_manager_instance.close()
         logger.info("Agent stopped")
 
-    def _run(self, handler, *, invalidate=True):
+    def _run(self, handler, *, invalidate=True, voice=False):
         with self._lock:
+            self._private_turn = self.dialogue_privacy(voice)
+            self._outcomes = []
             if invalidate:
                 self.pending_confirmation = None
             if self._cancelled():
@@ -161,22 +175,121 @@ class EmberAgent:
             except InterruptedError:
                 return "Stopped."
             except ModelError as exc:
-                return str(exc)
+                return self._failed(str(exc))
             except (PolicyError, OSError, ValueError, RecursionError) as exc:
                 self.pending_confirmation = None
-                return f"The policy stopped the action. {exc}"
+                return self._failed(f"The policy stopped the action. {exc}")
 
-    def run_once(self, user_input: str) -> str:
-        return self._run(lambda: self._process(user_input))
+    def _failed(self, message):
+        job = getattr(self, "job_token", None)
+        if job is not None:
+            job.failed = True
+        return message
 
-    def analyze_attachments(self, paths, user_input):
-        return self._run(lambda: self._process(user_input, paths))
+    def run_once(self, user_input: str, *, voice=False) -> str:
+        return self._run(lambda: self._process(user_input), voice=voice)
+
+    def analyze_attachments(self, paths, user_input, *, voice=False):
+        return self._run(lambda: self._process(user_input, paths), voice=voice)
+
+    def dialogue_privacy(self, voice):
+        # A later answer can quote a prior transcript. Keep the remainder
+        # of a session with voice context in memory as well.
+        if voice:
+            self._voice_context = True
+        return self._voice_context
+
+    def record_dialogue(self, text, result, *, voice, context, attachments=()):
+        self.conv_store.add(self.session_id, "user", text, volatile=voice,
+                            context_snapshot=json.dumps({"interrupted_task": context,
+                                                        "attached_files": list(attachments)}, ensure_ascii=True))
+        role = "proposal" if "revision_id" in result or "control_proposal" in result else "assistant"
+        self.conv_store.add(self.session_id, role, result["response"], volatile=voice)
+        self.conv_store.enforce_max(self.config.max_total_conversations)
+
+    def interpret_dialogue(self, job, text, obsolete, *, attachments=()):
+        """Interpret a paused task without admitting an effect or a second model process."""
+        if not self.bitnet._lock.acquire(blocking=False):
+            return {"response": "The local model is busy. The task remains paused."}
+        self._dialogue.obsolete = obsolete
+        try:
+            if obsolete():
+                raise InterruptedError("The dialogue expired.")
+            self._require_inference()
+            controls = job.dialogue_controls()
+            context = self._paused_context(job)
+            proposal = interpret(self, text, attachments, interrupted=context, controls=controls)
+            if obsolete():
+                raise InterruptedError("The dialogue expired.")
+            if "control" in proposal:
+                labels = {"interrupt": "Stop", "resume": "Resume"}
+                return {"response": f"Select {labels[proposal['control']]} to confirm the task control.",
+                        "control_proposal": proposal["control"]}
+            kind = "observe" if "observe" in proposal else "steps"
+            if kind in proposal:
+                return self._prepare_revision(proposal[kind], text, attachments,
+                                              observation=kind == "observe", prior_task=context)
+            return {"response": "The task remains paused.\n" +
+                    proposal.get("answer", proposal.get("clarification"))}
+        except ModelError as exc:
+            return {"response": str(exc) + " The task remains paused."}
+        except (PolicyError, OSError, ValueError, RecursionError) as exc:
+            return {"response": f"The dialogue failed validation. {exc} The task remains paused."}
+        finally:
+            del self._dialogue.obsolete
+            self.bitnet._lock.release()
+
+    def _paused_context(self, job):
+        context = job.dialogue_context()
+        job_id = context["journal_job_id"]
+        if job_id is not None:
+            # Read durable records only. Do not reconcile or inspect user
+            # targets from the dialogue thread while an effect is paused.
+            context["journal_records"] = [
+                {key: record.get(key) for key in ("id", "state", "original_path", "destination")}
+                for record in self.snapshot_mgr.list_snapshots() if record.get("job_id") == job_id
+            ]
+        return context
+
+    def _prepare_revision(self, calls, text, attachments=(), *, observation=False, prior_task=None):
+        """Prepare a typed draft. This boundary performs no tool execution."""
+        prepared, decisions, registry_digest = self._prepare_proposals(calls, observations_only=observation)
+        revision = {"calls": prepared, "decisions": decisions, "registry_digest": registry_digest,
+                    "observation": observation, "request": text, "attachments": list(attachments),
+                    "prior_task": prior_task}
+        if len(json.dumps(revision, ensure_ascii=True).encode("ascii")) > MAX_PREVIEW_BYTES:
+            raise PolicyError("The revision exceeds the size limit.")
+        lines = ["The task remains paused. Stop the task, then review this revision."]
+        for call in prepared:
+            lines.append(f"Step {call['id']}. {call['tool']} {json.dumps(call['params'], ensure_ascii=True)}")
+        return {"response": "\n".join(lines), "revision": revision}
+
+    def review_revision(self, revision):
+        """Build a new exact preview. The dialogue never supplies approval."""
+        def review():
+            calls = [{key: call[key] for key in ("id", "depends_on", "tool", "params")}
+                     for call in revision["calls"]]
+            prepared, decisions, registry_digest = self._prepare_proposals(
+                calls, observations_only=revision["observation"])
+            if (prepared != revision["calls"] or decisions != revision["decisions"]
+                    or registry_digest != revision["registry_digest"]):
+                raise PolicyError("The revised targets or capabilities changed. Submit a new request.")
+            if revision["observation"]:
+                continuation = self._continuation(revision["request"], revision["attachments"])
+                continuation["prior_task"] = revision["prior_task"]
+                response, _ = self._observe(prepared, decisions, registry_digest, continuation, force_preview=True)
+            else:
+                response = self._dispatch_prepared(prepared, decisions, force_preview=True)
+                if self.pending_confirmation:
+                    self._bind_registry_guard(prepared, decisions, registry_digest)
+            self._store_event(response)
+            return response
+        return self._run(review, voice=revision.get("voice", False))
 
     def run_operations(self, steps):
         """Execute typed requests from the authenticated program interface."""
         def execute():
-            result = self._dispatch_proposals(
-                validate_steps(steps, {item["name"]: item for item in self.tools.list_tools()}))
+            result = self._dispatch_proposals(steps)
             self._store_event(result)
             return result
         return self._run(execute)
@@ -186,20 +299,27 @@ class EmberAgent:
         def decide():
             pending = self.pending_confirmation
             if not pending or pending["identity"] != identity:
-                return "Approval expired. Request a new preview."
+                return self._failed("Approval expired. Request a new preview.")
             if decision == "select" and pending["action"] != "undo_last":
                 raise PolicyError("The preview does not support record selection.")
             self.pending_confirmation = None
+            self._private_turn = self.dialogue_privacy(pending.get("voice", False))
             if decision == "cancel":
                 self._store_event("Preview canceled.")
                 return "Preview canceled."
             plan = {"action": pending["action"], "params": pending["params"]}
             approval = pending["approval"]
-            guard = pending.get("needle_guard")
+            guard = pending.get("needle_guard", pending.get("registry_guard"))
             if guard is not None:
-                self._check_needle_guard(guard)
+                self._check_offer_guard(guard)
             if decision == "approve":
-                result = self._execute_confirmed(plan, approval, identity, needle_guard=guard)
+                result = self._execute_confirmed(plan, approval, identity,
+                                                 needle_guard=pending.get("needle_guard"))
+                continuation = pending.get("continuation")
+                if continuation and self._observations_settled(len(plan["params"]["calls"])):
+                    continuation = {**continuation,
+                                    "observations": continuation["observations"] + self._outcomes}
+                    result = self._plan_text(continuation)
                 self._store_event(result)
                 return result
             if decision != "select" or type(file_index) is not int:
@@ -209,20 +329,29 @@ class EmberAgent:
                 raise PolicyError("Invalid record number.")
             observation = self._plan_observation(**plan)
             if not approval.consume(identity, plan, observation):
-                return "Approval expired or the targets changed. Request a new preview."
+                return self._failed("Approval expired or the targets changed. Request a new preview.")
             selected = ids[file_index - 1]
             result = self._queue_preview("undo_last", {"ids": [selected]},
                                          f"Recover {self.snapshot_mgr.describe(self.snapshot_mgr._load(selected))}?")
             if guard is not None and self.pending_confirmation:
-                self.pending_confirmation["needle_guard"] = {**guard, "pause_generation": self._pause_generation()}
+                if "needle_guard" in pending:
+                    self.pending_confirmation["needle_guard"] = {**guard, "pause_generation": self._pause_generation()}
+                else:
+                    self.pending_confirmation["registry_guard"] = guard
             self._store_event(result)
             return result
         return self._run(decide, invalidate=False)
 
     def _cancelled(self):
         """Check the current job at a boundary before the next action."""
+        guard = getattr(self._dialogue, "obsolete", None)
+        if guard is not None:
+            return guard()
         job = getattr(self, "job_token", None)
-        return job.checkpoint() if job is not None else getattr(self, "interrupt_flag", False)
+        if job is None:
+            return getattr(self, "interrupt_flag", False)
+        return (job.checkpoint() or (job.language_generation is not None
+                                    and job.language_generation != job.pause_generation))
 
     def _identity(self):
         job = getattr(self, "job_token", None)
@@ -237,17 +366,20 @@ class EmberAgent:
         if getattr(self, "_journal_identity", None) != identity:
             self._journal_identity = identity
             self._journal_id = uuid.uuid4().hex
+        job = getattr(self, "job_token", None)
+        if job is not None:
+            job.journal_job_id = self._journal_id
         return self._journal_id
 
     def _plan_observation(self, action, params):
         if action == "registry":
             observations = []
             for call in params["calls"]:
-                _, observation, decision = self.tools.decision(
+                args, observation, decision = self.tools.decision(
                     call["tool"], call["params"], self._identity(), params["source"])
-                if decision == "deny":
-                    raise PolicyError("The policy denied the proposal.")
-                if call.get("observation") != observation:
+                if decision == "deny" or ("decision" in call and call["decision"] != decision):
+                    raise PolicyError("The proposed permission changed. Request a new preview.")
+                if args != call["params"] or call.get("observation") != observation:
                     raise PolicyError("The target changed. Request a new preview.")
                 observations.append(observation)
             return digest(observations)
@@ -275,6 +407,8 @@ class EmberAgent:
         self.pending_confirmation = {
             **plan, "description": description, "identity": identity,
             "approval": Approval.issue(identity, plan, observation),
+            "pause_generation": self._pause_generation(),
+            "voice": getattr(self, "_private_turn", False),
         }
         return message or f"{description}\nUse the approval controls."
 
@@ -288,7 +422,7 @@ class EmberAgent:
                 raise PolicyError("The target changed. Request a new preview.")
             if decision == "deny":
                 return "The policy denied this action."
-            reviewed.append({**call, "params": args, "observation": observation})
+            reviewed.append({**call, "params": args, "observation": observation, "decision": decision})
             name = call["tool"]
             lines.append(f"  Step {call['id']}. {name}: {json.dumps(args, ensure_ascii=True)}")
             if call["depends_on"]:
@@ -301,7 +435,7 @@ class EmberAgent:
         return self._queue_preview("registry", {"calls": reviewed, "source": source},
                                    "Execute the listed actions.", "\n".join(lines))
 
-    def _check_needle_guard(self, guard):
+    def _check_offer_guard(self, guard):
         """Recheck the original offer and exact original action at approval."""
         if digest(self.tools.list_tools()) != guard["registry_digest"]:
             raise PolicyError("The available capabilities changed. Request a new preview.")
@@ -320,9 +454,15 @@ class EmberAgent:
         act = action.get("action")
         params = action.get("params", {})
 
+        job = getattr(self, "job_token", None)
+        if job is not None:
+            job.plan = action
+
         def cancelled():
             if self._cancelled():
                 return True
+            if time.monotonic() >= approval.expires:
+                raise PolicyError("The approval expired. Request a new preview.")
             if needle_guard is not None and digest(self.tools.list_tools()) != needle_guard["registry_digest"]:
                 raise PolicyError("The available capabilities changed. Request a new preview.")
             return False
@@ -331,14 +471,14 @@ class EmberAgent:
             if self._cancelled():
                 return "Stopped."
             if needle_guard is not None:
-                self._check_needle_guard(needle_guard)
+                self._check_offer_guard(needle_guard)
             observation = self._plan_observation(act, params)
             if (not isinstance(approval, Approval)
                     or not approval.consume(preview_identity, action, observation)):
-                return "Approval expired or the targets changed. Request a new preview."
+                return self._failed("Approval expired or the targets changed. Request a new preview.")
             if authorize(*self._identity(), "plan:" + act, params, ActionTarget("direct"),
                          observation) != "preview":
-                return "The policy denied the confirmed action."
+                return self._failed("The policy denied the confirmed action.")
             if act == "organize_folder":
                 from use_cases.file_ops import execute_move_plan
                 result = execute_move_plan(
@@ -347,6 +487,13 @@ class EmberAgent:
                     operation="organize",
                     cancelled=cancelled, job_id=self._journal_job(),
                 )
+                incomplete = result.get("interrupted") or "error" in result
+                if incomplete and result["completed"]:
+                    self._record_outcome("organize_folder", {"folder": params["folder"]}, "settled",
+                                         {"completed": result["completed"], "total_moved": result["total_moved"],
+                                          "job_id": result["job_id"]})
+                self._record_outcome("organize_folder", {"folder": params["folder"]},
+                                     "incomplete" if incomplete else "settled", result)
                 if result.get("interrupted"):
                     return (f"Stopped after {result['total_moved']} moves. "
                             f"{result['remaining']} moves remain. Request a new preview to continue.")
@@ -358,33 +505,15 @@ class EmberAgent:
                     lines.append(f"  {group_name}/  \u2190  {count} file(s)")
                 return "\n".join(lines)
             elif act == "registry":
-                results = []
-                registry = self.tools
-                # The observations come from the original preview.
-                reviewed = []
-                for call in params["calls"]:
-                    plan = {"tool": call["tool"], "params": call["params"]}
-                    permit = Approval(*self._identity(), digest(plan), call["observation"],
-                                      approval.expires)
-                    reviewed.append((call["id"], plan, permit))
-                for step_id, plan, permit in reviewed:
-                    if cancelled():
-                        break
-                    result = registry.execute_tool(
-                        plan["tool"], plan["params"], identity=self._identity(),
-                        source=params["source"], approval=permit,
-                        cancelled=cancelled,
-                        snapshot_mgr=getattr(self, "snapshot_mgr", None),
-                        journal_job_id=self._journal_job())
-                    output = str(result.result) if result.success else f"Error: {result.error}"
-                    results.append(f"Step {step_id}. {output}")
-                    if not result.success:
-                        break
-                return "\n".join(results) or "Stopped."
+                return self._execute_steps(params["calls"], params["source"], cancelled,
+                                           approval=approval)
             elif act == "remove_tasks":
                 if cancelled():
                     return "Stopped."
                 count = self._task_mgr.remove_ids(params["ids"], params["records"])
+                self._record_outcome("remove_tasks", {"ids": params["ids"]},
+                                     "settled" if count == len(params["ids"]) else "incomplete",
+                                     {"removed": count})
                 return f"Removed {count} task(s)."
             elif act == "undo_last":
                 results = []
@@ -392,14 +521,22 @@ class EmberAgent:
                     if cancelled():
                         results.append("Stopped.")
                         break
-                    results.append(self.snapshot_mgr.rollback_by_id(ident, cancelled=cancelled))
+                    result = self.snapshot_mgr.rollback_by_id(ident, cancelled=cancelled)
+                    results.append(result)
+                    try:
+                        state = self.snapshot_mgr._load(ident).get("state")
+                    except (OSError, ValueError):
+                        state = "unknown"
+                    self._record_outcome("undo", {"record_id": ident},
+                                         "settled" if state == "undone" else "incomplete",
+                                         {"state": state, "detail": result})
                 return "\n".join(results)
             else:
-                return f"Unknown confirmed action: {act}"
+                return self._failed(f"Unknown confirmed action: {act}")
         except InterruptedError:
             return "Stopped."
         except (PolicyError, OSError, ValueError, ModelError) as exc:
-            return f"Cannot execute the approved action. {exc}"
+            return self._failed(f"Cannot execute the approved action. {exc}")
 
     def _preview_organize(self, folder: str) -> str:
         from use_cases.file_ops import organize_folder_by_type
@@ -469,125 +606,208 @@ class EmberAgent:
         return self._queue_preview("undo_last", {"ids": [entry["id"] for entry in batch]},
                                    "Recover selected actions.", "\n".join(lines))
 
-    def _analyze_files(self, file_paths: list, question: str):
+    def _document_answer(self, operation, paths, question=""):
+        job = getattr(self, "job_token", None)
+        if job is not None and job.language_generation is None:
+            job.language_generation = self._pause_generation()
         self._require_inference()
-        result = interpret(self, question, file_paths, answer_only=True)
-        return result.get("answer", result.get("clarification"))
+        result = interpret(self, question, paths, answer_only=True, document_operation=operation)
+        if self._cancelled():
+            raise InterruptedError("The interrupted document analysis expired.")
+        if "clarification" in result:
+            raise ModelError(result["clarification"])
+        return result["answer"]
+
+    def _analyze_files(self, file_paths: list, question: str):
+        return self._document_answer("analyze_files", file_paths, question)
 
     def _summarize_file(self, path: str):
-        return self._analyze_files([path], "Summarize the document.")
+        return self._document_answer("summarize_file", [path])
+
+    def _continuation(self, text, attachments=()):
+        return {"request": text, "attachments": list(attachments), "rounds": MAX_OBSERVATION_ROUNDS,
+                "observations": [], "seen": []}
+
+    def _observations_settled(self, expected):
+        return (len(self._outcomes) == expected
+                and all(outcome["status"] == "settled" for outcome in self._outcomes))
+
+    def _plan_text(self, continuation):
+        """Continue the complete request only with settled observations."""
+        generation = self._pause_generation()
+        job = getattr(self, "job_token", None)
+        if job is not None and job.language_generation is None:
+            job.language_generation = generation
+        self._require_inference()
+        deadline = time.monotonic() + self.config.model_timeout_seconds
+        while True:
+            if self._cancelled() or generation != self._pause_generation():
+                raise ModelError("The interrupted language proposal expired. Submit a new request.")
+            proposal = interpret(self, continuation["request"], continuation["attachments"],
+                                 observations=continuation["observations"], deadline=deadline,
+                                 prior_task=continuation.get("prior_task"))
+            if self._cancelled() or generation != self._pause_generation():
+                raise ModelError("The interrupted language proposal expired. Submit a new request.")
+            if "observe" not in proposal:
+                if "steps" in proposal:
+                    return self._dispatch_proposals(proposal["steps"])
+                return proposal.get("answer", proposal.get("clarification"))
+            prepared, decisions, registry_digest = self._prepare_proposals(proposal["observe"], observations_only=True)
+            response, continuation = self._observe(prepared, decisions, registry_digest, continuation)
+            if continuation is None:
+                return response
+
+    def _observe(self, prepared, decisions, registry_digest, continuation, *, force_preview=False):
+        if continuation["rounds"] <= 0:
+            raise ModelError("The observation limit was reached. Submit a new request.")
+        fingerprints = [digest({"tool": call["tool"], "params": call["params"],
+                                "observation": call["observation"]}) for call in prepared]
+        if (len(set(fingerprints)) != len(fingerprints)
+                or any(mark in continuation["seen"] for mark in fingerprints)):
+            raise PolicyError("The model repeated an unchanged observation request.")
+        continuation = {**continuation, "rounds": continuation["rounds"] - 1,
+                        "seen": continuation["seen"] + fingerprints}
+        self._outcomes = []
+        job = getattr(self, "job_token", None)
+        if job is not None:
+            job.plan = {"observe": prepared}
+        response = self._dispatch_prepared(prepared, decisions, force_preview=force_preview)
+        if self.pending_confirmation:
+            self.pending_confirmation["continuation"] = continuation
+            self._bind_registry_guard(prepared, decisions, registry_digest)
+            return response, None
+        if self._observations_settled(len(prepared)):
+            continuation["observations"] = continuation["observations"] + self._outcomes
+            return response, continuation
+        return response, None
 
     def _process(self, user_input, attachments=()):
-        role = "assistant"
         identity = self._identity()
         pause_generation = self._pause_generation()
+        job = getattr(self, "job_token", None)
+        if job is not None and job.language_generation is None:
+            job.language_generation = pause_generation
         needle = None
         try:
             needle = route(self, user_input, attachments)
             if needle is None:
-                self._require_inference()
-                proposal = interpret(self, user_input, attachments)
+                response = self._plan_text(self._continuation(user_input, attachments))
             else:
                 proposal = needle.proposal
-            if self._cancelled() or identity != self._identity():
-                return "Stopped."
-            if needle is not None and pause_generation != self._pause_generation():
-                raise ModelError("The interrupted Needle proposal expired. Submit a new request.")
-            if "steps" in proposal:
-                response = self._dispatch_proposals(
-                    proposal["steps"], force_preview=needle is not None,
-                    expected_registry=needle.registry_digest if needle is not None else None)
-                role = "proposal" if self.pending_confirmation else ("assistant" if needle else "tool_result")
-            else:
-                response = proposal.get("answer", proposal.get("clarification"))
+                if self._cancelled() or identity != self._identity():
+                    return "Stopped."
+                if pause_generation != self._pause_generation():
+                    raise ModelError("The interrupted Needle proposal expired. Submit a new request.")
+                if "steps" in proposal:
+                    response = self._dispatch_proposals(
+                        proposal["steps"], force_preview=True, expected_registry=needle.registry_digest)
+                else:
+                    response = proposal.get("answer", proposal.get("clarification"))
         except ModelError as exc:
-            response = str(exc)
+            response = self._failed(str(exc))
         except ImportError:
-            response = "The optional local document reader is unavailable."
+            response = self._failed("The optional local document reader is unavailable.")
         except (PolicyError, OSError, ValueError, RecursionError) as exc:
             self.pending_confirmation = None
-            response = ("The Needle proposal failed target or policy validation." if needle is not None
-                        else f"The policy stopped the action. {exc}")
+            response = self._failed("The Needle proposal failed target or policy validation." if needle is not None
+                                    else f"The policy stopped the action. {exc}")
         if self._cancelled() or identity != self._identity():
             self.pending_confirmation = None
             return "Stopped."
-        if needle is not None and pause_generation != self._pause_generation():
+        if pause_generation != self._pause_generation():
             self.pending_confirmation = None
-            response = "The interrupted Needle proposal expired. Submit a new request."
-            role = "assistant"
+            name = "Needle" if needle is not None else "language"
+            response = f"The interrupted {name} proposal expired. Submit a new request."
         if isinstance(user_input, str):
-            self._store_turn(user_input, response, role, attachments)
+            self._store_turn(user_input, response, "proposal" if self.pending_confirmation else "assistant",
+                             attachments)
         return response
+
+    def _prepare_proposals(self, calls, *, observations_only=False):
+        """Validate all steps and resolve their current targets before dispatch."""
+        registry = self.tools
+        descriptors = registry.list_tools()
+        validate = validate_observations if observations_only else validate_steps
+        validate(calls, {item["name"]: item for item in descriptors})
+        prepared, decisions = [], []
+        seen_effects = set()
+        for call in calls:
+            if self._cancelled():
+                raise InterruptedError("Stopped.")
+            args, observation, decision = registry.decision(
+                call["tool"], call["params"], self._identity(), "proposal")
+            if decision == "deny":
+                raise PolicyError("The policy denied a tool proposal.")
+            if call["tool"] not in READ_ONLY:
+                fingerprint = digest({"tool": call["tool"], "params": args})
+                if fingerprint in seen_effects:
+                    raise PolicyError("The plan repeats an effect.")
+                seen_effects.add(fingerprint)
+            prepared.append({**call, "params": args, "observation": observation, "decision": decision})
+            decisions.append(decision)
+        return prepared, decisions, digest(descriptors)
 
     def _dispatch_proposals(self, calls, *, force_preview=False, expected_registry=None):
         """Validate a complete proposal before any action takes effect."""
-        registry = self.tools
-        if not isinstance(calls, list) or not 1 <= len(calls) <= MAX_CALLS:
-            return "Invalid proposal list."
-        descriptors = registry.list_tools() if force_preview else None
-        if force_preview:
-            if len(calls) != 1 or digest(descriptors) != expected_registry:
-                raise PolicyError("The available capabilities changed. Request a new preview.")
-            validate_steps(calls, {item["name"]: item for item in descriptors})
-        prepared = []
-        decisions = []
-        seen_effects = set()
+        if force_preview and (len(calls) != 1 or digest(self.tools.list_tools()) != expected_registry):
+            raise PolicyError("The available capabilities changed. Request a new preview.")
         try:
-            for call in calls:
-                args, observation, decision = registry.decision(
-                    call["tool"], call["params"], self._identity(), "proposal")
-                if decision == "deny":
-                    raise PolicyError("The policy denied a tool proposal.")
-                if call["tool"] not in READ_ONLY:
-                    fingerprint = digest({"tool": call["tool"], "params": args})
-                    if fingerprint in seen_effects:
-                        raise PolicyError("The plan repeats an effect.")
-                    seen_effects.add(fingerprint)
-                prepared.append({**call, "params": args, "observation": observation})
-                decisions.append(decision)
+            prepared, decisions, registry_digest = self._prepare_proposals(calls)
         except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
             if force_preview:
-                return "The Needle proposal failed target or policy validation."
-            return f"Invalid tool proposal. {exc}"
-
-        if not force_preview:
-            return self._dispatch_prepared(prepared, decisions)
-        guard = {"registry_digest": expected_registry, "calls": prepared, "decisions": decisions,
+                return self._failed("The Needle proposal failed target or policy validation.")
+            return self._failed(f"Invalid tool proposal. {exc}")
+        if force_preview and registry_digest != expected_registry:
+            raise PolicyError("The available capabilities changed. Request a new preview.")
+        job = getattr(self, "job_token", None)
+        if job is not None:
+            job.plan = {"calls": prepared}
+        guard = {"registry_digest": registry_digest, "calls": prepared, "decisions": decisions,
                  "pause_generation": self._pause_generation()}
-        self._check_needle_guard(guard)
-        response = self._dispatch_prepared(prepared, decisions, force_preview=True)
+        if force_preview:
+            self._check_offer_guard(guard)
+        response = self._dispatch_prepared(prepared, decisions, force_preview=force_preview)
         if self.pending_confirmation:
-            self._check_needle_guard(guard)
-            self.pending_confirmation["needle_guard"] = guard
-            description = next(item["description"] for item in descriptors
-                               if item["name"] == prepared[0]["tool"])
-            pending = self.pending_confirmation
-            if (pending["action"] != "registry"
-                    or pending["params"]["calls"][0]["tool"] != prepared[0]["tool"]):
-                scope = json.dumps(prepared[0]["params"], ensure_ascii=True)
-                response = f"Arguments {scope}\n{response}"
-            response = f"Needle action preview.\n{description}\n{response}"
+            if force_preview:
+                self._check_offer_guard(guard)
+                self.pending_confirmation["needle_guard"] = guard
+                description = self.tools.get_tool(prepared[0]["tool"]).description
+                pending = self.pending_confirmation
+                if (pending["action"] != "registry"
+                        or pending["params"]["calls"][0]["tool"] != prepared[0]["tool"]):
+                    scope = json.dumps(prepared[0]["params"], ensure_ascii=True)
+                    response = f"Arguments {scope}\n{response}"
+                response = f"Needle action preview.\n{description}\n{response}"
+            else:
+                self._bind_registry_guard(prepared, decisions, registry_digest)
         return response
 
+    def _bind_registry_guard(self, calls, decisions, registry_digest):
+        # Specialized previews bind their own exact records. The enclosing
+        # folder may gain unrelated files after an organization preview.
+        registry_plan = self.pending_confirmation["action"] == "registry"
+        self.pending_confirmation["registry_guard"] = {
+            "registry_digest": registry_digest, "calls": calls if registry_plan else [],
+            "decisions": decisions if registry_plan else []}
+
     def _dispatch_prepared(self, prepared, decisions, *, force_preview=False):
-        registry = self.tools
         undo = [call for call in prepared if call["tool"] == "undo"]
         if undo:
             if len(prepared) != 1:
-                return "Request recovery as a separate action."
+                return self._failed("Request recovery as a separate action.")
             return self.preview_undo(**undo[0]["params"])
 
         batches = [call for call in prepared if call["tool"] == "delete_files"]
         if batches:
             if len(prepared) != 1:
-                return "Request batch deletion as a separate action."
+                return self._failed("Request batch deletion as a separate action.")
             return self._preview_delete_files(**batches[0]["params"])
 
         removals = [call for call in prepared
                     if call["tool"] in ("remove_task", "clear_completed_tasks", "clear_all_tasks")]
         if removals:
             if len(prepared) != 1:
-                return "Request task removal as a separate action."
+                return self._failed("Request task removal as a separate action.")
             call = removals[0]
             if call["tool"] == "clear_all_tasks":
                 return self._preview_all_tasks()
@@ -598,37 +818,92 @@ class EmberAgent:
                     and not call["params"]["preview_only"]]
         if organize:
             if len(prepared) != 1:
-                return "Request file organization as a separate action."
+                return self._failed("Request file organization as a separate action.")
             return self._preview_organize(organize[0]["params"]["folder"])
         if force_preview or "preview" in decisions:
             return self._preview_tools(prepared, "proposal")
+        return self._execute_steps(prepared, "proposal", self._cancelled)
+
+    def _execute_steps(self, calls, source, cancelled, *, approval=None):
         results = []
-        for call in prepared:
-            if self._cancelled():
-                return "Stopped."
-            if registry.decision(call["tool"], call["params"], self._identity(), "proposal")[1] != call["observation"]:
-                return "The target changed. Request a new preview."
-            result = registry.execute_tool(call["tool"], call["params"],
-                                           identity=self._identity(), cancelled=self._cancelled,
-                                           snapshot_mgr=self.snapshot_mgr,
-                                           journal_job_id=self._journal_job())
-            output = str(result.result) if result.success else f"Error: {result.error}"
-            results.append(f"Step {call['id']}. {output}")
+        for call in calls:
+            if cancelled():
+                break
+            plan = {"tool": call["tool"], "params": call["params"]}
+            permit = (Approval(*self._identity(), digest(plan), call["observation"], approval.expires)
+                      if approval is not None else None)
+            try:
+                args, observation, decision = self.tools.decision(
+                    call["tool"], call["params"], self._identity(), source)
+                if (args != call["params"] or observation != call["observation"] or decision == "deny"
+                        or ("decision" in call and decision != call["decision"])):
+                    raise PolicyError("The target or permission changed. Request a new preview.")
+            except (PolicyError, OSError, ValueError, RuntimeError) as exc:
+                self._record_outcome(call["tool"], call["params"], "failed", str(exc), call=call)
+                results.append(str(exc))
+                break
+            result = self.tools.execute_tool(
+                call["tool"], call["params"], identity=self._identity(), source=source, approval=permit,
+                cancelled=cancelled, snapshot_mgr=self.snapshot_mgr, journal_job_id=self._journal_job())
+            status = "failed"
+            if result.success:
+                status = ("requested" if call["tool"] in REQUEST_ONLY else
+                          "model_answer" if call["tool"] in ("analyze_files", "summarize_file") else "settled")
+            output = result.result if result.success else result.error
+            recorded = self._record_outcome(call["tool"], call["params"], status, output, call=call)
+            if recorded["status"] == "incomplete":
+                results.append(recorded["detail"])
+                break
+            results.append(f"Step {call['id']}. " + (str(output) if result.success else f"Error: {output}"))
             if not result.success:
                 break
-        return "\n".join(results)
+        return "\n".join(results) or "Stopped."
+
+    def _record_outcome(self, tool, params, status, result, *, call=None):
+        """Keep actual outcomes even if Stop suppresses the final reply."""
+        _, request_id, generation = self._identity()
+        record = {"tool": tool, "params": params, "status": status, "result": result,
+                  "request_id": request_id, "generation": generation, "journal_job_id": self._journal_job(),
+                  "observed_at": datetime.now(timezone.utc).isoformat()}
+        if call is not None:
+            record.update(step_id=call["id"], observation=call["observation"])
+        serialized = json.dumps(record, ensure_ascii=True)
+        if len(serialized.encode("ascii")) > MAX_PREVIEW_BYTES:
+            record = {"tool": tool, "status": "incomplete", "request_id": request_id,
+                      "generation": generation, "journal_job_id": self._journal_job(),
+                      "detail": "The outcome exceeds the evidence limit. Request a smaller observation."}
+            serialized = json.dumps(record, ensure_ascii=True)
+            status = "incomplete"
+            result = record["detail"]
+        self._outcomes.append(record)
+        if status in ("failed", "incomplete"):
+            self._failed(str(result))
+        role = {"settled": "tool_result", "requested": "tool_request", "model_answer": "assistant"}.get(
+            status, "tool_failure")
+        self.conv_store.add(self.session_id, role, str(result), tool_calls=serialized,
+                            volatile=getattr(self, "_private_turn", False))
+        return record
+
+    def _proposal_context(self):
+        pending = self.pending_confirmation
+        if pending:
+            return json.dumps({"action": pending["action"], "params": pending["params"],
+                               "identity": pending["identity"]}, ensure_ascii=True)
+        return None
 
     def _store_turn(self, user_input, response, role="assistant", attachments=()):
         if self._cancelled():
             return
         context = json.dumps({"attached_files": list(attachments)}, ensure_ascii=True) if attachments else None
-        self.conv_store.add(self.session_id, "user", user_input, context_snapshot=context)
-        self.conv_store.add(self.session_id, role, response)
+        voice = getattr(self, "_private_turn", False)
+        self.conv_store.add(self.session_id, "user", user_input, context_snapshot=context, volatile=voice)
+        self.conv_store.add(self.session_id, role, response, context_snapshot=self._proposal_context(), volatile=voice)
         self.conv_store.enforce_max(self.config.max_total_conversations)
 
     def _store_event(self, response):
         if not self._cancelled():
-            self.conv_store.add(self.session_id, "proposal" if self.pending_confirmation else "tool_result", response)
+            self.conv_store.add(self.session_id, "proposal" if self.pending_confirmation else "status", response,
+                                context_snapshot=self._proposal_context(), volatile=getattr(self, "_private_turn", False))
             self.conv_store.enforce_max(self.config.max_total_conversations)
 
     def run_interactive_loop(self):

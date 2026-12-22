@@ -56,7 +56,7 @@ class BitNetManager:
         self.config = config
         self._proc = None
         self._server_port = config.server_port
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._closing = threading.Event()
         self.cancelled = None
         self.paused = None

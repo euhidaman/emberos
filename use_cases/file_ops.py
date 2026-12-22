@@ -549,10 +549,11 @@ def execute_move_plan(folder: str, moves: list[dict], snapshot_mgr=None, operati
     root = Path(folder)
     job = (job_id or snapshot_mgr.new_job()) if snapshot_mgr else None
     moved = {}
+    completed = []
     created_dirs = {}
     def stopped():
         count = sum(moved.values())
-        return {"interrupted": True, "moved": moved, "total_moved": count,
+        return {"interrupted": True, "moved": moved, "completed": completed, "total_moved": count,
                 "remaining": len(moves) - count, "job_id": job}
 
     try:
@@ -583,13 +584,15 @@ def execute_move_plan(folder: str, moves: list[dict], snapshot_mgr=None, operati
                 move_exclusive(source, destination)
             group = destination.parent.name
             moved[group] = moved.get(group, 0) + 1
+            completed.append({"source": str(source), "destination": str(destination)})
     except InterruptedError:
         return stopped()
     except (OSError, ValueError, RuntimeError) as exc:
         count = sum(moved.values())
         return {"error": f"Stopped after {count} moves with verified results. Review the journal for incomplete actions. {exc}",
-                "moved": moved, "total_moved": count, "job_id": job}
-    return {"moved": moved, "total_moved": sum(moved.values())}
+                "moved": moved, "completed": completed, "total_moved": count,
+                "remaining": len(moves) - count, "job_id": job}
+    return {"moved": moved, "completed": completed, "total_moved": sum(moved.values()), "job_id": job}
 
 
 def list_directory(path: str) -> list[dict]:

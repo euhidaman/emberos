@@ -10,7 +10,7 @@ import unittest
 from emberos import snapshot
 from emberos.agent import EmberAgent
 from emberos.config import Config, ROOT_DIR
-from emberos.interpreter import parse_proposal, validate_steps
+from emberos.interpreter import parse_proposal, validate_steps, validate_observations
 from emberos.model_packs import ModelError
 from emberos.policy import PolicyError
 from use_cases.file_analysis import read_document_text
@@ -89,6 +89,139 @@ class LanguageBoundary(unittest.TestCase):
         self.assertIn("no local text reader", result)
         self.assertEqual(self.source.read_bytes(), original)
 
+    def test_observation_boundary_uses_live_read_schemas(self):
+        offered = {item["name"]: item for item in self.agent.tools.list_tools()}
+        read = {"id": "read", "depends_on": [], "tool": "read_file",
+                "params": {"path": str(self.source)}}
+        effect = {"id": "copy", "depends_on": [], "tool": "copy_file",
+                  "params": {"src": str(self.source), "dst": str(self.root / self.source.name)}}
+        self.assertEqual(validate_observations([read], offered), [read])
+        with self.assertRaises(PolicyError):
+            validate_observations([read, effect], offered)
+        analysis = {"id": "analysis", "depends_on": [], "tool": "summarize_file",
+                    "params": {"path": str(self.source)}}
+        with self.assertRaises(PolicyError):
+            validate_observations([analysis], offered)
+        with self.assertRaises(PolicyError):
+            validate_steps([analysis, {**effect, "depends_on": ["analysis"]}], offered)
+
+    def test_approved_observation_records_actual_read_before_model_check(self):
+        # Exercise the typed observation boundary with a real project document.
+        # No model generates a proposal or a continuation in this test.
+        original = self.source.read_text(encoding="utf-8")
+        request = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        steps = [{"id": "read", "depends_on": [], "tool": "read_file",
+                  "params": {"path": str(self.source)}}]
+
+        def preview():
+            prepared, decisions, registry_digest = self.agent._prepare_proposals(steps, observations_only=True)
+            response, continuation = self.agent._observe(prepared, decisions, registry_digest,
+                                                         self.agent._continuation(request))
+            self.assertIsNone(continuation)
+            return response
+
+        self.agent._run(preview)
+        pending = self.agent.pending_confirmation
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["continuation"]["request"], request)
+        self.assertEqual(pending["continuation"]["observations"], [])
+        self.assertIn("unavailable", self.agent.decide_preview("approve", pending["identity"]))
+        self.assertIsNone(self.agent.pending_confirmation)
+        records = self.agent.conv_store.get_recent(self.agent.session_id)
+        evidence, = [json.loads(row["tool_calls"]) for row in records if row["role"] == "tool_result"]
+        self.assertEqual(evidence["status"], "settled")
+        self.assertEqual(evidence["result"], original)
+        self.assertEqual(evidence["params"]["path"], str(self.source))
+        self.assertEqual(self.agent.bitnet.get_server_status(), "stopped")
+
+    def test_identical_observation_cannot_repeat_within_a_request(self):
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        steps = [{"id": "cpu", "depends_on": [], "tool": "cpu_info", "params": {}}]
+
+        def observe():
+            prepared, decisions, registry_digest = self.agent._prepare_proposals(steps, observations_only=True)
+            response, continuation = self.agent._observe(prepared, decisions, registry_digest,
+                                                          self.agent._continuation(text))
+            self.assertIn("CPU:", response)
+            self.assertIsNotNone(continuation)
+            self.assertEqual(len(continuation["observations"]), 1)
+            return self.agent._observe(prepared, decisions, registry_digest, continuation)
+
+        self.assertIn("repeated an unchanged observation", self.agent._run(observe))
+        outcomes = [row for row in self.agent.conv_store.get_recent(self.agent.session_id)
+                    if row["role"] == "tool_result"]
+        self.assertEqual(len(outcomes), 1)
+
+    def test_partial_move_evidence_uses_actual_committed_paths(self):
+        from use_cases.file_ops import execute_move_plan, organize_folder_by_type
+        inbox = self.root / "inbox"
+        inbox.mkdir()
+        for path in (ROOT_DIR / "README.md", ROOT_DIR / "config" / "default.json"):
+            shutil.copy2(path, inbox / path.name)
+        originals = {path.name: path.read_bytes() for path in inbox.iterdir()}
+        manager = self.agent.snapshot_mgr
+        job = manager.new_job()
+
+        def stop_after_committed():
+            return any(entry.get("job_id") == job and entry.get("state") == "committed"
+                       for entry in manager.list_snapshots())
+
+        plan = organize_folder_by_type(str(inbox))["move_plan"]
+        result = execute_move_plan(str(inbox), plan, manager, cancelled=stop_after_committed, job_id=job)
+        self.assertTrue(result["interrupted"])
+        self.assertEqual(result["total_moved"], len(result["completed"]))
+        self.assertGreater(result["total_moved"], 0)
+        self.assertLess(result["total_moved"], len(plan))
+        for entry in result["completed"]:
+            source, destination = Path(entry["source"]), Path(entry["destination"])
+            self.assertFalse(source.exists())
+            self.assertEqual(destination.read_bytes(), originals[source.name])
+        manager.rollback_last_batch()
+        self.assertEqual({path.name: path.read_bytes() for path in inbox.iterdir()}, originals)
+
+    def test_history_keeps_each_settled_and_failed_step(self):
+        image = self.root / "EmberOS.ico"
+        shutil.copy2(ROOT_DIR / "desktop" / "EmberOS.ico", image)
+        target = self.root / "copy.md"
+        steps = [
+            {"id": "actual", "depends_on": [], "tool": "read_file", "params": {"path": str(self.source)}},
+            {"id": "binary", "depends_on": ["actual"], "tool": "read_file", "params": {"path": str(image)}},
+            {"id": "copy", "depends_on": ["binary"], "tool": "copy_file",
+             "params": {"src": str(self.source), "dst": str(target)}},
+        ]
+        self.agent.run_operations(steps)
+        self.agent.decide_preview("approve", self.agent.pending_confirmation["identity"])
+        history = self.agent.conv_store.get_recent(self.agent.session_id)
+        outcomes = [(row["role"], json.loads(row["tool_calls"])) for row in history if row["tool_calls"]]
+        self.assertEqual([role for role, _ in outcomes], ["tool_result", "tool_failure"])
+        self.assertEqual([data["step_id"] for _, data in outcomes], ["actual", "binary"])
+        self.assertEqual(outcomes[0][1]["result"], self.source.read_text(encoding="utf-8"))
+        self.assertIn("no local text reader", outcomes[1][1]["result"])
+        self.assertFalse(target.exists())
+
+    def test_strict_folder_observations_read_actual_content(self):
+        # A copied binary with a document extension must produce a skipped entry.
+        binary = self.root / "invalid.docx"
+        shutil.copy2(ROOT_DIR / "desktop" / "EmberOS.ico", binary)
+        for tool, params in (
+            ("batch_read_folder", {"folder": str(self.root), "extensions": ["md", "docx"],
+                                   "max_chars_per_file": 16000}),
+            ("grep_folder", {"folder": str(self.root), "extensions": ["md", "docx"],
+                             "pattern": self.source.stem}),
+        ):
+            with self.subTest(tool=tool):
+                steps = [{"id": "read", "depends_on": [], "tool": tool, "params": params}]
+                self.agent.run_operations(steps)
+                response = self.agent.decide_preview("approve", self.agent.pending_confirmation["identity"])
+                self.assertIn(binary.name, response)
+                record = next(row for row in reversed(self.agent.conv_store.get_recent(self.agent.session_id))
+                              if row["role"] == "tool_result")
+                output = json.loads(record["tool_calls"])["result"]
+                self.assertTrue(any(binary.name in str(item) for item in output["skipped"]))
+                if tool == "batch_read_folder":
+                    document, = output["files"]
+                    self.assertEqual(document["text"], self.source.read_text(encoding="utf-8"))
+
     def test_approved_analysis_reports_missing_model(self):
         original = self.source.read_bytes()
         self.agent.run_operations([{"id": "analysis", "depends_on": [],
@@ -131,6 +264,12 @@ class LanguageSourceRegression(unittest.TestCase):
     def test_legacy_routers_are_absent_from_product_entry_points(self):
         for name in ("router.py", "file_intent.py"):
             self.assertFalse((ROOT_DIR / "emberos" / name).exists())
+        from xml.etree import ElementTree
+        wix = ElementTree.parse(ROOT_DIR / "installer" / "emberos.wxs")
+        for node in wix.findall(".//{http://schemas.microsoft.com/wix/2006/wi}File"):
+            source = node.get("Source", "").replace("\\", "/")
+            if source.startswith("$(var.ProjectRoot)/"):
+                self.assertTrue((ROOT_DIR / source.removeprefix("$(var.ProjectRoot)/")).is_file(), source)
         prohibited = {"_route_special_intents", "_route_via_manifest", "_check_confirmation",
                       "_extract_tool_calls", "_build_handler_map", "voice_intent",
                       "relevant_names", "TOOL_MANIFEST", "APP_ALIASES", "_TOOL_CATEGORIES"}
@@ -148,4 +287,9 @@ class LanguageSourceRegression(unittest.TestCase):
         self.assertIn('Review("cancel")', wpf)
         self.assertIn('"approval"', tk)
         self.assertIn('"action": "rollback"', tk)
+        self.assertIn('client.PostAsync("dialogue",body)', wpf)
+        self.assertIn('SendRequest("Review revision", "revision"', wpf)
+        self.assertIn('pause_generation=pause', wpf)
+        self.assertIn('f"{self.api_base}/dialogue"', tk)
+        self.assertIn('self._start_query(dict(self.revision_offer), "revision")', tk)
         self.assertNotIn("Tool JSON", tk)

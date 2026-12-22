@@ -214,3 +214,19 @@ def api_get(url, **kwargs):
 
 def api_post(url, **kwargs):
     return local_request("POST", url, **kwargs)
+
+
+def api_language(base, text, *, timeout):
+    """Bind ordinary text to the observed task state through the local API."""
+    from uuid import uuid4
+
+    status = api_get(f"{base}/task-status", timeout=3)
+    status.raise_for_status()
+    task = status.json()
+    if task["busy"] and task["task_state"] in ("pausing", "paused"):
+        return api_post(f"{base}/dialogue", json={
+            "input": text, "request_id": task["request_id"], "generation": task["generation"],
+            "pause_generation": task["pause_generation"], "dialogue_id": uuid4().hex,
+        }, timeout=timeout)
+    return api_post(f"{base}/query", json={"input": text, "expected_generation": task["generation"]},
+                    timeout=timeout)

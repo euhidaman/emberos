@@ -42,7 +42,6 @@
         <File Id="File_emberos_5" Source="$(var.ProjectRoot)\emberos\cli.py" />
         <File Id="File_emberos_6" Source="$(var.ProjectRoot)\emberos\config.py" />
         <File Id="File_emberos_7" Source="$(var.ProjectRoot)\emberos\context.py" />
-        <File Id="File_emberos_8" Source="$(var.ProjectRoot)\emberos\file_intent.py" />
         <File Id="File_emberos_9" Source="$(var.ProjectRoot)\emberos\gpu_detect.py" />
         <File Id="File_emberos_10" Source="$(var.ProjectRoot)\emberos\gui.py" />
         <File Id="File_emberos_11" Source="$(var.ProjectRoot)\emberos\known_folders.py" />
@@ -58,7 +57,6 @@
         <File Id="File_emberos_21" Source="$(var.ProjectRoot)\emberos\platform_runtime.py" />
         <File Id="File_emberos_22" Source="$(var.ProjectRoot)\emberos\policy.py" />
         <File Id="File_emberos_23" Source="$(var.ProjectRoot)\emberos\request_control.py" />
-        <File Id="File_emberos_24" Source="$(var.ProjectRoot)\emberos\router.py" />
         <File Id="File_emberos_25" Source="$(var.ProjectRoot)\emberos\service.py" />
         <File Id="File_emberos_26" Source="$(var.ProjectRoot)\emberos\snapshot.py" />
         <File Id="File_emberos_27" Source="$(var.ProjectRoot)\emberos\tools.py" />

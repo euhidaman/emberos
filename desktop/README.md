@@ -885,3 +885,80 @@ The real CLI reported the absent Needle pack. The install-cactus command rejecte
 | Accelerator recovery | Unverified | Unverified | No accelerator use authorized |
 
 The remaining dependency is a permitted native test environment with the verified wheel and weight file. Current-tree inference accuracy, CPU instruction compatibility, native library dependencies, actual model memory, and inference latency require that evidence. The earlier service limitation for interpretation of speech during an active paused job also remains.
+
+
+## Phase 06-dialogue evidence and native acceptance
+
+The CLI, Tk client, and WPF client use the shared language interpreter. The authenticated API permits one dialogue for an identified task pause. A request must include the task ID, task generation, pause generation, and dialogue ID. The service waits up to 5 seconds for a confirmed pause.
+
+The dialogue can propose a task control or a revision. The user must use the trusted task controls. A revision disables Resume for the old queue. Select Stop. Wait for the task to stop. Select Review revision. The service checks the revision token, capabilities, arguments, and targets again. Approve the new preview separately. The revision token expires after 300 seconds.
+
+The text planner can request an observation through the current read schemas. Each request permits up to two observation rounds. Private reads require approval. The planner receives the complete request again with the settled observations. Failed, incomplete, and request-only outcomes have distinct history records. The history records the exact completed moves after a partial stop.
+
+Voice transcripts and subsequent dialogue records use bounded RAM for the rest of the session. The service retains up to 24 volatile records, with a limit of 1 MiB per record. A voice turn retains the exact pause generation. Stop and Resume invalidate obsolete language results. Silence leaves the task paused.
+
+### Linux checks
+
+Three final runs each passed 211 tests with zero skips. The suite includes 13 new tests. Each run used a separate copy of tracked project files. The tests used two CPU cores and a 4 GiB address-space limit.
+
+| Hash seed | Time zone | Order | Result |
+| --- | --- | --- | --- |
+| 31 | America/Toronto | Standard | 211 passed in 7.929 s |
+| 83 | Europe/Berlin | Standard | 211 passed in 8.139 s |
+| 57 | Pacific/Auckland | Reverse, 1 ms thread switch interval | 211 passed in 8.566 s |
+
+The WiX manifest has the current language sources. All 65 repository source paths in the WiX manifest passed the check. The 60 Python syntax checks and 5 XML checks passed.
+
+The earlier fixture-based tests remain in the suite for regression coverage. The new boundary checks use real project copies, current schemas, actual journal records, a real loopback service, and a real CLI process. The revision checks use typed operations. Live model classification remains unverified.
+
+The separate service check used Python 3.11.4 on Linux x86-64, kernel 5.14.0-741.37.1.el9_9.0.1.x86_64. The service had two allowed CPU cores, two configured inference threads, and a 4,294,967,296-byte address-space limit. The model pack directory was absent.
+
+| Model-free service observation | Result |
+| --- | ---: |
+| Startup to authenticated status | 174.15 ms |
+| Initial resident memory | 38,416 KiB |
+| Peak resident memory | 41,904 KiB |
+| Idle CPU over 2 seconds | 0 ticks at 100 ticks/s |
+| Unavailable text request through status and query API | 6.66 ms |
+| Tracked copy before this evidence update | 1,092,599 bytes |
+| Service data, logs, and credential bytes | 198,651 bytes |
+| Model pack bytes | 0 bytes |
+| Idle model state | Stopped |
+| Service child processes | 0 |
+| Checked GPU library names present | 0 |
+| Service exit code | 0 |
+
+The service verified a CLI request with no model, an approved read, actual read evidence, an approved copy, stale approval rejection, and recovery. The copied source retained its original bytes. The service removed its credential on exit.
+
+The three constrained tests measured paused dialogue acknowledgements of 0.72, 0.72, and 0.75 ms. Manual Stop acknowledgements took 0.57, 0.53, and 0.59 ms. These measurements use the local HTTP control boundary. Acoustic onset, transcription, and output silence latency remain unverified.
+
+| Capability | Windows | macOS | Linux x86-64 |
+| --- | --- | --- | --- |
+| Dialogue and revision API | Shared source check | Shared source check | Real loopback checks passed |
+| Desktop dialogue and review controls | WPF source and XML checks | Tk source check | Tk source check |
+| CLI and model-free CPU service | Native check pending | Native check pending | Real CLI and service passed |
+| Voice pause and generation checks | Native check pending | Native check pending | Real loopback controls passed |
+| Text and Needle inference | Model execution pending | Model execution pending | Model execution pending |
+| Native capture, playback, and accessibility | Native check pending | Native check pending | Native check pending |
+
+The login node had no Tk package or WPF compiler. Native Windows, macOS, and Linux desktop checks, ARM64, actual acoustic latency, and accelerator recovery remain unverified.
+
+### Native acceptance procedure
+
+Use an authorized CPU test computer and disposable project copies. Keep the user's real desktop, microphone, and personal files outside the test scope.
+
+1. Run the full suite with the installed Python 3.11 interpreter.
+2. Start the service without model packs.
+3. Check the CPU defaults.
+4. Check the CLI, desktop, and manual controls on each OS.
+5. Import a verified text pack from approved local media on the permitted computer.
+6. Submit a real user request for the copied project data.
+7. Record the model's clarification, exclusion, negation, and correction behavior.
+8. Check each proposed operation, target identity, dependency, and approval.
+9. Interrupt an active task with authorized audio.
+10. Check the pause before transcription.
+11. Check the revised preview after Stop.
+12. Verify each approved effect.
+13. Record actual startup, CPU, memory, disk, inference, and acoustic measurements.
+
+Run the native checks on Windows, macOS, and Linux with x86-64 and ARM64 configurations when available. Use the platform permission prompts. Record denied permissions and unavailable capabilities. The next dependency is authorized native execution with the verified text and speech packs.

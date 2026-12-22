@@ -96,12 +96,15 @@ class LocalTaskClient:
             raise RuntimeError("Task status unavailable.")
         return data
 
-    def control(self, action, target, voice_id):
-        code, _ = self._request("POST", "/control", {
+    def control_reply(self, action, target, voice_id):
+        code, data = self._request("POST", "/control", {
             "action": action, "request_id": target["request_id"],
             "generation": target["generation"], "voice_id": voice_id,
         })
-        return code == 200
+        return data if code == 200 else None
+
+    def control(self, action, target, voice_id):
+        return self.control_reply(action, target, voice_id) is not None
 
 
 class VoiceControlError(RuntimeError):
@@ -122,6 +125,7 @@ class VoiceTurn:
         self.held = False
         self.preview_invalidated = False
         self.observed_generation = None
+        self.pause_generation = None
         self.closed = False
         self.lock = threading.Lock()
 
@@ -149,9 +153,12 @@ class VoiceTurn:
 
     def _hold(self):
         if self.active and not self.held:
-            self.held = self._control("voice_pause")
+            reply = self.client.control_reply("voice_pause", self.target, self.voice_id) if self.current() else None
+            self.held = bool(reply and reply.get("voice_id") == self.voice_id
+                             and type(reply.get("pause_generation")) is int)
             if not self.held:
                 raise VoiceControlError("The active task cannot pause. Check task status.")
+            self.pause_generation = reply["pause_generation"]
 
     def on_speech(self, notify=None):
         # The render callback has its own cancellation gate. Request the task
@@ -201,10 +208,13 @@ class VoiceTurn:
                         and target["generation"] == self.target["generation"])
         if not matching or task["generation"] != self.observed_generation:
             return VoiceResult("obsolete", "The task changed. Select Talk or Listen again.")
-        # The transcript is data for the same interpreter as typed chat.
-        # An active task owns the executor, so no language action can start.
+        # The client submits the complete transcript with the exact pause.
         if self.active:
-            return VoiceResult("draft", "The task is paused. Stop it, then send the transcript.",
+            if (not task["busy"] or not self.held or task["voice_id"] != self.voice_id
+                    or task["pause_generation"] != self.pause_generation
+                    or task["task_state"] not in ("paused", "pausing")):
+                return VoiceResult("obsolete", "The task pause changed. Select Talk or Listen again.")
+            return VoiceResult("draft", "The task remains paused. Request local interpretation.",
                                draft=text)
         return VoiceResult("draft", "Local interpretation requested.", draft=text,
                            invalidate_preview=self.preview_invalidated)

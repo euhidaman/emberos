@@ -265,6 +265,24 @@ class RealRequestControl(unittest.TestCase):
                     release.set()
         self.assertEqual(sum(path.is_file() for path in folder.rglob("*") if path.parent != folder), 2)
 
+    def test_pause_expires_real_text_result_before_publication(self):
+        # A real unavailable-model result must still have a current pause generation.
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        job = self.server.start_job("language-result")
+        try:
+            result = self.agent.run_once(text)
+            self.assertIn("unavailable", result)
+            self.assertTrue(self.server.control("voice_pause", job.ident, job.generation, "voice-hold"))
+            self.assertTrue(self.server.control("resume", job.ident, job.generation))
+            code, data = self.server.finish_job(job, 200, {"response": result, "pending_confirmation": False})
+            self.assertEqual(code, 200)
+            self.assertIn("expired", data["response"])
+            self.assertFalse(data["pending_confirmation"])
+        finally:
+            if self.server.active_job():
+                self.server.stop_for_shutdown()
+                self.server.finish_job(job, 200, {"response": "", "pending_confirmation": False})
+
     def test_revised_undo_requires_a_new_approval(self):
         agent = self.agent
         folder = self.root / "inbox"

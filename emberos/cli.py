@@ -4,13 +4,14 @@ import json
 import os
 import sys
 import threading
+from uuid import uuid4
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import click
 import requests
-from emberos.local_access import api_base, api_get, api_post, local_session, local_request
+from emberos.local_access import api_base, api_get, api_post, api_language, local_session, local_request
 
 from emberos.platform_runtime import runtime_python
 
@@ -185,15 +186,26 @@ def talk(request_id, listen):
             if task.get("generation") != expected:
                 raise click.ClickException("The voice request expired.")
             if task.get("busy"):
-                click.echo("The task remains paused. Stop it, then send the transcript.")
-                return
-            _typed_request("query", {"input": transcript_result["draft"],
-                                     "expected_generation": expected})
+                if (task.get("request_id") != transcript_result["request_id"]
+                        or task.get("pause_generation") != transcript_result.get("pause_generation")):
+                    raise click.ClickException("The voice pause expired.")
+                _typed_request("dialogue", {"input": transcript_result["draft"], "voice": True,
+                                            "request_id": task["request_id"], "generation": expected,
+                                            "pause_generation": task["pause_generation"],
+                                            "dialogue_id": uuid4().hex})
+            else:
+                if transcript_result.get("pause_generation") is not None:
+                    raise click.ClickException("The voice pause expired.")
+                _typed_request("query", {"input": transcript_result["draft"], "voice": True,
+                                         "expected_generation": expected})
         except (requests.RequestException, ValueError) as exc:
             raise click.ClickException(str(exc)) from exc
 
 
 def _show_review(data):
+    if data.get("revision_id"):
+        click.echo(f'Use emberos task-control interrupt {data["request_id"]}')
+        click.echo(f'Then use emberos revision {data["revision_id"]} {data["request_id"]} {data["generation"]}')
     if data.get("pending_confirmation") is True:
         args = f'{data["approval_id"]} {data["request_id"]} {data["generation"]}'
         click.echo(f"Approve with emberos approval approve {args}")
@@ -212,6 +224,33 @@ def _typed_request(endpoint, payload):
         _show_review(data)
     except (requests.RequestException, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
+
+
+@cli.command("dialogue")
+@click.argument("request_id")
+@click.argument("text")
+def dialogue_cmd(request_id, text):
+    """Interpret a follow-up for the specified paused task."""
+    try:
+        task = api_get(f"{_api_base()}/task-status", timeout=3).json()
+        if task.get("request_id") != request_id or task.get("task_state") not in ("pausing", "paused"):
+            raise click.ClickException("No matching paused task.")
+        _typed_request("dialogue", {"input": text, "request_id": request_id,
+                                    "generation": task["generation"],
+                                    "pause_generation": task["pause_generation"],
+                                    "dialogue_id": uuid4().hex})
+    except (requests.RequestException, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@cli.command("revision")
+@click.argument("revision_id")
+@click.argument("task_request_id")
+@click.argument("task_generation", type=click.IntRange(min=1))
+def revision_cmd(revision_id, task_request_id, task_generation):
+    """Request a new preview of a revision after the original task stops."""
+    _typed_request("revision", {"revision_id": revision_id, "task_request_id": task_request_id,
+                                 "task_generation": task_generation})
 
 
 @cli.command("approval")
@@ -303,12 +342,13 @@ def query_cmd(text):
     console = Console()
     base = _api_base()
     try:
-        resp = api_post(f"{base}/query", json={"input": text}, timeout=600)
+        resp = api_language(base, text, timeout=600)
         if resp.status_code == 200:
             data = resp.json()
             answer = data.get("response", "(no response)")
             from rich.text import Text
-            console.print(Panel(Text(_display(answer)), border_style=EMBER_SUCCESS, padding=(0, 1)))
+            color = EMBER_ERROR if data.get("task_state") == "failed" else EMBER_SUCCESS
+            console.print(Panel(Text(_display(answer)), border_style=color, padding=(0, 1)))
             _show_review(data)
         else:
             console.print(Panel(f"HTTP {resp.status_code}: {resp.text}",
@@ -469,7 +509,7 @@ def _show_status(console, base: str):
             _row(t, "Memory entries", mem)
             snaps = d.get("has_snapshots", False)
             _row(t, "Snapshots",
-                 "Available — use :rollback to restore" if snaps else "None",
+                 "Available. Use emberos recover." if snaps else "None",
                  ok=snaps if snaps else None)
 
             hw_path = ROOT_DIR / "config" / "hardware.json"
@@ -604,11 +644,7 @@ def _do_query(console, base: str, user_input: str):
 
     def _fetch():
         try:
-            resp = api_post(
-                f"{base}/query",
-                json={"input": user_input},
-                timeout=600,
-            )
+            resp = api_language(base, user_input, timeout=600)
             if resp.status_code == 200:
                 result["ok"] = resp.json()
             else:
@@ -645,8 +681,9 @@ def _do_query(console, base: str, user_input: str):
 
     data = result["ok"]
     from rich.text import Text
+    color = EMBER_ERROR if data.get("task_state") == "failed" else EMBER_SUCCESS
     console.print(Panel(Text(_display(data.get("response", "(no response)"))),
-                        title="EmberOS", border_style=EMBER_SUCCESS))
+                        title="EmberOS", border_style=color))
     _show_review(data)
 
 
@@ -657,7 +694,7 @@ def _pipe_loop(base: str):
         if not text:
             continue
         try:
-            resp = api_post(f"{base}/query", json={"input": text}, timeout=300)
+            resp = api_language(base, text, timeout=300)
             if resp.status_code == 200:
                 data = resp.json()
                 print(_display(data.get("response", "")), flush=True)

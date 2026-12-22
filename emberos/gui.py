@@ -109,10 +109,14 @@ class EmberGUI:
         self.attached_files: list[str] = []
         self.response_queue: queue.Queue = queue.Queue()
         self.active_request = None
+        self.service_task_busy = False
         self.last_escape = None
         self.voice_process = None
         self.voice_events = queue.SimpleQueue()
         self.voice_result_checks = queue.SimpleQueue()
+        self.dialogue_results = queue.SimpleQueue()
+        self.dialogue_id = None
+        self.revision_offer = None
         self.voice_generation = 0
         self.voice_mode = "idle"
         self.voice_microphone_open = False
@@ -308,6 +312,8 @@ class EmberGUI:
         self.send_btn = tk.Button(right_btns, text="Send \u26A1", bd=0,
                                   command=self._send_message)
         self.send_btn.pack(side=tk.LEFT, padx=2)
+        self.revision_btn = tk.Button(right_btns, text="Review revision", bd=0,
+                                      command=self._review_revision)
 
         self.approval_row = tk.Frame(input_container)
         self.approval_row.grid(row=3, column=0, sticky="ew", pady=(4, 0))
@@ -418,7 +424,7 @@ class EmberGUI:
 
         # Buttons
         for btn in (self.pause_btn, self.rollback_btn, self.cancel_btn,
-                     self.send_btn, self.voice_talk, self.voice_read,
+                     self.send_btn, self.revision_btn, self.voice_talk, self.voice_read,
                      self.voice_listen, self.voice_duplex, self.confirm_btn, self.reject_btn):
             btn.configure(bg=t["btn_bg"], fg=t["btn_text"],
                          activebackground=t["accent"],
@@ -524,7 +530,8 @@ class EmberGUI:
     # ── Send / Execute ───────────────────────────────────────────
 
     def _send_message(self):
-        if self.active_request is not None or self.voice_mode in ("capture", "muting"):
+        if (self.voice_mode in ("capture", "muting") or self.dialogue_id is not None
+                or (self.active_request is not None and self.agent_status not in ("Paused", "Pause requested"))):
             return
         text = self._get_input_text()
         if not text and not self.attached_files:
@@ -551,19 +558,92 @@ class EmberGUI:
         self.input_box.configure(fg=self.theme["placeholder"])
 
         # Update status
-        self.agent_status = "Thinking..."
         self.interrupt_btn.configure(state=tk.NORMAL)
 
         # Build payload
         payload = {"input": send_text}
+        self._take_attachments(payload)
+
+        # Send in background.
+        if self.active_request is not None:
+            self._start_dialogue(payload)
+        else:
+            self._start_query(payload)
+
+    def _take_attachments(self, payload):
         if self.attached_files:
             payload["attached_files"] = list(self.attached_files)
             self.attached_files.clear()
             self.attach_label.configure(text="")
             self.attach_btn.configure(text="\U0001F4CE Attach Files")
 
-        # Send in background
-        self._start_query(payload)
+    def _start_dialogue(self, payload, voice_event=None):
+        if self.dialogue_id is not None:
+            self.voice_status.configure(text="A dialogue is active. The task remains paused.")
+            return
+        if self.voice_mode == "speech":
+            self._voice_command("mute")
+        ident = uuid4().hex
+        self.dialogue_id = ident
+        self.revision_offer = None
+        self.last_reply = None
+        revision = self.query_revision
+        voice = self.voice_generation if voice_event is not None else None
+        expected = voice_event["request_id"] if voice_event is not None else self.active_request
+        self._update_action_buttons()
+
+        def request():
+            result = {}
+            try:
+                task = self._task_client().status()
+                if (task["request_id"] != expected or task["task_state"] not in ("pausing", "paused")
+                        or (voice_event is not None and
+                            (task["generation"] != voice_event["task_generation"]
+                             or task["pause_generation"] != voice_event["pause_generation"]))):
+                    raise RuntimeError("The task pause changed or is not confirmed. Check the task state.")
+                fields = {**payload, "request_id": expected, "generation": task["generation"],
+                          "pause_generation": task["pause_generation"], "dialogue_id": ident}
+                response = api_post(f"{self.api_base}/dialogue", json=fields, timeout=600)
+                data = response.json()
+                if response.status_code != 200:
+                    raise RuntimeError(data.get("error", "The dialogue failed."))
+                if (data.get("dialogue_id") != ident or data.get("request_id") != expected
+                        or data.get("generation") != task["generation"]):
+                    raise RuntimeError("The dialogue identity changed.")
+                result = data
+                message = result["response"]
+            except Exception as exc:
+                message = str(exc)
+            self.dialogue_results.put((ident, revision, voice, message, result))
+
+        threading.Thread(target=request, daemon=True).start()
+
+    def _poll_dialogue(self):
+        while True:
+            try:
+                ident, revision, voice, message, data = self.dialogue_results.get_nowait()
+            except queue.Empty:
+                return
+            if ident != self.dialogue_id:
+                continue
+            self.dialogue_id = None
+            if revision != self.query_revision or (voice is not None and voice != self.voice_generation):
+                self._update_action_buttons()
+                continue
+            self._append_chat("EmberOS: " + message, "agent")
+            self.last_reply = message
+            if data.get("revision_id"):
+                self.service_task_busy = self.active_request is not None or data.get("task_state") == "paused"
+                self.revision_offer = {"revision_id": data["revision_id"],
+                                       "task_request_id": data["request_id"],
+                                       "task_generation": data["generation"]}
+            self._update_action_buttons()
+
+    def _review_revision(self):
+        if (self.revision_offer is None or self.active_request is not None or self.service_task_busy
+                or self.dialogue_id is not None):
+            return
+        self._start_query(dict(self.revision_offer), "revision")
 
     def _start_query(self, payload, endpoint='query'):
         if self.active_request is not None or self.voice_mode in ("capture", "muting"):
@@ -571,6 +651,8 @@ class EmberGUI:
         if self.voice_mode == "speech":
             self._voice_command("mute")
         self.last_reply = None
+        self.revision_offer = None
+        self.dialogue_id = None
         if "expected_generation" not in payload:
             self._show_transcript("")
         self.approval_id = None
@@ -614,6 +696,7 @@ class EmberGUI:
                     if target != self.active_request:
                         continue
                     self.active_request = None
+                    self.service_task_busy = False
                     if data.get("pending_confirmation"):
                         if target == self.canceled_preview:
                             answer = "Preview canceled."
@@ -641,6 +724,7 @@ class EmberGUI:
         except queue.Empty:
             pass
         self._poll_voice()
+        self._poll_dialogue()
         self._poll_status_results()
         self.root.after(100, self._poll_responses)
 
@@ -653,11 +737,13 @@ class EmberGUI:
         return LocalTaskClient(address.port)
 
     def _on_interrupt(self):
+        self.dialogue_id = None
         if self.voice_mode != "idle":
             self._voice_command("mute")
         self._request_control("interrupt")
 
     def _on_pause(self):
+        self.dialogue_id = None
         if self.voice_mode != "idle":
             self._voice_command("mute")
         action = "resume" if self.pause_btn.cget("text") == "Resume" else "pause"
@@ -741,7 +827,15 @@ class EmberGUI:
     def _update_action_buttons(self):
         busy = self.active_request is not None
         blocked = busy or self.voice_mode in ("capture", "muting")
-        self.send_btn.configure(state=tk.DISABLED if blocked else tk.NORMAL)
+        can_send = (self.voice_mode not in ("capture", "muting") and self.dialogue_id is None
+                    and (not busy or self.agent_status in ("Paused", "Pause requested")))
+        self.send_btn.configure(state=tk.NORMAL if can_send else tk.DISABLED)
+        if self.revision_offer is None:
+            self.revision_btn.pack_forget()
+        else:
+            self.revision_btn.pack(side=tk.LEFT, padx=2)
+            self.revision_btn.configure(state=tk.DISABLED if blocked or self.dialogue_id or self.service_task_busy
+                                        else tk.NORMAL)
         self.attach_btn.configure(state=tk.DISABLED if self.voice_mode in ("capture", "muting") else tk.NORMAL)
         self.rollback_btn.configure(state=tk.NORMAL if self.has_snapshots and not blocked else tk.DISABLED)
         if self.approval_id is None:
@@ -866,6 +960,11 @@ class EmberGUI:
                 continue
             self._set_voice_state(event["mode"], event["message"],
                                   event.get("microphone_open") is True)
+            if event.get("event") == "speech_onset":
+                self.last_reply = None
+                self.dialogue_id = None
+                self.revision_offer = None
+                self._update_action_buttons()
             if event.get("event") == "result":
                 expected = self.voice_task_at_start
                 revision = self.voice_query_at_start
@@ -890,9 +989,18 @@ class EmberGUI:
                 self._invalidate_preview(event.get("request_id"))
             draft = event.get("draft")
             if draft:
-                if not self.active_request and not self._get_input_text():
+                if event.get("pause_generation") is not None:
                     self._append_chat("You: " + draft, "user")
-                    self._start_query({"input": draft, "expected_generation": event["observed_generation"]})
+                    payload = {"input": draft, "voice": True}
+                    if self.dialogue_id is None:
+                        self._take_attachments(payload)
+                    self._start_dialogue(payload, event)
+                elif not self.active_request and not self._get_input_text():
+                    self._append_chat("You: " + draft, "user")
+                    payload = {"input": draft, "voice": True,
+                               "expected_generation": event["observed_generation"]}
+                    self._take_attachments(payload)
+                    self._start_query(payload)
                 elif not self._get_input_text():
                     self._placeholder_active = False
                     self.input_box.delete("1.0", tk.END)
@@ -913,6 +1021,10 @@ class EmberGUI:
                 matches = (target["request_id"] == event.get("request_id")
                            and type(event.get("task_generation")) is int
                            and target["generation"] == event["task_generation"])
+            if event.get("pause_generation") is not None:
+                matches = (matches and task["busy"]
+                           and task["pause_generation"] == event["pause_generation"]
+                           and task["task_state"] in ("pausing", "paused"))
             if matches:
                 self.voice_result_checks.put((process, event, expected, revision))
         except (OSError, ValueError, RuntimeError):
@@ -931,6 +1043,7 @@ class EmberGUI:
                 task = self.status_results.get_nowait()
             except queue.Empty:
                 return
+            self.service_task_busy = bool(task.get("busy"))
             self.has_snapshots = bool(task.get("has_snapshots"))
             selection = task.get("configured_model_family")
             self.model_status = task.get("active_model_family") or (f"{selection} (unloaded)" if selection else "Unloaded")

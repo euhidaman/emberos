@@ -7,6 +7,7 @@ import os
 import queue
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -155,11 +156,23 @@ class VoiceServiceTests(unittest.TestCase):
         result = turn.finish(text)
         self.assertEqual(result.draft, text)
         turn.close()
-        code, data = self.post("/query", input=result.draft, expected_generation=turn.observed_generation)
+        code, data = self.post("/query", input=result.draft, voice=True,
+                               expected_generation=turn.observed_generation)
         self.assertEqual(code, 200)
         self.assertIn("unavailable", data["response"])
         self.assertFalse(data["pending_confirmation"])
         self.assert_originals()
+        with sqlite3.connect(self.config.memory_db_path) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM conversations").fetchone()[0], 0)
+        records = self.agent.conv_store.get_recent(self.agent.session_id)
+        self.assertTrue(any(row["content"] == text for row in records))
+        self.assertEqual(self.agent.conv_store.get_session_count(self.agent.session_id), len(records))
+        self.assertIn(self.agent.session_id, self.agent.conv_store.get_all_sessions())
+        messages = self.agent.ctx_manager.get_messages_for_llm(
+            self.agent.session_id, "Interpret the request.", text, 512)
+        context = json.loads(messages[-1]["content"])
+        self.assertTrue(context["history_complete"])
+        self.assertTrue(any(record.get("data") == text for record in context["history"]))
 
     def new_turn(self):
         token = self.voice.canceled
@@ -247,6 +260,140 @@ class VoiceServiceTests(unittest.TestCase):
             self.assertTrue(self.tasks.control("interrupt", task, None))
             self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
             self.assertFalse(self.tasks.control("resume", task, None))
+        self.assert_originals()
+
+    def test_active_voice_transcript_reaches_model_free_dialogue(self):
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        with self.paused_move(pause=False) as (turn, task, answer):
+            result = turn.finish(text)
+            self.assertEqual(result.draft, text)
+            turn.close()
+            fields = {"input": result.draft, "voice": True, "request_id": task["request_id"],
+                      "generation": task["generation"], "pause_generation": turn.pause_generation,
+                      "dialogue_id": uuid4().hex}
+            start = time.monotonic_ns()
+            code, data = self.post("/dialogue", **fields)
+            elapsed = (time.monotonic_ns() - start) / 1_000_000
+            self.assertEqual(code, 200)
+            self.assertIn("unavailable", data["response"])
+            print(f"\nModel-free paused dialogue acknowledgement: {elapsed:.2f} ms")
+            self.assertEqual(data["task_state"], "paused")
+            self.assertFalse(data["pending_confirmation"])
+            self.assertNotIn("revision_id", data)
+            self.assertEqual(self.post("/dialogue", **fields)[0], 409)
+            self.assertEqual(self.post("/dialogue", **{**fields, "dialogue_id": uuid4().hex})[0], 409)
+            self.assertFalse(answer.done())
+            self.assert_originals()
+            self.assertEqual(self.agent.bitnet.get_server_status(), "stopped")
+            with sqlite3.connect(self.config.memory_db_path) as connection:
+                rows = connection.execute("SELECT content, tool_calls, context_snapshot FROM conversations").fetchall()
+                self.assertFalse(any(text in value for row in rows for value in row if isinstance(value, str)))
+            self.assertTrue(any(row["content"] == text for row in self.agent.conv_store.get_recent(self.agent.session_id)))
+            self.assertTrue(self.tasks.control("interrupt", task, None))
+            self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
+
+    def test_busy_model_and_stale_pause_do_not_release_effects(self):
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        with self.paused_move() as (turn, task, answer):
+            turn.close()
+            fields = {"input": text, "request_id": task["request_id"], "generation": task["generation"],
+                      "pause_generation": turn.pause_generation, "dialogue_id": uuid4().hex}
+            self.assertEqual(self.post("/dialogue", **{**fields, "request_id": uuid4().hex})[0], 409)
+            with self.agent.bitnet._lock:
+                code, data = self.post("/dialogue", **fields)
+            self.assertEqual(code, 200)
+            self.assertIn("busy", data["response"])
+            self.assertFalse(answer.done())
+            self.assert_originals()
+            self.assertEqual(self.tasks.status()["task_state"], "paused")
+            self.assertTrue(self.tasks.control("interrupt", task, None))
+            self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
+
+    def test_revision_requires_stopped_task_and_new_exact_approval(self):
+        source = self.folder / "README.md"
+        target = self.root / source.name
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        steps = [{"id": "copy", "depends_on": [], "tool": "copy_file",
+                  "params": {"src": str(source), "dst": str(target)}}]
+        # Prepare the typed draft with real registry and target state.
+        # This checks the revision boundary independently of inference.
+        draft = self.agent._run(lambda: self.agent._prepare_revision(steps, text))
+        self.assertFalse(target.exists())
+        with self.paused_move() as (turn, task, answer):
+            turn.close()
+            dialog_id = uuid4().hex
+            ticket = self.server.start_dialogue(task["request_id"], task["generation"],
+                                                turn.pause_generation, dialog_id)
+            self.assertIsNotNone(ticket)
+            try:
+                response = self.server.settle_dialogue(ticket, draft)
+                self.assertEqual(response["revision_id"], dialog_id)
+            finally:
+                self.server.finish_dialogue(ticket)
+            fields = {"revision_id": dialog_id, "task_request_id": task["request_id"],
+                      "task_generation": task["generation"]}
+            self.assertEqual(self.post("/revision", **fields)[0], 409)
+            self.assertFalse(self.tasks.control("resume", task, None))
+            self.assert_originals()
+            self.assertFalse(target.exists())
+            self.assertTrue(self.tasks.control("interrupt", task, None))
+            self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
+        self.assertEqual(self.post("/revision", **{**fields, "task_generation": task["generation"] + 1})[0], 409)
+        code, preview = self.post("/revision", **fields)
+        self.assertEqual(code, 200)
+        self.assertTrue(preview["pending_confirmation"])
+        self.assertFalse(target.exists())
+        self.assertEqual(self.post("/revision", **fields)[0], 409)
+        self.assertEqual(self.decide(preview)[0], 200)
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+        self.assertEqual(self.decide(preview)[0], 409)
+        self.assert_originals()
+
+    def test_late_dialogue_result_cannot_replace_resumed_task(self):
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        with self.paused_move() as (turn, task, answer):
+            turn.close()
+            ticket = self.server.start_dialogue(task["request_id"], task["generation"],
+                                                turn.pause_generation, uuid4().hex)
+            self.assertIsNotNone(ticket)
+            try:
+                result = self.agent.interpret_dialogue(ticket[0], text,
+                                                      lambda: self.server.dialogue_obsolete(ticket))
+                self.assertIn("unavailable", result["response"])
+                self.assertTrue(self.tasks.control("resume", task, None))
+                self.assertIsNone(self.server.settle_dialogue(ticket, result))
+                self.assertEqual(answer.result(timeout=5)[1]["task_state"], "completed")
+            finally:
+                self.server.finish_dialogue(ticket)
+        self.assert_moved()
+
+    def test_revision_rechecks_destination_after_stop(self):
+        source = self.folder / "README.md"
+        target = self.root / source.name
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        steps = [{"id": "copy", "depends_on": [], "tool": "copy_file",
+                  "params": {"src": str(source), "dst": str(target)}}]
+        draft = self.agent._run(lambda: self.agent._prepare_revision(steps, text))
+        with self.paused_move() as (turn, task, answer):
+            turn.close()
+            dialog_id = uuid4().hex
+            ticket = self.server.start_dialogue(task["request_id"], task["generation"],
+                                                turn.pause_generation, dialog_id)
+            self.assertIsNotNone(ticket)
+            try:
+                self.assertEqual(self.server.settle_dialogue(ticket, draft)["revision_id"], dialog_id)
+            finally:
+                self.server.finish_dialogue(ticket)
+            self.assertTrue(self.tasks.control("interrupt", task, None))
+            self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
+        shutil.copy2(ROOT_DIR / "config" / "default.json", target)
+        original = target.read_bytes()
+        code, data = self.post("/revision", revision_id=dialog_id, task_request_id=task["request_id"],
+                               task_generation=task["generation"])
+        self.assertEqual(code, 200)
+        self.assertIn("changed", data["response"])
+        self.assertFalse(data["pending_confirmation"])
+        self.assertEqual(target.read_bytes(), original)
         self.assert_originals()
 
     def test_mute_before_onset_does_not_pause_running_job(self):
@@ -507,6 +654,29 @@ class VoiceServiceTests(unittest.TestCase):
                              "Stop requested.")
             self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
         self.assert_originals()
+
+    def test_cli_ordinary_text_uses_current_paused_dialogue(self):
+        self.copy_voice_program()
+        config_dir = self.root / "config"
+        config_dir.mkdir()
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        config = json.loads(text)
+        config["agent_api_port"] = self.server.server_port
+        config["server_host"] = "127.0.0.1"
+        (config_dir / "default.json").write_text(json.dumps(config), encoding="utf-8")
+        with self.paused_move() as (turn, task, answer):
+            turn.close()
+            process = subprocess.run([sys.executable, "-B", "-m", "emberos.cli", "query", text],
+                                     cwd=self.root, text=True, capture_output=True, timeout=10)
+            self.assertEqual(process.returncode, 0)
+            self.assertIn("unavailable", process.stdout)
+            self.assertIn("paused", process.stdout)
+            self.assertEqual(process.stderr, "")
+            self.assertEqual(self.tasks.status()["task_state"], "paused")
+            self.assertFalse(answer.done())
+            self.assert_originals()
+            self.assertTrue(self.tasks.control("interrupt", task, None))
+            self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
 
     def test_cli_talk_reports_missing_pack(self):
         self.copy_voice_program()
