@@ -11,7 +11,8 @@ if errorlevel 1 goto fail
 "%FX%\csc.exe" /nologo /langversion:5 /lib:"%FX%\WPF" /codepage:65001 /target:winexe /out:"build\desktop\EmberOS-Chat.exe" /win32manifest:desktop\EmberOS.manifest /win32icon:build\desktop\EmberOS.ico /resource:desktop\Chat.xaml,Chat.xaml /resource:desktop\Picker.xaml,Picker.xaml /resource:desktop\Theme.xaml,Theme.xaml /resource:desktop\Compact.xaml,Compact.xaml /r:"%FX%\WPF\PresentationFramework.dll" /r:"%FX%\WPF\PresentationCore.dll" /r:"%FX%\WPF\WindowsBase.dll" /r:System.Xaml.dll /r:System.Security.dll /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll desktop\Chat.cs desktop\CompactControl.cs
 if errorlevel 1 goto fail
 if /i "%~1"=="/build-only" goto buildhost
-start "" "build\desktop\EmberOS-Chat.exe"
+"%EMBER_PY%" -B -m desktop.launcher --client-only
+if errorlevel 1 goto fail
 popd
 exit /b 0
 

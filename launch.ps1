@@ -40,7 +40,6 @@ try {
 Add-Content -Path $launchLog -Value "$timestamp - EmberOS launched"
 
 Write-Host ""
-Write-Host "EmberOS-Windows is running!" -ForegroundColor Green
-Write-Host "  - System tray icon should appear in your taskbar"
-Write-Host "  - Use 'emberos.bat chat' for terminal interaction"
+Write-Host "EmberOS service is ready. Tray launch requested." -ForegroundColor Green
+Write-Host "  - Use 'emberos.bat repl' for terminal interaction"
 Write-Host "  - Use 'emberos.bat status' to check status"

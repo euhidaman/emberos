@@ -13,12 +13,19 @@ def background_process_flags():
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
+def installed_windows_python(root):
+    for candidate in (root / "env" / "python-embed" / "python.exe",
+                      root / "env" / "venv" / "Scripts" / "python.exe"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def runtime_python(root):
     if os.name == "nt":
-        for candidate in (root / "env" / "python-embed" / "python.exe",
-                          root / "env" / "venv" / "Scripts" / "python.exe"):
-            if candidate.is_file():
-                return candidate
+        installed = installed_windows_python(root)
+        if installed is not None:
+            return installed
     return Path(sys.executable)
 
 

@@ -1,5 +1,6 @@
 """CLI interface for EmberOS-Windows — Rich-styled REPL with prompt-toolkit."""
 
+from dataclasses import asdict
 import json
 import os
 import sys
@@ -13,6 +14,7 @@ import click
 import requests
 from emberos.local_access import api_base, api_get, api_post, api_language, local_session, local_request
 
+from emberos.config import load_config
 from emberos.platform_runtime import runtime_python
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -25,7 +27,7 @@ EMBER_SUCCESS     = "#4caf50"
 EMBER_WARNING     = "#f4e28a"
 EMBER_ERROR       = "#f44336"
 EMBER_INFO        = "#64b5f6"
-EMBER_DARK        = "#0b1933"
+CLI_COMMAND = "python -B -m emberos.cli"
 
 
 # ── Helpers ───────────────────────────────────────────────────────
@@ -38,20 +40,6 @@ def _display(value):
 
 def _runtime_python() -> Path:
     return runtime_python(ROOT_DIR)
-
-def _api_base() -> str:
-    return api_base()
-
-
-def _service_name() -> str:
-    try:
-        cfg = ROOT_DIR / "config" / "default.json"
-        if cfg.exists():
-            with open(cfg, "r", encoding="utf-8") as f:
-                return json.load(f).get("service_name", "EmberOSAgent")
-    except Exception:
-        pass
-    return "EmberOSAgent"
 
 
 def _control_action(action: str, base: str, request_id=None) -> dict:
@@ -95,11 +83,11 @@ def start():
 
 @cli.command()
 def stop():
-    """Stop the EmberOS Windows Service."""
+    """Stop a registered Windows service. For foreground use, press Ctrl+C."""
     import subprocess
     if os.name != "nt":
         raise click.ClickException("Press Ctrl+C in the terminal that started the service.")
-    svc = _service_name()
+    svc = load_config().service_name
     result = subprocess.run(["sc.exe", "stop", svc], capture_output=True, text=True)
     if result.returncode == 0:
         click.echo(f"Service '{svc}' stopped.")
@@ -112,7 +100,7 @@ def status():
     """Show service, runtime, and hardware status (rich panel)."""
     from rich.console import Console
     console = Console()
-    _show_status(console, _api_base())
+    _show_status(console, api_base())
 
 
 @cli.command("task-control")
@@ -120,7 +108,7 @@ def status():
 @click.argument("request_id")
 def task_control(action, request_id):
     """Control the task ID from the status command."""
-    result = _control_action(action, _api_base(), request_id)
+    result = _control_action(action, api_base(), request_id)
     if "error" in result:
         raise click.ClickException(result["error"])
     click.echo(result["status"])
@@ -133,7 +121,7 @@ def talk(request_id, listen):
     """Use one local voice request. Press Ctrl+C to mute."""
     from emberos.voice_client import VoiceProcess
 
-    address = urlsplit(_api_base())
+    address = urlsplit(api_base())
     if address.hostname != "127.0.0.1" or address.port is None:
         raise click.ClickException("Voice requires the local loopback service.")
     done = threading.Event()
@@ -181,7 +169,7 @@ def talk(request_id, listen):
         raise click.exceptions.Exit(1)
     if (transcript_result and transcript_result.get("generation") == generation):
         try:
-            task = api_get(f"{_api_base()}/task-status", timeout=3).json()
+            task = api_get(f"{api_base()}/task-status", timeout=3).json()
             expected = transcript_result["observed_generation"]
             if task.get("generation") != expected:
                 raise click.ClickException("The voice request expired.")
@@ -204,24 +192,41 @@ def talk(request_id, listen):
 
 def _show_review(data):
     if data.get("revision_id"):
-        click.echo(f'Use emberos task-control interrupt {data["request_id"]}')
-        click.echo(f'Then use emberos revision {data["revision_id"]} {data["request_id"]} {data["generation"]}')
+        click.echo(f'Use {CLI_COMMAND} task-control interrupt {data["request_id"]}')
+        click.echo(f'Then use {CLI_COMMAND} revision {data["revision_id"]} {data["request_id"]} {data["generation"]}')
     if data.get("pending_confirmation") is True:
         args = f'{data["approval_id"]} {data["request_id"]} {data["generation"]}'
-        click.echo(f"Approve with emberos approval approve {args}")
-        click.echo(f"Cancel with emberos approval cancel {args}")
+        click.echo(f"Approve with {CLI_COMMAND} approval approve {args}")
+        click.echo(f"Cancel with {CLI_COMMAND} approval cancel {args}")
         if data.get("record_count"):
-            click.echo(f"Select a recovery record with emberos approval select {args} --file-index N")
+            click.echo(f"Select a recovery record with {CLI_COMMAND} approval select {args} --file-index N")
 
 
 def _typed_request(endpoint, payload):
     try:
-        response = api_post(f"{_api_base()}/{endpoint}", json=payload, timeout=300)
+        response = api_post(f"{api_base()}/{endpoint}", json=payload, timeout=300)
         data = response.json()
         if response.status_code != 200:
             raise click.ClickException(data.get("error", "Request failed."))
         click.echo(_display(data["response"]))
         _show_review(data)
+    except (requests.RequestException, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@cli.command("new-conversation")
+def new_conversation_cmd():
+    """Start a new conversation when the service is idle."""
+    base = api_base()
+    try:
+        status = api_get(f"{base}/task-status", timeout=3)
+        status.raise_for_status()
+        response = api_post(f"{base}/new-conversation",
+                            json={"generation": status.json()["generation"]}, timeout=5)
+        data = response.json()
+        if response.status_code != 200:
+            raise click.ClickException(data.get("error", "Conversation control failed."))
+        click.echo("New conversation started.")
     except (requests.RequestException, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -232,7 +237,7 @@ def _typed_request(endpoint, payload):
 def dialogue_cmd(request_id, text):
     """Interpret a follow-up for the specified paused task."""
     try:
-        task = api_get(f"{_api_base()}/task-status", timeout=3).json()
+        task = api_get(f"{api_base()}/task-status", timeout=3).json()
         if task.get("request_id") != request_id or task.get("task_state") not in ("pausing", "paused"):
             raise click.ClickException("No matching paused task.")
         _typed_request("dialogue", {"input": text, "request_id": request_id,
@@ -299,7 +304,7 @@ def operation_cmd(tool, arguments):
 def tools_cmd():
     """List currently available capability schemas."""
     try:
-        response = api_get(f"{_api_base()}/capabilities", timeout=10)
+        response = api_get(f"{api_base()}/capabilities", timeout=10)
         response.raise_for_status()
         click.echo(json.dumps(response.json(), indent=2))
     except (requests.RequestException, ValueError) as exc:
@@ -310,7 +315,7 @@ def tools_cmd():
 def history_cmd():
     """Show recent records from the current service session."""
     try:
-        response = api_get(f"{_api_base()}/history", timeout=10)
+        response = api_get(f"{api_base()}/history", timeout=10)
         response.raise_for_status()
         for row in response.json()["records"]:
             click.echo(_display(f'{row["role"]}: {row["content"]}'))
@@ -322,13 +327,13 @@ def history_cmd():
 def snapshots_cmd():
     """Show local recovery records."""
     from rich.console import Console
-    _show_snapshots(Console(), _api_base())
+    _show_snapshots(Console())
 
 
 @cli.command("config")
 @click.argument("filter_text", default="")
 def config_cmd(filter_text):
-    """Show local configuration."""
+    """Show loaded configuration and CPU defaults."""
     from rich.console import Console
     _show_config(Console(), filter_text)
 
@@ -340,7 +345,7 @@ def query_cmd(text):
     from rich.console import Console
     from rich.panel import Panel
     console = Console()
-    base = _api_base()
+    base = api_base()
     try:
         resp = api_language(base, text, timeout=600)
         if resp.status_code == 200:
@@ -384,7 +389,7 @@ def logs():
 
 @cli.command()
 def install():
-    """Register the EmberOS Windows Service."""
+    """Register the optional Windows service."""
     if os.name != "nt":
         raise click.ClickException("Use the foreground service on this platform.")
     import subprocess
@@ -403,7 +408,7 @@ def install():
 
 @cli.command()
 def uninstall():
-    """Unregister the EmberOS Windows Service."""
+    """Unregister the optional Windows service."""
     if os.name != "nt":
         raise click.ClickException("Use the foreground service on this platform.")
     import subprocess
@@ -456,11 +461,11 @@ def _print_banner(console, connected: bool, status_data: dict):
         dot  = f"[{EMBER_ERROR}]●[/{EMBER_ERROR}]"
         info = (f"  {dot} [{EMBER_ERROR}]Offline[/{EMBER_ERROR}]"
                 f"  [{EMBER_DIM}](service not running — start with:[/{EMBER_DIM}]"
-                f" [bold]emberos start[/bold][{EMBER_DIM}])[/{EMBER_DIM}]")
+                f" [bold]{CLI_COMMAND} start[/bold][{EMBER_DIM}])[/{EMBER_DIM}]")
 
     console.print(f"  [bold {EMBER_SKY}]Local AI Assistant[/bold {EMBER_SKY}]  —  v1.0")
     console.print(info)
-    console.print(f"  [{EMBER_DIM}]Use another terminal for emberos --help and task controls. Press Ctrl+D to exit.[/{EMBER_DIM}]")
+    console.print(f"  [{EMBER_DIM}]Use another terminal for {CLI_COMMAND} --help and task controls. Press Ctrl+D to exit.[/{EMBER_DIM}]")
     console.print()
 
 
@@ -509,7 +514,7 @@ def _show_status(console, base: str):
             _row(t, "Memory entries", mem)
             snaps = d.get("has_snapshots", False)
             _row(t, "Snapshots",
-                 "Available. Use emberos recover." if snaps else "None",
+                 f"Available. Use {CLI_COMMAND} recover." if snaps else "None",
                  ok=snaps if snaps else None)
 
             hw_path = ROOT_DIR / "config" / "hardware.json"
@@ -536,7 +541,7 @@ def _show_status(console, base: str):
 
     except requests.ConnectionError:
         body = (f"[{EMBER_ERROR}]Service not running[/{EMBER_ERROR}]\n\n"
-                f"Start with:  [bold]emberos start[/bold]\n"
+                f"Start with:  [bold]{CLI_COMMAND} start[/bold]\n"
                 f"Or directly: [bold]{_runtime_python()} -m emberos.service[/bold]")
         hw_path = ROOT_DIR / "config" / "hardware.json"
         if hw_path.exists():
@@ -552,14 +557,13 @@ def _show_status(console, base: str):
         console.print(f"[{EMBER_ERROR}]Status error: {e}[/{EMBER_ERROR}]")
 
 
-def _show_snapshots(console, base: str):
+def _show_snapshots(console):
     """List file snapshots available for rollback."""
     from rich.table import Table
     from rich.panel import Panel
     from datetime import datetime
 
     try:
-        sys.path.insert(0, str(ROOT_DIR))
         from emberos.snapshot import SnapshotManager
         mgr   = SnapshotManager()
         snaps = mgr.list_snapshots()
@@ -599,20 +603,14 @@ def _show_snapshots(console, base: str):
                   Text(f"{snap.get('operation', '?')}\n{state}"), ts)
 
     console.print(t)
-    console.print(f"  [{EMBER_DIM}]Use emberos recover --job-id JOB_ID for an exact preview.[/{EMBER_DIM}]")
+    console.print(f"  [{EMBER_DIM}]Use {CLI_COMMAND} recover --job-id JOB_ID for an exact preview.[/{EMBER_DIM}]")
 
 
 def _show_config(console, arg: str = ""):
     """Display current configuration."""
     from rich.table import Table
 
-    cfg_path = ROOT_DIR / "config" / "default.json"
-    if not cfg_path.exists():
-        console.print(f"[{EMBER_ERROR}]Config file not found: {cfg_path}[/{EMBER_ERROR}]")
-        return
-
-    with open(cfg_path, encoding="utf-8") as f:
-        data = json.load(f)
+    data = asdict(load_config())
 
     t = Table(
         title=f"[bold {EMBER_SKY}]EmberOS Configuration[/bold {EMBER_SKY}]",
@@ -632,7 +630,7 @@ def _show_config(console, arg: str = ""):
         t.add_row(k, str(v))
 
     console.print(t)
-    console.print(f"  [{EMBER_DIM}]File: {cfg_path}[/{EMBER_DIM}]")
+    console.print(f"  [{EMBER_DIM}]Values from local configuration and CPU defaults.[/{EMBER_DIM}]")
 
 
 def _do_query(console, base: str, user_input: str):
@@ -652,7 +650,7 @@ def _do_query(console, base: str, user_input: str):
         except requests.ConnectionError:
             result["err"] = (
                 "Cannot connect to EmberOS service.\n"
-                "Start it with:  [bold]emberos start[/bold]"
+                f"Start it with:  [bold]{CLI_COMMAND} start[/bold]"
             )
         except Exception as e:
             result["err"] = str(e)
@@ -712,7 +710,7 @@ def _repl_loop():
     from rich.console import Console
     from rich.panel import Panel
 
-    base   = _api_base()
+    base   = api_base()
     is_tty = sys.stdin.isatty()
 
     if not is_tty:

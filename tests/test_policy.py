@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -108,6 +110,47 @@ class PolicyIntegration(unittest.TestCase):
     def assert_originals(self):
         for path, data in self.originals.items():
             self.assertEqual(path.read_bytes(), data)
+
+    def test_cli_review_commands_and_new_conversation(self):
+        # Use the real CLI in a disposable installation with this listener.
+        client_root = self.root / "client"
+        shutil.copytree(ROOT_DIR / "emberos", client_root / "emberos",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(ROOT_DIR / "use_cases", client_root / "use_cases",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        config_dir = client_root / "config"
+        config_dir.mkdir()
+        config = json.loads((ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8"))
+        config["agent_api_port"] = self.server.server_port
+        (config_dir / "default.json").write_text(json.dumps(config), encoding="utf-8")
+
+        def cli(*args, check=True):
+            return subprocess.run([sys.executable, "-B", "-m", "emberos.cli", *args],
+                                  cwd=client_root, capture_output=True, text=True,
+                                  timeout=20, check=check)
+
+        def approval_args(output):
+            prefix = "Approve with python -B -m emberos.cli "
+            line = next(line for line in output.splitlines() if line.startswith(prefix))
+            return line.removeprefix(prefix).split()
+
+        target = self.files[0]
+        arguments = json.dumps({"path": str(target)})
+        preview = cli("operation", "delete_file", arguments)
+        stale = approval_args(preview.stdout)
+        old_session = self.agent.session_id
+        cli("new-conversation")
+        self.assertNotEqual(self.agent.session_id, old_session)
+        self.assertFalse(self.client.status()["has_preview"])
+        self.assertNotEqual(cli(*stale, check=False).returncode, 0)
+        self.assert_originals()
+
+        preview = cli("operation", "delete_file", arguments)
+        cli(*approval_args(preview.stdout))
+        self.assertFalse(target.exists())
+        recovery = cli("recover")
+        cli(*approval_args(recovery.stdout))
+        self.assert_originals()
 
     def test_protected_endpoints_require_current_user_credential(self):
         headers = (

@@ -14,6 +14,9 @@
           <Directory Id="DIR_desktop" Name="desktop" />
           <Directory Id="DIR_scripts" Name="scripts" />
           <Directory Id="DIR_config" Name="config" />
+          <Directory Id="DIR_docs" Name="docs">
+            <Directory Id="DIR_history" Name="history" />
+          </Directory>
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
@@ -123,6 +126,27 @@
       </Component>
     </ComponentGroup>
 
+    <ComponentGroup Id="Files_docs" Directory="DIR_docs">
+      <Component Id="Component_docs" Guid="*">
+        <File Id="File_docs_1" Source="$(var.ProjectRoot)\docs\offline-models.md" />
+        <File Id="File_docs_2" Source="$(var.ProjectRoot)\docs\verification.md" />
+        <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="docs" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="Remove_docs" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="Files_history" Directory="DIR_history">
+      <Component Id="Component_history" Guid="*">
+        <File Id="File_history_1" Source="$(var.ProjectRoot)\docs\history\README.md" />
+        <File Id="File_history_2" Source="$(var.ProjectRoot)\docs\history\PROTOTYPE-AUDIT.md" />
+        <File Id="File_history_3" Source="$(var.ProjectRoot)\docs\history\PROTOTYPE-STATUS.md" />
+        <File Id="File_history_4" Source="$(var.ProjectRoot)\docs\history\WINDOWS-VERIFY.md" />
+        <File Id="File_history_5" Source="$(var.ProjectRoot)\docs\history\desktop-milestones.md" />
+        <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="history" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="Remove_history" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
     <ComponentGroup Id="Files_config" Directory="DIR_config">
       <Component Id="Component_config" Guid="*" NeverOverwrite="yes" Permanent="yes">
         <File Id="File_config_1" Source="$(var.ProjectRoot)\config\default.json" />
@@ -155,6 +179,8 @@
       <ComponentGroupRef Id="Files_desktop" />
       <ComponentGroupRef Id="Files_scripts" />
       <ComponentGroupRef Id="Files_config" />
+      <ComponentGroupRef Id="Files_docs" />
+      <ComponentGroupRef Id="Files_history" />
       <ComponentGroupRef Id="StartMenuShortcuts" />
     </Feature>
   </Product>

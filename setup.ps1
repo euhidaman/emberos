@@ -76,7 +76,7 @@ try {
         }
 
         $packages = @('pywin32','pystray','Pillow','requests','psutil','pyperclip','pygetwindow',
-                      'pydantic','rich','click','prompt-toolkit','setuptools')
+                      'rich','click','prompt-toolkit','setuptools')
         if ($OfflineWheels) {
             $wheelDirectory = (Resolve-Path -LiteralPath $OfflineWheels).Path
             if (-not (Test-Path $wheelDirectory -PathType Container)) {
@@ -87,7 +87,7 @@ try {
         }
         Invoke-EmberNative $python @('-m','pip','--disable-pip-version-check','check')
         Invoke-EmberNative $python @('-B','-c','import pathlib, sys, sysconfig; pathlib.Path(sysconfig.get_path("purelib"), "emberos_root.pth").write_text(sys.argv[1] + chr(10), encoding="utf-8")',$ROOT)
-        Invoke-EmberNative $python @('-B','-c','import setuptools, psutil, pydantic, rich, win32api, win32serviceutil, pystray, PIL, pyperclip, pygetwindow, requests, click, prompt_toolkit, emberos.service; assert emberos.service._HAS_WIN32')
+        Invoke-EmberNative $python @('-B','-c','import setuptools, psutil, rich, win32api, win32serviceutil, pystray, PIL, pyperclip, pygetwindow, requests, click, prompt_toolkit, emberos.service; assert emberos.service._HAS_WIN32')
         Invoke-EmberNative $python @('-B','-m','emberos.model_packs','catalog')
 
         if ($InstallBitNet) {

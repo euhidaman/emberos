@@ -83,6 +83,35 @@ class LauncherProbeAndCommand(unittest.TestCase):
         self.assertNotIn(".venv", interpreter)
         self.assertEqual(command[1:], ["-u", "-m", "emberos.service"])
 
+    def test_backend_command_accepts_venv_and_preserves_embedded_priority(self):
+        from pathlib import Path
+        import shutil
+        import sys
+        import tempfile
+        from emberos.platform_runtime import installed_windows_python
+
+        # Check path selection with actual interpreter files. This test
+        # does not execute the files as Windows binaries.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertIsNone(installed_windows_python(root))
+            venv = root / "env" / "venv" / "Scripts" / "python.exe"
+            venv.parent.mkdir(parents=True)
+            shutil.copy2(sys.executable, venv)
+            self.assertEqual(app.backend_command(root)[0], str(venv))
+
+            embedded = app.embedded_python(root)
+            embedded.parent.mkdir(parents=True)
+            shutil.copy2(sys.executable, embedded)
+            self.assertEqual(app.backend_command(root)[0], str(embedded))
+            self.assertEqual(app.backend_command(root, python=venv)[0], str(venv))
+
+        host = (Path(app.__file__).resolve().parents[1] / "scripts" / "ShortcutHost.cs")
+        self.assertIn(r'@"env\venv\Scripts\python.exe"', host.read_text(encoding="utf-8"))
+        launch = (host.parents[1] / "desktop" / "launch.cmd").read_text(encoding="utf-8")
+        self.assertIn("-m desktop.launcher --client-only", launch)
+
+
     def test_shortcuts_do_not_import_pywin32_in_embedded_python(self):
         from pathlib import Path
         root = Path(app.__file__).resolve().parents[1]

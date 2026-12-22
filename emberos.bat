@@ -5,12 +5,12 @@ REM   (no args)  — Start interactive REPL
 REM   desktop    - Launch the native C# desktop chat
 REM   gui        — Launch the Tkinter GUI window
 REM   repl       — Start interactive REPL
-REM   chat | status | start | stop | query "text" | logs | install | uninstall
+REM   status | start | stop | query "text" | logs | install | uninstall
 
 setlocal
 set "ROOT=%~dp0"
 if /i "%~1"=="desktop" (
-    "%ROOT%desktop\launch.cmd"
+    call "%ROOT%desktop\launch.cmd"
     exit /b
 )
 set "PYTHON=%ROOT%env\python-embed\python.exe"
@@ -24,9 +24,17 @@ if not exist "%PYTHON%" (
     exit /b 1
 )
 
-if "%~1"=="gui" (
-    start "" "%PYTHON%" -m emberos.gui
-    exit /b 0
-)
-
+pushd "%ROOT%"
+if errorlevel 1 exit /b 1
+if /i "%~1"=="gui" goto gui
 "%PYTHON%" -m emberos.cli %*
+set "EMBER_EXIT=%ERRORLEVEL%"
+popd
+exit /b %EMBER_EXIT%
+
+:gui
+if exist "%ROOT%env\venv\Scripts\python.exe" set "PYTHON=%ROOT%env\venv\Scripts\python.exe"
+start "" "%PYTHON%" -m emberos.gui
+set "EMBER_EXIT=%ERRORLEVEL%"
+popd
+exit /b %EMBER_EXIT%

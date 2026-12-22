@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
+import tempfile
 import sys
 import unittest
 
@@ -50,3 +52,37 @@ print(json.dumps([c.gpu_mode, c.gpu_layers, c.threads, c.cpu_threads]))
         self.assertLessEqual(threads, available)
         if hasattr(os, "sched_getaffinity"):
             self.assertEqual(available, len(os.sched_getaffinity(0)))
+
+    def test_help_exits_without_service_or_model_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for package in ("emberos", "use_cases"):
+                shutil.copytree(ROOT_DIR / package, root / package,
+                                ignore=shutil.ignore_patterns("__pycache__"))
+            for module in ("emberos", "emberos.cli", "emberos.service", "emberos.model_packs"):
+                with self.subTest(module=module):
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-m", module, "--help"], cwd=root,
+                        text=True, capture_output=True, check=True, timeout=20)
+                    self.assertIn("usage", result.stdout.lower())
+            self.assertFalse((root / "data").exists())
+            self.assertFalse((root / "logs").exists())
+            self.assertFalse((root / "models").exists())
+
+    def test_cli_config_reports_loaded_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copytree(ROOT_DIR / "emberos", root / "emberos",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            (root / "config").mkdir()
+            for name in ("default.json", "emberos.toml"):
+                shutil.copy2(ROOT_DIR / "config" / name, root / "config" / name)
+            toml = root / "config" / "emberos.toml"
+            toml.write_text(toml.read_text(encoding="utf-8").replace(
+                "[llm]", "[llm]\nthreads = 1"), encoding="utf-8")
+            env = os.environ.copy()
+            env["COLUMNS"] = "160"
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", "emberos.cli", "config", "threads"],
+                cwd=root, env=env, text=True, capture_output=True, check=True, timeout=20)
+            self.assertRegex(result.stdout, r"\bthreads\s+│\s+1\s+│")

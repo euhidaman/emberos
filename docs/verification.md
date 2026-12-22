@@ -1,0 +1,340 @@
+# Verification and developer checks
+
+Windows, macOS, and Linux are first-class targets. CPU is the default. The engineering target is 2 CPU cores and 4 GiB of RAM. A verified minimum remains pending.
+
+Use authorized test computers with disposable project copies. Keep personal files, real desktop input, microphone, and accounts outside automated tests. Run live models only on authorized hardware. Record actual results and distinguish static checks from native execution.
+
+Use the Python environment from the [quick start](../README.md#quick-start). In the commands below, `python` refers to that interpreter. Historical measurements and notes about fixture tests are in the [milestone record](history/desktop-milestones.md).
+
+## Evidence and gaps
+
+| Capability | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Current-user API and listener proof | DPAPI and WPF native checks pending | Native check pending | Real loopback and POSIX permission checks passed |
+| Typed program policy and separate approvals | Native check pending | Native check pending | Real loopback and file effects passed |
+| Language interpretation with a verified pack | Unverified | Unverified | Earlier Needle CPU test exposed tool selection errors. Current tree unverified. |
+| Installed application discovery and launch | Unverified | Unverified | Headless unavailable path only |
+| Shared task control and preview cancellation | Native test pending | Native test pending | Real loopback checks passed |
+| File recovery | Native test pending | Native test pending | Real file effects, process exits, and exact job recovery passed |
+| Voice process and absent packs | Native test pending | Native test pending | Actual Python process and CLI checks passed |
+| Desktop voice controls | XAML resource check passed. WPF runtime unverified. | Tk runtime unverified | Tk runtime unverified |
+| CPU capture, output, and rate conversion | Unverified | Unverified | Unverified |
+| CPU Sherpa-ONNX and Piper packs | Unverified | Unverified | Unverified |
+| Acoustic echo cancellation | Native audio unverified | Native audio unverified | Native filter lifecycle passed. Acoustic effect unverified. |
+| ARM64 execution | Unverified | Unverified | Unverified |
+| Native permission checks | Unverified | Unverified | Unverified |
+| Tray or menu access | Native test pending | Source check passed. Native test pending. | Source check passed. Native test pending. |
+| Compact task control | WPF XML and source checks passed. Native test pending. | Tk source check passed. Native test pending. | Tk source and loopback checks passed. Native window test pending. |
+
+The Linux integration tests use actual loopback services and copies of project files. Windows and macOS native results remain pending. The earlier Windows prototype evidence applies to its original build.
+
+The host reported CPU test 3178897 with Needle 3 and Cactus 4.2.2. It used 47 live capabilities, two CPU threads, and a 768 MiB child limit. The model selected uptime for a request about recent CPU load. No actions ran. The context check blocked a follow-up. Current model comprehension remains unverified.
+
+The registry still disables exact-window observation, focus, screen capture, clipboard access, and automated window input. Native desktop tests must check permission denial and compositor limits.
+
+## Phase 07 cleanup evidence
+
+The disposable Linux copy used Python 3.11.4 on x86-64 with kernel `5.14.0-741.37.1.el9_9.0.1.x86_64`. The process had two allowed CPU cores and a 4 GiB address-space limit. The selected inference thread limit was two. The copy had no model packs.
+
+All 225 regression tests passed in three constrained runs, with zero skips. Six tests cover new cleanup behavior. The first run used hash seed 17 and UTC. The next run used hash seed 31 and America/Toronto. The final run used hash seed 83, UTC, reverse test order, and a 1 ms Python thread interval.
+
+The original fixture tests remain separate from the actual loopback and process checks. All 62 Python syntax checks, 7 XML checks, 76 WiX source paths, and 28 NSIS source patterns passed. Installer builds and native desktop execution remain unverified.
+
+| Model-free service measurement | Observation |
+| --- | --- |
+| Startup to authenticated status | 204.71 ms |
+| Idle interval | 3.0 s |
+| Idle CPU | 0 ticks at 100 ticks/s |
+| Idle resident memory | 38,496 KiB |
+| Peak resident memory after CLI checks | 38,516 KiB |
+| Copied source and resources before this entry | 1,273,268 bytes |
+| Local service data and logs after shutdown | 12,869 bytes |
+| Model child processes at measured points | 0 |
+| Service exit code | 0 |
+| Credential files after exit | 0 |
+
+The process maps contained none of the checked libraries (`libcuda`, `libcudart`, `libvulkan`, `libnvidia`, `libonnxruntime`, `libllama`, `libcactus`). The status, single query, new conversation, and piped REPL commands ran through the actual service. The language requests reported unavailable inference. The service retained the unloaded model state.
+
+The size excludes installed Python, dependencies, and model data. Native Windows and macOS checks, desktop and audio measurements, ARM64, live inference, and accelerator recovery remain pending.
+
+## Shared checks
+
+Run these commands in a disposable source copy with Python 3.11 and no model packs.
+
+```sh
+python -B -m unittest discover -s tests -v
+python -B -m emberos.cli --help
+python -B -m emberos.service --help
+python -B -m emberos.model_packs --help
+```
+
+Use the same service with each native client. Record startup, idle CPU, peak resident memory, latency, disk size, and idle model state. Record OS, Python version, CPU architecture, available RAM, and CPU limits. Use x86-64 and ARM64 computers when available.
+
+## API and recovery details
+
+The service uses IPv4 loopback. An unauthenticated `GET /health` returns only `{"status": "ok"}`. All other API routes require the current user's credential. Clients check the listener proof before they send credentials or queries. The service rejects browser origins and non-loopback Host headers.
+
+The service stores a new credential for each listener. The current OS account is the principal for the API. Other applications under that account can use the credential. The service removes the credential file during a normal shutdown.
+
+| Platform | Runtime directory |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%/EmberOS/runtime` |
+| macOS | `~/Library/Application Support/EmberOS/runtime` |
+| Linux | `$XDG_RUNTIME_DIR/emberos` if available, or `~/.local/state/emberos/runtime` |
+
+An explicit `EMBEROS_RUNTIME_DIR` selects a user-owned directory. Use the same value for each client and the service. DPAPI protects the Windows credential. On POSIX systems, the directory must have mode 0700 and the credential file must have mode 0600.
+
+The service has one capability registry. The interpreter gets capability groups and exact schemas from this registry. It accepts a structured answer, clarification, group request, or plan.
+
+Each plan step has a unique ID, earlier dependencies, a registered tool, and typed arguments. The service validates the complete plan before an effect. It rejects unknown tools, invalid values, and stale targets. It checks each target again at the execution boundary.
+
+The authenticated `/query` route accepts language only. The authenticated `/operations` route accepts explicit program steps. The authenticated `/approval` route requires a decision, approval token, preview request ID, and preview generation. An approval expires after 300 seconds. A model reply cannot approve a plan.
+
+Use `python -B -m emberos.cli tools` to inspect the available schemas. Use `python -B -m emberos.cli approval` with the exact fields that the CLI displays. Use the desktop review panel for approvals.
+
+Each registry permit identifies one job and its generation. The pending preview identifies its original job. After the user approves the preview, the service issues permits for the approval request. A file preview identifies the selected paths and their observed state. The policy rejects a changed target, a canceled preview, or a replayed approval. For a task removal, the preview lists the exact task IDs. A later task cannot enter that removal plan.
+
+Model text cannot run a shell. The application catalog uses installed native app records. A launch requires the exact installed application ID and a current target identity. Native window and clipboard operations require permission and identity adapters. The service performs no passive desktop or clipboard observation at startup.
+
+The previous `confirm_destructive` configuration remains readable. The required approval policy applies to all values of that setting.
+
+## Local policy smoke checks
+
+Use a disposable copy of the project. Use the current user's installed Python 3.11 interpreter. Set no model paths to live packs.
+
+Run the policy tests with the selected interpreter.
+
+```sh
+python -B -m unittest discover -s tests -p test_policy.py -v
+python -B -m emberos.service
+```
+
+Use a second terminal for the CLI or desktop. Check the runtime directory and platform credential permissions.
+
+Repeat these checks on each OS.
+
+1. Request a directory list for the disposable copy with a typed program operation.
+2. Request an exact move or delete preview.
+3. Inspect the target paths.
+4. Cancel the preview.
+5. Check that all original bytes match.
+6. Request a new preview.
+7. Approve the new preview.
+8. Request Undo.
+9. Compare the restored bytes.
+10. Check Stop and status during an active task.
+11. Repeat the startup with no model pack.
+
+The automated policy suite uses actual loopback services and copies of project files. It checks denied requests, listener identity, malformed proposals, expiry, concurrent approval, and file recovery.
+
+## File recovery and crash checks
+
+The CLI, WPF, and portable desktop use the same service recovery path. No model pack or accelerator is necessary. The journal records the original and output identities, paths, digests, job ID, and state.
+
+| State | Meaning |
+| --- | --- |
+| `staging` | The service prepares data for the action. |
+| `prepared` | The record exists before the public file effect. |
+| `committed` | The service verifies the result. |
+| `undoing` | The service starts an approved recovery action. |
+| `undone` | The service verifies the recovery result. |
+| `aborted` | The service finds no public file effect. |
+| `uncertain` | The service cannot prove a complete effect or recovery. |
+
+The service reconciles incomplete records from the actual file state. It blocks repeat effects on an uncertain path. An approved Undo can restore an exact displaced original when the public path is vacant. Other uncertain records require manual review.
+
+New output uses a private stage on the target volume. For replacement and deletion, the stage retains the original file identity. The journal also retains a verified copy of the original. Ordinary Undo removes an unchanged new output or restores the retained original. Directory recovery checks directory identity and removes only empty directories.
+
+The data limit is 1 GiB by default. The record limit is 4,096. The storage check includes retained file data and staged output. Output preparation can use more disk space before the final size check. If a process exits during preparation, a retained stage can require manual review. The service refuses publication when the size exceeds the limit.
+
+At startup, the service removes eligible terminal records after the configured retention period. It preserves uncertain, active, legacy, and altered backups. The CLI displays the backup and stage paths. Use the instructions in the [user guide](../USER_GUIDE.md) for manual recovery.
+
+### Native smoke tests for recovery
+
+Use Python 3.11 on each target system. Use a disposable copy of the project and keep the local model packs absent.
+
+1. Run `python -B -m unittest discover -s tests -p test_recovery.py -v`.
+2. Run `python -B -m unittest discover -s tests -v`.
+3. Start the service with `python -B -m emberos.service`.
+4. Use the CLI or native desktop to approve a copy or document write on a project copy.
+5. Restart the service.
+6. Run `python -B -m emberos.cli recover --job-id JOB_ID`. Approve the preview.
+7. Compare the recovered files with their original bytes.
+8. Record the OS, architecture, filesystem, test count, and any native failures.
+
+The native atomic rename refuses a destination that exists. Linux uses `renameat2`, macOS uses `renamex_np`, and Windows uses `os.rename`. Cross-volume moves and filesystems without the necessary exclusive rename can fail. The service retains the journal for review. The native Windows and macOS permission paths require checks. ACL preservation for replacement files and power-loss durability require native evidence.
+
+## Native smoke procedure for models
+
+Run these checks on each OS with its native Python and local dependencies. Use copies of actual project files. Keep the model packs absent for the initial checks.
+
+```sh
+python -B -m unittest discover -s tests -p test_local_models.py -v
+python -B -m unittest discover -s tests -v
+python -B -m emberos.service
+```
+
+1. Use the same interpreter in a second terminal to run `-B -m emberos.cli status`.
+2. Request a typed directory read on copies of project files.
+3. Check that the service reports an unloaded model after the request.
+4. Request text inference with no pack.
+5. Check that the service reports the unavailable model.
+6. Repeat with an authorized, verified CPU pack on a machine permitted to run models.
+7. Check the actual reply, model child process, resource use, and task state.
+8. Request Pause and Resume during a long inference request.
+9. Request Stop during inference.
+10. Check that the process exits and the service accepts a manual control.
+11. Repeat the checks for each installed family and architecture.
+12. Test optional acceleration only with authorized accelerator hardware.
+
+Record startup, idle CPU, peak resident memory, disk use, inference latency, and the model process state. Record actual CPU and GPU backends. Check that the same approval cannot cause a repeated effect after a runtime failure.
+
+## Needle 3 native acceptance
+
+Perform these checks on each authorized native platform. Use actual project documents and a disposable task database. Keep the computer offline. Keep the model files outside Git.
+
+1. Run the full unit suite with the native interpreter.
+2. Start the service with `-B -m emberos.service`.
+3. Run `-B -m emberos.cli status` in a second terminal.
+4. Use the typed operation interface to add a task for a copied project document.
+5. Approve the exact preview through the CLI.
+6. Select New conversation in the desktop or use the CLI control.
+7. Check that the service keeps the same disposable database.
+8. Request a list of the existing tasks in ordinary language.
+9. Check the proposed capability, actual scope, argument values, and approval state.
+10. Approve only a correct preview.
+11. Compare the settled result with the actual task database through the typed operation interface.
+12. Use New conversation before each independent Needle request.
+13. Try a genuine ambiguous request, an exclusion, and a request for historical CPU data.
+14. Reject any incorrect or out-of-scope preview.
+15. Record the actual proposal or clarification for each request.
+16. Test Pause and Stop during an active model inference request.
+17. Check that the native process exits and the service still accepts manual operations.
+18. Test a stale approval after a real target or capability change.
+19. Record the actual OS, Python version, architecture, CPU affinity, available RAM, and runtime pins.
+20. Measure startup, inference latency, peak service and child RSS, idle CPU, idle model state, and local disk use.
+21. Repeat on x86-64 and ARM64 when the hardware is available.
+
+Use the real local model for these checks. Record missing or incompatible media as a capability gap. Native speech tests require authorized project audio from local media and a permitted native environment. Leave the user microphone closed. The shared login node has no authorization for live model execution.
+
+## Dialogue native acceptance
+
+Use an authorized CPU test computer and disposable project copies. Keep the user's real desktop, microphone, and personal files outside the test scope.
+
+1. Run the full suite with the installed Python 3.11 interpreter.
+2. Start the service without model packs.
+3. Check the CPU defaults.
+4. Check the CLI, desktop, and manual controls on each OS.
+5. Import a verified text pack from approved local media on the permitted computer.
+6. Submit a real user request for the copied project data.
+7. Record the model's clarification, exclusion, negation, and correction behavior.
+8. Check each proposed operation, target identity, dependency, and approval.
+9. Interrupt an active task with authorized audio.
+10. Check the pause before transcription.
+11. Check the revised preview after Stop.
+12. Verify each approved effect.
+13. Record actual startup, CPU, memory, disk, inference, and acoustic measurements.
+
+Run the native checks on Windows, macOS, and Linux with x86-64 and ARM64 configurations when available. Use the platform permission prompts. Record denied permissions and unavailable capabilities. The next dependency is authorized native execution with the verified text and speech packs.
+
+## Desktop native acceptance
+
+Use an authorized test computer for each OS. Use disposable project copies and the CPU defaults. Keep personal files, accounts, and the real microphone outside automated tests. Use authorized recordings for acoustic measurements.
+
+1. Run the full Python 3.11 suite.
+2. Start the service without model packs.
+3. Open WPF on Windows and Tk on each OS.
+4. Check the local flame, text contrast, focus ring, and status colors.
+5. Open a folder preview from a disposable project copy.
+6. Check the exact source and destination paths in the main panel.
+7. Cancel the preview and compare the original bytes.
+8. Approve a new preview.
+9. Check the compact control during file moves.
+10. Minimize and restore the main panel.
+11. Open the compact control from F6 and the tray or menu.
+12. Check two monitors at 100%, 150%, and 200% scale.
+13. Move the control between monitors.
+14. Restart the client and check the saved coordinates.
+15. Disconnect one monitor and check the visible work area.
+16. Check the distance from the taskbar or Dock.
+17. Check light and dark desktop backgrounds.
+18. Check that clicks outside the visible control reach the desktop.
+19. Check that state changes leave focus with the current application.
+20. Check Stop, Pause, and Details with the keyboard.
+21. Press Escape once.
+22. Press Escape twice and check the stopped state.
+23. Check high contrast, disabled transparency, remote sessions, and reduced motion.
+24. Check Narrator on Windows, VoiceOver on macOS, and Orca on Linux.
+25. Check the managed control and permission denial on Wayland.
+26. Check that closing details does not cancel the task.
+27. Check that the stopped task remains recoverable in History.
+28. Select Undo and approve the exact recovery preview.
+29. Compare the restored bytes.
+30. Select New conversation and check that the old approval expires.
+31. Repeat the voice, Stop, and revision checks with authorized local packs.
+32. Record startup, idle CPU, peak memory, disk size, and acoustic latency.
+
+Check x86-64 and ARM64 on each available OS. Record the OS, scale, monitor geometry, CPU, and memory for each native run. Native behavior, actual model comprehension, and accelerator recovery require separate evidence.
+
+## Voice native acceptance
+
+Run the tests on an authorized computer with disposable copies of actual project files. Use an authorized microphone and output device. Use the OS permission prompts. Respect a denial of permission.
+
+**Windows**
+
+1. Start the local service with the installed Python interpreter and `-m emberos.service`.
+2. Start the WPF desktop with `desktop\launch.cmd`.
+3. Repeat the voice control checks in the portable client with a Tk-capable interpreter and `-m emberos.gui`.
+
+**macOS**
+
+1. Start `env/venv/bin/python -m emberos.service` in a terminal.
+2. Start `env/venv/bin/python -m emberos.gui` in a second terminal.
+3. Check the microphone permission in the OS prompt when you select Talk.
+
+**Linux**
+
+1. Start `env/venv/bin/python -m emberos.service` in a terminal.
+2. Start `env/venv/bin/python -m emberos.gui` in a second terminal.
+3. Check the default device and permitted native audio path on your desktop.
+4. Check window movement with the compositor.
+
+Repeat these checks on each OS.
+
+1. Start the client with no speech packs.
+2. Select Talk and check the unavailable state.
+3. Verify the manual task controls. Verify the unavailable state if no language model is present.
+4. Select the local speech packs.
+5. Request a preview for a disposable folder.
+6. Select Talk during an active task.
+7. Check the pause state before the microphone opens.
+8. Select Stop or press Escape twice.
+9. Check that no new file effect starts after Stop.
+10. Check that the task cannot resume.
+11. Request Undo and compare the restored bytes with the original copies.
+12. Select Read reply for a non-private result.
+13. Select Talk before the reply ends.
+14. Check that the output stops before capture.
+15. Select Mute during capture and during recognition.
+16. Check that no late recognition result changes the task.
+17. Deny microphone permission and check the unavailable state.
+18. Check the CLI Talk and Listen commands.
+19. Select Listen during an active task.
+20. Check that the task stays active before speech.
+21. Speak a request.
+22. Check that the task pauses before recognition.
+23. Select Listen with a preview open.
+24. Speak a correction.
+25. Check that the old preview cannot receive approval.
+26. Check that the interpreter requires a new preview.
+27. Check the exact revised preview before approval.
+28. Check the read-only transcript.
+29. Select Read & listen without SpeexDSP.
+30. Check the unavailable state and use Talk.
+31. Select Read & listen with a compatible SpeexDSP library.
+32. Interrupt the reply with Talk.
+33. Check that playback stops and capture stays open until the request ends.
+34. Check that reply echo cannot resume a paused task.
+35. Mute during reply output and check that both devices release.
+
+Use actual monotonic timestamps and authorized audio for latency measurements. Report the speech onset to pause time, detection to silence time, and manual Stop acknowledgement time separately. The initial goals are 150 ms to pause and 30 ms to silence.

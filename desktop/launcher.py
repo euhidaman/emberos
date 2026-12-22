@@ -14,25 +14,27 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from emberos.local_access import verify_connection
-from emberos.config import load_config
+from urllib.parse import urlsplit
+from emberos.local_access import api_base, verify_connection
+from emberos.platform_runtime import installed_windows_python
 READY, FREE, BUSY = "ready", "free", "occupied"
 CONNECT_TIMEOUT = 6
 REQUEST_TIMEOUT = 3
-TIMEOUT = 240  # CPU startup includes the existing model warm-up.
+TIMEOUT = 240  # Allow slow installation storage and service startup.
 WAIT_OBJECT_0 = 0
 WAIT_ABANDONED = 0x80
 WAIT_TIMEOUT = 0x102
 
 
 def embedded_python(root=ROOT):
-    """Return the one supported Python executable for Windows desktop launches."""
+    """Return the legacy embedded Python path."""
     return Path(root) / "env" / "python-embed" / "python.exe"
 
 
-def backend_command(root=ROOT):
-    """Build the backend command explicitly with the bundled interpreter."""
-    return [str(embedded_python(root)), "-u", "-m", "emberos.service"]
+def backend_command(root=ROOT, *, python=None):
+    """Build the backend command with the installed interpreter."""
+    python = python or installed_windows_python(root) or embedded_python(root)
+    return [str(python), "-u", "-m", "emberos.service"]
 
 
 def has_listener(port):
@@ -134,7 +136,7 @@ def ensure_api(port, probe, existing, spawn, now=time.monotonic, sleep=time.slee
         raise RuntimeError("Port %d is occupied or unresponsive. No process was stopped. Check the configured agent API port." % port)
     child = None
     if not running:
-        # Check again after process enumeration. The backend itself may evict a listener on startup.
+        # Check again after process enumeration. Do not start a second listener.
         state = probe(port)
         if state == READY:
             return
@@ -189,26 +191,30 @@ def _mutex_scope(port):
         kernel32.CloseHandle(handle)
 
 
-def run(tray=False):
+def run(tray=False, *, client_only=False):
+    if os.name != "nt":
+        raise OSError("The WPF launcher requires Windows. Use the portable desktop.")
     logs = Path(os.environ["LOCALAPPDATA"]) / "EmberOS" / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=logs / "launcher.log", encoding="utf-8", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     logging.info("Launcher starting with interpreter %s", sys.executable)
 
-    python = Path(sys.executable) if tray else embedded_python()
+    command = backend_command(python=Path(sys.executable) if tray else None)
+    python = Path(command[0])
     if not python.is_file():
-        raise FileNotFoundError("Embedded Python is missing. Run setup.ps1 from the EmberOS folder.")
+        raise FileNotFoundError("Local Python is missing. Run setup.ps1 from the EmberOS folder.")
     if os.path.normcase(str(Path(sys.executable).resolve())) != os.path.normcase(str(python.resolve())):
-        raise RuntimeError("The launcher must run from env\\python-embed\\python.exe. "
+        raise RuntimeError("The launcher must use the installed Python interpreter. "
                            "Current interpreter: %s" % sys.executable)
 
     chat = ROOT / "build" / "desktop" / "EmberOS-Chat.exe"
     if not tray and not chat.is_file():
         raise FileNotFoundError("WPF client missing. Run desktop\\install-shortcuts.cmd again.")
-    port = load_config().agent_api_port
-    if not 0 < port < 65536:
-        raise ValueError("Invalid agent_api_port in config/default.json")
+    port = urlsplit(api_base()).port
+    if client_only:
+        subprocess.Popen([str(chat), str(port)], cwd=ROOT)
+        return 0
 
     if tray and api_state(port) == READY:
         subprocess.Popen([str(python), "-m", "emberos.tray"], cwd=ROOT,
@@ -221,7 +227,6 @@ def run(tray=False):
             return 2
 
         def spawn():
-            command = [str(python), "-u", "-m", "emberos.service"]
             logging.info("Starting backend with interpreter %s", command[0])
             with (logs / "backend-startup.log").open("ab") as out:
                 return subprocess.Popen(command, cwd=ROOT,
@@ -242,8 +247,16 @@ def run(tray=False):
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Open the local Windows desktop or tray.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tray", action="store_true")
+    mode.add_argument("--client-only", action="store_true",
+                      help="Open WPF with the configured API port.")
+    args = parser.parse_args()
     try:
-        sys.exit(run(tray="--tray" in sys.argv[1:]))
+        sys.exit(run(tray=args.tray, client_only=args.client_only))
     except Exception as exc:
         logging.exception("Launcher failed")
         print(str(exc), file=sys.stderr)

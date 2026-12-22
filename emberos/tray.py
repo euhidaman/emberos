@@ -8,8 +8,7 @@ import subprocess
 import sys
 from urllib.parse import urlsplit
 from pathlib import Path
-import requests
-from emberos.local_access import api_base, api_get, api_post, api_language
+from emberos.local_access import api_base, api_post
 from emberos.platform_runtime import runtime_python, background_process_flags
 from emberos.desktop_control import flame_icon
 from emberos.voice import LocalTaskClient
@@ -18,42 +17,9 @@ logger = logging.getLogger("emberos.tray")
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
-def _load_api_base() -> str:
-    return api_base()
-
-
-def _query_agent(text: str) -> str:
-    """Send a query to the agent service via HTTP."""
-    base = _load_api_base()
-    try:
-        resp = api_language(base, text, timeout=120)
-        if resp.status_code == 200:
-            data = resp.json()
-            if data.get("pending_confirmation") or data.get("revision_id"):
-                return data.get("response", "") + "\nUse the desktop or CLI to request a fresh review."
-            return data.get("response", "(no response)")
-        return f"[Error {resp.status_code}]: {resp.text}"
-    except requests.ConnectionError:
-        return "[Error] Cannot connect to EmberOS service. Is it running?"
-    except Exception as e:
-        return f"[Error] {e}"
-
-
-def _get_status() -> dict:
-    """Get service status."""
-    base = _load_api_base()
-    try:
-        resp = api_get(f"{base}/status", timeout=10)
-        if resp.status_code == 200:
-            return resp.json()
-    except Exception:
-        pass
-    return {"service": "unreachable"}
-
-
 def _restart_agent() -> str:
     """Ask the service to restart."""
-    base = _load_api_base()
+    base = api_base()
     try:
         resp = api_post(f"{base}/restart", timeout=30)
         if resp.status_code == 200:
@@ -68,7 +34,7 @@ def _open_chat_dialog(compact=False):
     chat = ROOT_DIR / "build" / "desktop" / "EmberOS-Chat.exe"
     tk_python = ROOT_DIR / "env" / "venv" / "Scripts" / "python.exe"
     if os.name == "nt" and chat.is_file():
-        command = [str(chat), str(urlsplit(_load_api_base()).port)]
+        command = [str(chat), str(urlsplit(api_base()).port)]
     else:
         py = str(tk_python if os.name == "nt" and tk_python.is_file() else runtime_python(ROOT_DIR))
         command = [py, "-B", "-m", "emberos.gui"]
@@ -82,7 +48,7 @@ def _open_chat_dialog(compact=False):
 
 def _stop_task():
     try:
-        client = LocalTaskClient(urlsplit(_load_api_base()).port)
+        client = LocalTaskClient(urlsplit(api_base()).port)
         task = client.status()
         if task["busy"]:
             accepted = client.control("interrupt",task,None)

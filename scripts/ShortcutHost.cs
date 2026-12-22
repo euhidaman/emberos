@@ -62,9 +62,11 @@ internal static class ShortcutHost
     private static int LaunchChat(string root)
     {
         string python = Path.Combine(root, @"env\python-embed\python.exe");
+        if (!File.Exists(python))
+            python = Path.Combine(root, @"env\venv\Scripts\python.exe");
         string helper = Path.Combine(root, @"desktop\launcher.py");
         if (!File.Exists(python))
-            throw new FileNotFoundException("Embedded Python is missing. Run setup from this EmberOS folder.", python);
+            throw new FileNotFoundException("Local Python is missing. Run setup from this EmberOS folder.", python);
         if (!File.Exists(helper))
             throw new FileNotFoundException("Launcher files are incomplete. Reapply the update.", helper);
 

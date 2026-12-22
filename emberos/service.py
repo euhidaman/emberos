@@ -1,4 +1,4 @@
-"""Windows Service wrapper for EmberOS-Windows using pywin32."""
+"""Shared local service and optional Windows service entry point."""
 
 import json
 import logging
@@ -653,5 +653,8 @@ if __name__ == "__main__":
             sys.exit("Windows service commands require Windows and pywin32. Use the foreground service.")
         win32serviceutil.HandleCommandLine(EmberOSService)
     else:
-        # Run standalone
+        import argparse
+
+        parser = argparse.ArgumentParser(description="Start the foreground EmberOS service. Press Ctrl+C to stop.")
+        parser.parse_args()
         run_standalone()
