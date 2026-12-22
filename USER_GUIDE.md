@@ -97,6 +97,42 @@ The service uses authenticated IPv4 loopback. The OS account is the API principa
 
 Set `EMBEROS_RUNTIME_DIR` to use a different user-owned directory. Use the same value for the service and each client.
 
+## Desktop scope
+
+Share only a window that contains no private data. Use Share window in the main desktop client or use the CLI. The service starts without a desktop grant.
+
+1. Run the window-list command.
+
+```sh
+python -B -m emberos.cli desktop-scope list
+```
+
+2. Set EMBER_WINDOW_ID to the exact window ID from the list.
+3. Confirm the window contains no private data.
+4. Run the grant command.
+
+```sh
+python -B -m emberos.cli desktop-scope grant "$EMBER_WINDOW_ID" --non-private
+```
+
+5. Request the observation.
+
+```sh
+python -B -m emberos.cli operation observe_desktop
+```
+
+6. Review the exact window identity.
+7. Run the approval command that the operation displays.
+8. Revoke the scope when you finish.
+
+```sh
+python -B -m emberos.cli desktop-scope revoke
+```
+
+In PowerShell, use the environment variable with `$env:EMBER_WINDOW_ID`. The Windows launcher `emberos.bat` accepts the same CLI arguments. The typed read works without a language model. Language requests still require a verified local model.
+
+Use the [desktop guide](desktop/README.md#share-a-window) for native permissions and scope selection. Use the [OCR guide](docs/offline-models.md#cpu-ocr-packs) for an explicitly selected image crop. Revoke the grant with the manual control. Stop and Pause revoke an active task's grant. Discard preview and New conversation also revoke it.
+
 ## Troubleshooting
 
 Use the normal OS permission prompts. A missing native adapter makes its capability unavailable. The service performs no passive desktop or clipboard observation at startup. See the [capability table](docs/verification.md#evidence-and-gaps).

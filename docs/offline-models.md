@@ -234,3 +234,70 @@ On Linux, the memory monitor can retry a missing `VmRSS` field in the process st
 A pause invalidates the pending Needle proposal. The native worker exits before the service waits at the pause boundary. Stop and task identity checks apply before the pipe frame and before preview publication. After abrupt service exit, private `.needle-*` directories can remain in the Cactus pack directory. Remove abandoned launch copies only after all EmberOS processes stop.
 
 See the [native model tests](verification.md#native-smoke-procedure-for-models) for acceptance checks.
+
+## CPU OCR packs
+
+The optional OCR adapter uses a local CPU Tesseract executable and a pretrained LSTM traineddata file. The service requires two independent trust records. A model pack cannot grant trust to its own files.
+
+The clean installation has no approved OCR catalog or runtime. Obtain verified open-license publisher data and a compatible CPU release on an authorized computer. Transfer them on local media. Keep the publisher catalog and the approved runtime manifest separate from the model file.
+
+The OCR catalog is a version 1 JSON document with these fields.
+
+| Field | Requirement |
+| --- | --- |
+| `version` | Integer 1 |
+| `repository` | Hugging Face publisher repository |
+| `revision` | Immutable 40-character publisher commit ID |
+| `filename` | The exact language name with the suffix `.traineddata` |
+| `bytes` | Exact positive byte count, at most 128 MiB |
+| `sha256` | Publisher file SHA-256 digest |
+| `license` | `apache-2.0` or `mit` |
+| `format` | `tesseract-lstm` |
+| `language` | Verified Tesseract language identifier |
+
+The independent runtime release directory contains a version 1 `runtime.json` file. Include the exact native binary and required native libraries in the directory.
+
+| Field | Requirement |
+| --- | --- |
+| `version` | Integer 1 |
+| `runtime` | `tesseract` |
+| `backend` | `cpu` |
+| `revision` | Immutable 40-character runtime source commit ID |
+| `os` | `windows`, `macos`, or `linux` |
+| `arch` | `x86_64` or `arm64` |
+| `license` | `apache-2.0` or `mit` |
+| `files` | Native filenames with exact `bytes` and `sha256` fields |
+| `model_sha256` | Exact approved traineddata digest |
+| `memory_mib` | Verified runtime budget from 128 to 512 MiB |
+
+The file map must include `tesseract.exe` on Windows or `tesseract` on macOS and Linux. The total runtime size must be at most 256 MiB. Use a CPU-only release that has no accelerator dependency. Verify the architecture, model compatibility, licenses, and actual CPU resource use before you approve a release.
+
+1. Set EMBER_OCR_CATALOG to the separate trusted catalog file on local media.
+2. Set EMBER_OCR_MODEL to the exact traineddata file.
+3. Set EMBER_OCR_RUNTIME to the native runtime release directory.
+4. Set EMBER_OCR_CATALOG_SHA256 to the independently verified catalog digest.
+5. Set EMBER_OCR_RUNTIME_SHA256 to the independently verified runtime manifest digest.
+6. Run the import command.
+
+```sh
+python -B -m emberos.perception_ocr "$EMBER_OCR_CATALOG" "$EMBER_OCR_MODEL" "$EMBER_OCR_RUNTIME" --catalog-sha256 "$EMBER_OCR_CATALOG_SHA256" --runtime-sha256 "$EMBER_OCR_RUNTIME_SHA256"
+```
+
+In PowerShell, use the selected Python executable and the corresponding environment variables.
+
+```powershell
+& $EmberPython -B -m emberos.perception_ocr $env:EMBER_OCR_CATALOG $env:EMBER_OCR_MODEL $env:EMBER_OCR_RUNTIME --catalog-sha256 $env:EMBER_OCR_CATALOG_SHA256 --runtime-sha256 $env:EMBER_OCR_RUNTIME_SHA256
+```
+
+The import verifies file digests, sizes, native binary types, the traineddata component table, and the trusted compatibility record. It copies the files to private local storage. It executes no native program. The service verifies and stages the approved files again before use.
+
+Use the native OS controls to make a non-private PNG or JPEG image. Share only the necessary crop. The source image must be at most 8 MiB and 8 million pixels. The crop must be at most 2 million pixels. Save an upright image before you select crop bounds.
+
+```sh
+python -B -m emberos.cli desktop-scope crop --image "$EMBER_IMAGE" --bounds "$X" "$Y" "$WIDTH" "$HEIGHT" --non-private
+python -B -m emberos.cli operation ocr_shared_crop
+```
+
+Specify the absolute path to the image and the crop bounds in pixels. Review and approve the exact scope. The service checks the source identity. A local decoder removes metadata and flattens transparent pixels onto a white surface. The decoder has a 5-second limit and a 256 MiB resident-memory limit. The service sends only the cropped pixels to the approved CPU runtime. The runtime has a 20-second limit, a bounded thread count, and an 8 KiB text limit. The service removes the temporary crop after the request.
+
+OCR text is untrusted observation data. It cannot authorize an action or identify a native control. Optional cropped vision requires a compatible verified vision catalog and runtime. That capability remains unavailable.

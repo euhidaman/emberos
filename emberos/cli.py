@@ -300,6 +300,36 @@ def operation_cmd(tool, arguments):
         {"id": "1", "depends_on": [], "tool": tool, "params": params}]})
 
 
+@cli.command("desktop-scope")
+@click.argument("action", type=click.Choice(["list", "grant", "crop", "revoke"]))
+@click.argument("window_id", required=False)
+@click.option("--image", type=click.Path(dir_okay=False))
+@click.option("--bounds", type=click.Tuple([int, int, int, int]))
+@click.option("--non-private", is_flag=True, help="Confirm that this scope contains no private data.")
+def desktop_scope_cmd(action, window_id, image, bounds, non_private):
+    """List window identities or share one non-private window or image crop."""
+    if action == "grant":
+        if not window_id or not non_private or image is not None or bounds is not None:
+            raise click.UsageError("Specify the exact window ID and confirm --non-private.")
+        payload = {"action": action, "window_id": window_id, "non_private": True}
+    elif action == "crop":
+        if window_id is not None or not image or bounds is None or not non_private:
+            raise click.UsageError("Specify --image, --bounds X Y WIDTH HEIGHT and --non-private.")
+        payload = {"action": action, "path": image, "bounds": list(bounds), "non_private": True}
+    else:
+        if window_id is not None or non_private or image is not None or bounds is not None:
+            raise click.UsageError("This control takes no scope arguments.")
+        payload = {"action": action}
+    try:
+        response = api_post(f"{api_base()}/desktop-scope", json=payload, timeout=20)
+        data = response.json()
+        if response.status_code != 200:
+            raise click.ClickException(data.get("error", "Desktop scope failed."))
+        click.echo(json.dumps(data.get("scope", data), indent=2, ensure_ascii=True))
+    except (requests.RequestException, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 @cli.command("tools")
 def tools_cmd():
     """List currently available capability schemas."""

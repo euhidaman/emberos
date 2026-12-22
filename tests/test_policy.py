@@ -111,6 +111,22 @@ class PolicyIntegration(unittest.TestCase):
         for path, data in self.originals.items():
             self.assertEqual(path.read_bytes(), data)
 
+    def test_desktop_scope_uses_authenticated_program_controls(self):
+        code, _ = self.request("POST", "/desktop-scope", {"action": "list"}, headers={})
+        self.assertEqual(code, 403)
+        for data in ({"action": "grant", "window_id": self.files[0].name},
+                     {"action": "grant", "window_id": self.files[0].name, "non_private": False},
+                     {"action": "crop", "path": str(self.files[0]), "bounds": [0, 0, 1, 1]}):
+            code, _ = self.request("POST", "/desktop-scope", data)
+            self.assertEqual(code, 400)
+        self.assertIsNone(self.agent.tools.desktop._process)
+        denied = self.propose("observe_desktop")
+        self.assertFalse(denied["pending_confirmation"])
+        self.assertFalse(self.agent.tools.desktop.available)
+        code, result = self.request("POST", "/desktop-scope", {"action": "revoke"})
+        self.assertEqual(code, 200)
+        self.assertEqual(result["status"], "revoked")
+
     def test_cli_review_commands_and_new_conversation(self):
         # Use the real CLI in a disposable installation with this listener.
         client_root = self.root / "client"

@@ -14,6 +14,38 @@ Select Details for the main panel. Review the exact preview there. The compact c
 
 Select History for recent results and exceptions. Select Undo for recovery. Select New conversation when the service is idle to start a separate local context.
 
+## Share a window
+
+EmberOS can read the native accessibility controls of one window that you share. It requires a separate approval for each observation. The window list contains app names, process IDs, roles, and bounds. Window titles and document text stay private.
+
+1. Open the main panel.
+2. Select Share window in WPF or in the EmberOS menu of the portable client.
+3. Select one distinct window.
+4. Confirm that the window contains no private data.
+5. Select Share selected window.
+6. Enter your request or use the typed observation command in the [user guide](../USER_GUIDE.md#desktop-scope).
+7. Review the exact scope in the approval panel.
+
+The bounds give the horizontal position, vertical position, width, and height in pixels or native screen points. If two windows have identical visible identities, change a window size or close the duplicate. Refresh the window list.
+
+The window list expires after 60 seconds. A grant expires after 300 seconds. An observation expires after 60 seconds. Select Revoke scope to revoke the grant. Stop and Pause revoke an active task's grant. Speech onset requests Pause or discards an idle preview. Discard preview and New conversation also revoke the grant.
+
+Use the local native packages for your OS. The native observer loads its optional accessibility packages only after an explicit window-list request.
+
+| OS | Native access | Local dependencies |
+| --- | --- | --- |
+| Windows | UI Automation | `comtypes`, `pywin32`, `psutil` |
+| macOS | Accessibility | `pyobjc-framework-Quartz`, `pyobjc-framework-Cocoa`, `psutil` |
+| Linux | AT-SPI | PyGObject, the AT-SPI 2.0 typelib, and a local accessibility session bus |
+
+Install the packages from local media for your Python version and CPU architecture. Use an interactive Windows session. On macOS, allow Accessibility access for the local Python process in System Settings. The native permission prompt can appear when you request the window list. macOS placement clearance requires an existing screen permission grant.
+
+On Linux, use the native AT-SPI service. X11 uses the local X11 library and the native window stack for overlap checks. Wayland supplies window-relative accessibility bounds when the application supports them. Global placement remains unverified on Wayland. Use the normal compositor permission controls.
+
+EmberOS excludes its own windows and rejects a shared window if the traversal finds a protected field. It reads selected control labels and state. It omits control values, text ranges, and window captions. Its read-only observer performs no desktop input or screen capture. Each request has an 8-second native limit and a 384 MiB resident-memory limit. The traversal has limits of 256 nodes, 24 levels, and 32 returned controls. Treat an omitted control as unknown.
+
+Use the [offline OCR guide](../docs/offline-models.md#cpu-ocr-packs) for text in an explicitly shared image crop. A verified OCR release is necessary. Optional vision remains unavailable until a verified compatible pack exists.
+
 ## Windows shortcuts
 
 Run `desktop\install-shortcuts.cmd` as the intended Windows user. Setup also creates the shortcuts unless you specify `-SkipShortcuts`. Open EmberOS from the Desktop or Start menu.

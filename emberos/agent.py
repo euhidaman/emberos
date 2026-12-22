@@ -16,7 +16,7 @@ from emberos.memory import ConversationStore, ContextWindowManager
 from emberos.snapshot import SnapshotManager
 from emberos.tools import ToolRegistry, RECOVERABLE_OUTPUTS
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL,
-                            PolicyError, authorize, digest, local_path, READ_ONLY, REQUEST_ONLY)
+                            PolicyError, authorize, digest, local_path, READ_ONLY, REQUEST_ONLY, DESKTOP_READS)
 from emberos.interpreter import interpret, validate_steps, validate_observations, MAX_OBSERVATION_ROUNDS
 from emberos.needle import route
 
@@ -52,7 +52,8 @@ class EmberAgent:
         self.pending_confirmation: Optional[dict] = None
 
         self.tools = ToolRegistry(task_manager=lambda: self._task_mgr,
-                                  notes_manager=lambda: self.notes_mgr)
+                                  notes_manager=lambda: self.notes_mgr,
+                                  cancelled=lambda: self._model_cancelled() or self._model_paused())
         self.tools.register(
             "analyze_files", "Answer a question about selected documents.",
             {"file_paths": {"type": "array", "description": "Absolute file paths"},
@@ -151,6 +152,7 @@ class EmberAgent:
     def new_conversation(self):
         """Start independent local context after the server reserves the idle state."""
         with self._lock:
+            self.tools.desktop.invalidate()
             self.session_id = str(uuid.uuid4())
             self.pending_confirmation = None
             self._voice_context = False
@@ -160,6 +162,10 @@ class EmberAgent:
     def stop(self) -> None:
         """Stop all agent components."""
         logger.info("Stopping EmberOS agent...")
+        try:
+            self.tools.desktop.close()
+        except (PolicyError, OSError):
+            logger.exception("The native observation process did not close.")
         self.context_monitor.stop()
         self.bitnet.stop_server()
         self.conv_store.close()
@@ -438,6 +444,9 @@ class EmberAgent:
             reviewed.append({**call, "params": args, "observation": observation, "decision": decision})
             name = call["tool"]
             lines.append(f"  Step {call['id']}. {name}: {json.dumps(args, ensure_ascii=True)}")
+            if name in DESKTOP_READS:
+                scope = self.tools.desktop.review(name, observation)
+                lines.append("    Shared scope " + json.dumps(scope, ensure_ascii=True))
             if call["depends_on"]:
                 lines.append(f"    After steps {', '.join(call['depends_on'])}")
             if (name not in READ_ONLY and name not in RECOVERABLE_OUTPUTS and

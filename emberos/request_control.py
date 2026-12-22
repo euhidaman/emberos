@@ -3,6 +3,7 @@ import threading
 import socket
 import time
 from emberos.local_access import LocalAccess
+from emberos.policy import DESKTOP_READS
 from http.server import ThreadingHTTPServer
 from uuid import uuid4
 
@@ -397,7 +398,7 @@ class AgentServer(ThreadingHTTPServer):
                         or self._last_task["generation"] != generation):
                     return False
                 self.agent.pending_confirmation = None
-
+                self.agent.tools.desktop.invalidate()
                 self.approval_id = None
                 self._last_task = {**self._last_task, "preview_discarded": True}
                 self.task_changed()
@@ -408,8 +409,26 @@ class AgentServer(ThreadingHTTPServer):
                 return False
             if action in ("pause", "voice_pause", "resume"):
                 self._revision = None
+            if action in ("interrupt", "pause", "voice_pause"):
+                self.agent.tools.desktop.invalidate()
             self.agent.interrupt_flag = job.cancelled.is_set()
             return {"pause_generation": job.pause_generation, "voice_id": job.voice_id}
+
+    def revoke_desktop_scope(self):
+        """Revoke the grant and discard idle previews that depend on it."""
+        with self._state:
+            self.agent.tools.desktop.invalidate()
+            pending = self.agent.pending_confirmation
+            if (self._active is None and pending and pending["action"] == "registry"
+                    and any(call["tool"] in DESKTOP_READS for call in pending["params"]["calls"])):
+                self.agent.pending_confirmation = None
+                self.approval_id = None
+                if self._last_task is not None:
+                    self._last_task = {**self._last_task, "preview_discarded": True}
+            if (self._revision is not None
+                    and any(call["tool"] in DESKTOP_READS for call in self._revision["draft"]["calls"])):
+                self._revision = None
+            self.task_changed()
 
     def stop_for_shutdown(self):
         with self._state:

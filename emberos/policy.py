@@ -18,6 +18,7 @@ APPROVAL_SECONDS = 300
 MAX_CALLS = 8
 
 # Each callable needs an explicit policy entry. New tools fail closed.
+DESKTOP_READS = frozenset({"observe_desktop", "ocr_shared_crop"})
 READ_ONLY = frozenset("""
 disk_usage ram_status system_uptime cpu_info cpu_temperature battery_status
 get_volume get_brightness running_processes get_open_windows get_system_info
@@ -25,7 +26,7 @@ get_clipboard get_active_window read_file list_dir find_files get_file_info
 summarize_file analyze_files grep_file grep_folder diff_files extract_patterns
 list_archive_contents find_large_files find_old_files find_duplicate_files
 get_image_info list_tasks batch_read_folder folder_explain list_apps list_locations note_query
-""".split())
+""".split()) | DESKTOP_READS
 UNREVIEWED_METRICS = frozenset({
     "disk_usage", "ram_status", "system_uptime", "cpu_info", "cpu_temperature",
     "battery_status", "get_volume", "get_brightness",
@@ -270,7 +271,7 @@ def authorize(principal, job_id, generation, tool, arguments, target, observatio
         return "deny"
     if tool == "organize_folder" and arguments.get("preview_only") is True:
         return "preview" if target.source == "proposal" else "allow"
-    if tool in REVIEW_EFFECTS or target.overwrites:
+    if tool in DESKTOP_READS or tool in REVIEW_EFFECTS or target.overwrites:
         return "preview"
     if target.source == "proposal":
         # Only bounded, non-private machine metrics can run immediately.

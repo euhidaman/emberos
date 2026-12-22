@@ -29,7 +29,7 @@ NEEDLE_TRUST_FILES = tuple(ROOT_DIR / "emberos" / name for name in
 def protected_model_path(path):
     """Model actions cannot change the installed catalog or native approvals."""
     path = Path(path).absolute()
-    files = (MODEL_CATALOG_PATH, *NEEDLE_TRUST_FILES)
+    files = (MODEL_CATALOG_PATH, *NEEDLE_TRUST_FILES, ROOT_DIR / "emberos" / "perception_ocr.py")
     directory = MODEL_RUNTIME_TRUST_DIR
     if sys.platform == "darwin":
         # Protect case variants on case-insensitive macOS volumes too.

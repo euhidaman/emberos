@@ -4,6 +4,7 @@ import inspect
 import importlib.util
 import shutil
 import sys
+import threading
 import time
 from uuid import uuid4
 import logging
@@ -16,7 +17,7 @@ from typing import Any, Callable, Optional
 from emberos.config import ROOT_DIR
 from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, PolicyError,
                             authorize, normalize_arguments, path_observation,
-                            validate_value, OUTPUT_KEYS, DENIED, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY, ROOT_KEYS, PATH_KEYS, PATH_LIST_KEYS, ARGUMENT_LIMITS, UNREVIEWED_METRICS, REQUEST_ONLY, VALUE_SCHEMAS)
+                            validate_value, OUTPUT_KEYS, DENIED, DESKTOP_READS, digest, READ_ONLY, LOCAL_EFFECTS, REVIEW_EFFECTS, WINDOWS_ONLY, ROOT_KEYS, PATH_KEYS, PATH_LIST_KEYS, ARGUMENT_LIMITS, UNREVIEWED_METRICS, REQUEST_ONLY, VALUE_SCHEMAS)
 
 
 logger = logging.getLogger("emberos.tools")
@@ -56,9 +57,12 @@ class ToolDef:
 class ToolRegistry:
     """Central registry of callable tools."""
 
-    def __init__(self, task_manager=None, notes_manager=None):
+    def __init__(self, task_manager=None, notes_manager=None, cancelled=lambda: False):
         self.task_manager = task_manager
         self.notes_manager = notes_manager
+        from emberos.desktop_observation import DesktopScope
+        self.desktop = DesktopScope(cancelled)
+        self._desktop_dispatch = threading.local()
         self._tools: dict[str, ToolDef] = {}
         self._register_builtins()
 
@@ -73,6 +77,10 @@ class ToolRegistry:
     def _available(self, name):
         if name not in READ_ONLY | LOCAL_EFFECTS | REVIEW_EFFECTS:
             return False
+        if name == "observe_desktop":
+            return self.desktop.available
+        if name == "ocr_shared_crop":
+            return self.desktop.crop_available
         if name in WINDOWS_ONLY and os.name != "nt":
             return False
         # These operations need a native permission or exact window identity
@@ -190,6 +198,10 @@ class ToolRegistry:
         else:
             paths_to_check = paths
         observation = path_observation(paths_to_check)
+        if name == "observe_desktop":
+            observation = self.desktop.binding()
+        if name == "ocr_shared_crop":
+            observation = self.desktop.crop_binding()
         if name in ("complete_task", "remove_task"):
             manager = self.task_manager() if self.task_manager else _get_task_manager()
             records = manager.select_ids([args["task_id"]])
@@ -239,6 +251,14 @@ class ToolRegistry:
                     output = _complete_task(manager, args["task_id"], expected=records[0])
                 else:
                     output = _run_task_tool(manager, name, args)
+            elif name in DESKTOP_READS:
+                # A registered read has no public arguments. Bind the exact
+                # consumed approval to this dispatch on the current thread.
+                self._desktop_dispatch.binding = (name, observation)
+                try:
+                    output = self._tools[name].func(**args)
+                finally:
+                    self._desktop_dispatch.binding = None
             elif name == "read_file":
                 from use_cases.file_analysis import read_document_text
                 output = read_document_text(args["path"], 16000, expected=observation)
@@ -296,6 +316,19 @@ class ToolRegistry:
             logger.exception("Tool failed")
             return ToolResult(False, error="The local tool failed.")
 
+    def _approved_desktop_binding(self, name):
+        binding = getattr(self._desktop_dispatch, "binding", None)
+        self._desktop_dispatch.binding = None
+        if binding is None or binding[0] != name:
+            raise PolicyError("The desktop read requires an exact approval.")
+        return binding[1]
+
+    def _observe_desktop(self):
+        return self.desktop.observe(self._approved_desktop_binding("observe_desktop"))
+
+    def _ocr_shared_crop(self):
+        return self.desktop.read_crop(self._approved_desktop_binding("ocr_shared_crop"))
+
     def _register_builtins(self) -> None:
         """Register all built-in tools."""
 
@@ -351,6 +384,22 @@ class ToolRegistry:
             description="Open a URL in the default browser",
             parameters={"url": {"type": "string", "description": "URL to open"}},
             func=_tool_search_web,
+        )
+        self.register(
+            name="observe_desktop",
+            group="windows",
+            description="Observe controls in the one window the user shared. "
+                        "Return exact window and control IDs, roles, bounds and states.",
+            parameters={},
+            func=self._observe_desktop,
+        )
+        self.register(
+            name="ocr_shared_crop",
+            group="windows",
+            description="Read text from the non-private image crop the user shared, "
+                        "with the approved offline CPU OCR runtime.",
+            parameters={},
+            func=self._ocr_shared_crop,
         )
         self.register(
             name="get_active_window",

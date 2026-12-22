@@ -23,7 +23,10 @@ Use the Python environment from the [quick start](../README.md#quick-start). In 
 | CPU Sherpa-ONNX and Piper packs | Unverified | Unverified | Unverified |
 | Acoustic echo cancellation | Native audio unverified | Native audio unverified | Native filter lifecycle passed. Acoustic effect unverified. |
 | ARM64 execution | Unverified | Unverified | Unverified |
-| Native permission checks | Unverified | Unverified | Unverified |
+| Native window observation and exact target revalidation | UI Automation source check. Native test pending. | Accessibility source check. Native test pending. | Real isolated AT-SPI and X11 checks passed |
+| Native permission checks | Unverified | Unverified | Real headless denial and protected-field denial passed. Wayland pending. |
+| CPU OCR of an explicit image crop | Native runtime and model unverified | Native runtime and model unverified | Real crop and trust-boundary checks. OCR execution unverified. |
+| Native scope picker | WPF and Tk source checks. Native tests pending. | Tk source check. Native test pending. | Tk source check. Native test pending. |
 | Tray or menu access | Native test pending | Source check passed. Native test pending. | Source check passed. Native test pending. |
 | Compact task control | WPF XML and source checks passed. Native test pending. | Tk source check passed. Native test pending. | Tk source and loopback checks passed. Native window test pending. |
 
@@ -31,7 +34,84 @@ The Linux integration tests use actual loopback services and copies of project f
 
 The host reported CPU test 3178897 with Needle 3 and Cactus 4.2.2. It used 47 live capabilities, two CPU threads, and a 768 MiB child limit. The model selected uptime for a request about recent CPU load. No actions ran. The context check blocked a follow-up. Current model comprehension remains unverified.
 
-The registry still disables exact-window observation, focus, screen capture, clipboard access, and automated window input. Native desktop tests must check permission denial and compositor limits.
+The registry offers native observation only after an authenticated manual grant. Focus, screen capture, clipboard access, and window input remain unavailable. Windows, macOS, and Wayland require native tests of permissions and placement.
+
+## Phase 08 native observation checks
+
+Use disposable project copies on authorized test computers. The native smoke test requires an isolated desktop. It sends no mouse or keyboard input. The Linux test starts a private X11 display and a new local D-Bus session.
+
+1. Install the optional native packages from local media.
+2. Use the Python environment from the quick start.
+3. Run the standard regression suite.
+4. Run the applicable native smoke test.
+
+```sh
+python -B -m unittest discover -s tests -v
+python -B tests/native_observation_smoke.py --linux
+```
+
+The Linux smoke test requires Xvfb, xauth, D-Bus, Zenity, and AT-SPI. It uses two allowed CPU cores and a 4 GiB address-space limit. Add `--expiry` to check the actual observation and window-list expiry limits.
+
+For Windows and macOS, use a disposable VM or an isolated test desktop. Open a copy of the project README in a native app. Identify the process ID of that app. Keep one distinct window open. Run the same script with its explicit native process ID.
+
+```sh
+python -B tests/native_observation_smoke.py --isolated-desktop --pid "$EMBER_TEST_PID"
+```
+
+On Windows, use PowerShell and `$env:EMBER_TEST_PID`. On macOS, grant Accessibility permission for the authorized local Python process. Deny permission first to verify the clear failure path. Grant permission and repeat the test. Add `--protected-pid` with the process ID of an empty native password dialog on the isolated desktop.
+
+Check the native scope controls in the WPF and Tk clients. Check the native permission prompt. Verify that duplicate window metadata prevents a grant. Verify that Stop remains available when the scope selector is open. Verify that the compact control shows no shared private content.
+
+On Wayland, run the native smoke test in an isolated permitted compositor session with a native app process ID. Verify window-relative bounds and unverified global placement. Keep all spatial effects unavailable when native clearance is unknown.
+
+The smoke test uses the actual authenticated service, live tool schemas, exact approval previews, and native accessibility objects. It records a fresh observation and revalidates its control identity. It verifies that a consumed observation and revoked approval cannot be used again.
+
+The additional Linux checks use real Zenity file chooser windows with copies of the project README. They check protected-field denial, overlap, the closed target, and Stop during a native request to a suspended disposable app. Native Windows, macOS, Wayland, and ARM64 results remain pending.
+
+### Phase 08 observed results
+
+The disposable Linux copies used Python 3.11.4, glibc 2.37, and an AMD EPYC 9655 x86-64 CPU. The kernel was `5.14.0-741.37.1.el9_9.0.1.x86_64`. Each test used two allowed CPU cores and a 4 GiB address-space limit. These are per-process limits. A minimum system RAM requirement remains unverified.
+
+The native tests used an isolated 1600 × 1000 pixel X11 display with 24-bit color. Installed package metadata reported PyGObject 3.44.1, AT-SPI 2.48.3, GTK 3.24.38, Xorg 21.1.8, and X11 1.8.6. The image decoder used Pillow 10.0.0.
+
+All 241 regression tests passed in each of three constrained runs, with zero skips. The runs used hash seeds 17, 31, and 83. The second run used America/Toronto. The other runs used UTC. The third run used reverse test order and a 1 ms thread interval.
+
+The total includes prior fixture regressions. Eight new tests exercise the actual worker process, authenticated scope controls, image crops, trust rejection, and headless denial. All 68 Python syntax checks, 7 XML checks, 80 WiX source paths, and 28 NSIS source patterns passed. Native installer builds remain unverified.
+
+| Final isolated Linux native measurement | Observation |
+| --- | --- |
+| List and grant | 449.27 ms |
+| Preview and approved observation | 98.36 ms |
+| Controls in the observed window | 9 |
+| Fresh control revalidation | 28.32 ms |
+| Helper resident memory | 26,916 KiB |
+| Helper peak resident memory | 26,916 KiB |
+| Helper idle interval | 1,000.06 ms |
+| Helper idle CPU | 0 ticks at 100 ticks/s |
+| Stop acknowledgement during blocked native request | 1.68 ms |
+| Model child processes | 0 |
+
+The actual X11 window stack returned clear placement for the isolated file chooser. A second native chooser caused the revalidation to return blocked placement. The service rejected a consumed observation, revoked preview, closed target, and protected password dialog. The direct typed read and the registered callable both required an exact approval. Discard preview and New conversation revoked the scope. Stop closed the helper while the disposable native app process was suspended.
+
+A separate native run waited for both real expiry limits. The observation expired after 60.11 seconds. The list helper exited 59.93 seconds after the list response. The list timer starts before that response.
+
+| Final model-free foreground service measurement | Observation |
+| --- | --- |
+| Startup to authenticated status | 285.82 ms |
+| Idle interval | 3.0 s |
+| Idle CPU | 0 ticks at 100 ticks/s |
+| Idle resident memory | 38,676 KiB |
+| Peak resident memory after denial checks | 39,632 KiB |
+| Copied source and resources before final record update | 1,438,571 bytes |
+| Local data and logs after shutdown | 12,869 bytes |
+| Available headless capabilities | 47 |
+| Child processes at measured points | 0 |
+| Service exit code | 0 |
+| Credential files after exit | 0 |
+
+The actual service rejected headless desktop observation and the crop request without an approved OCR release. The model state was stopped. The process maps contained none of the checked libraries (libcuda, libcudart, libvulkan, libnvidia, libonnxruntime, libllama, libcactus). The source size excludes Python, installed dependencies, and model data.
+
+The crop test used pixels from the actual project icon. It verified the crop bounds, flattened pixels, removed metadata, and rejected a changed source. No OCR model pack or native OCR release was present. OCR execution, optical accuracy, cropped vision, Windows, macOS, Wayland, ARM64, and native scope picker behavior remain unverified. No desktop input action or live model inference ran.
 
 ## Phase 07 cleanup evidence
 

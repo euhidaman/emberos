@@ -35,7 +35,8 @@ internal sealed class EmberChat
     Dictionary<string,object> taskState = new Dictionary<string,object>();
     string eventEpoch, finishedRequest, pendingControl, controlId;
     long eventSequence = -1, latestGeneration;
-    Window historyWindow;
+    Window historyWindow, scopeWindow;
+    bool scopePending;
     bool serviceBusy, serviceConnected, compactCollapsed, conversationPending, historyPending, previewPending;
     bool compactOnly;
     bool voiceMicrophoneOpen, voiceMuting;
@@ -131,6 +132,8 @@ internal sealed class EmberChat
         Find<Button>("PauseTask").Click += async (s,e) => await PauseTask();
         Find<Button>("OpenCompact").Click += (s,e) => OpenCompact();
         Find<Button>("OpenHistory").Click += async (s,e) => await ShowHistory();
+        Find<Button>("ShareWindow").Click += async (s,e) => await ShareWindow();
+        Find<Button>("RevokeScope").Click += async (s,e) => await RevokeScope();
         Find<Button>("ReviewPreview").Click += async (s,e) => await FetchPreview();
         Find<Button>("NewConversation").Click += async (s,e) => await NewConversation();
         window.PreviewKeyDown += EscapeKey;
@@ -335,6 +338,9 @@ internal sealed class EmberChat
         pause.IsEnabled = occupied && serviceConnected && pendingControl == null &&
             (Flag(view,"can_pause") || (canResume && dialogueId == null && !voiceCapture));
         Find<Button>("NewConversation").IsEnabled = serviceConnected && !occupied && !voiceCapture && !conversationPending;
+        Find<Button>("ShareWindow").IsEnabled = serviceConnected && !occupied && !voiceCapture &&
+            !conversationPending && !scopePending;
+        Find<Button>("RevokeScope").IsEnabled = serviceConnected;
         Find<Button>("ReviewPreview").IsEnabled = serviceConnected && !occupied && !voiceCapture
             && !previewPending && approvalId == null && Flag(taskState,"has_preview");
         foreach (string name in new[]{"Memory","Organize","Undo"})
@@ -975,6 +981,124 @@ internal sealed class EmberChat
                 UpdateDialogueControls();
                 RenderCompact();
             }
+        }
+    }
+
+    async Task<Dictionary<string,object>> ScopeRequest(Dictionary<string,object> payload) {
+        try {
+            using (var timeout = new CancellationTokenSource(20000))
+            using (var body = new StringContent(json.Serialize(payload),Encoding.UTF8,"application/json"))
+            using (var response = await client.PostAsync("desktop-scope",body,timeout.Token)) {
+                var data = json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
+                if (!response.IsSuccessStatusCode) {
+                    Find<TextBlock>("Hint").Text = Convert.ToString(Field(data,"error") ?? "Desktop scope unavailable.");
+                    return null;
+                }
+                return data;
+            }
+        } catch (Exception) {
+            Find<TextBlock>("Hint").Text = "Desktop scope unavailable.";
+            return null;
+        }
+    }
+
+    async Task RevokeScope() {
+        var data = await ScopeRequest(new Dictionary<string,object>{{"action","revoke"}});
+        if (data != null && Object.Equals(Field(data,"status"),"revoked")) {
+            if (scopeWindow != null) scopeWindow.Close();
+            Find<TextBlock>("Hint").Text = "Desktop scope revoked.";
+        }
+    }
+
+    async Task ShareWindow() {
+        if (scopePending || busy || serviceBusy || voiceCapture || conversationPending) return;
+        scopePending = true;
+        UpdateDialogueControls();
+        long revision = queryRevision;
+        try {
+            var data = await ScopeRequest(new Dictionary<string,object>{{"action","list"}});
+            if (data == null || revision != queryRevision || eventsClosed.IsCancellationRequested) return;
+            var scope = Map(data,"scope");
+            if (scope == null) return;
+            if (scopeWindow != null) scopeWindow.Close();
+            ExpandTask();
+            var picker = scopeWindow = new Window { Title="EmberOS share window", Width=650, Height=430,
+                Owner=window, WindowStartupLocation=WindowStartupLocation.CenterOwner,
+                Background=BrushFor("Ink"), Foreground=BrushFor("Text") };
+            var layout = new DockPanel { Margin=new Thickness(16) };
+            var note = new TextBlock { Text="Select a non-private window. Bounds use " + scope["coordinate_space"] + " coordinates.",
+                TextWrapping=TextWrapping.Wrap, Margin=new Thickness(0,0,0,12) };
+            DockPanel.SetDock(note,Dock.Top);
+            layout.Children.Add(note);
+            var bottom = new StackPanel();
+            DockPanel.SetDock(bottom,Dock.Bottom);
+            layout.Children.Add(bottom);
+            var choices = new ListBox { Background=BrushFor("Control"),
+                Foreground=BrushFor("Text") };
+            System.Windows.Automation.AutomationProperties.SetName(choices,"Available window identities");
+            var rows = new List<Dictionary<string,object>>();
+            foreach (var item in (System.Collections.IEnumerable)scope["windows"]) {
+                var row = (Dictionary<string,object>)item;
+                var process = Map(row,"process");
+                var bounds = ((System.Collections.IEnumerable)row["bounds"]).Cast<object>().Select(v=>Convert.ToString(v));
+                rows.Add(row);
+                choices.Items.Add(Convert.ToString(process["application"]) + " · PID " + process["pid"]
+                    + " · " + row["role"] + " · " + String.Join(", ",bounds)
+                    + (Flag(row,"ambiguous") ? " · ambiguous" : ""));
+            }
+            var confirm = new CheckBox { Content="I confirm this window contains no private data.",
+                Foreground=BrushFor("Text"), Margin=new Thickness(0,12,0,8) };
+            bottom.Children.Add(confirm);
+            var status = new TextBlock { Text=rows.Count == 0 ? "No accessible windows. Check native permissions."
+                : "The window list expires after 60 seconds.", TextWrapping=TextWrapping.Wrap };
+            bottom.Children.Add(status);
+            var buttons = new WrapPanel { Margin=new Thickness(0,10,0,0) };
+            bottom.Children.Add(buttons);
+            var share = new Button { Content="Share selected window" };
+            share.Click += async (s,e) => {
+                if (scopePending || busy || serviceBusy || voiceCapture || conversationPending) {
+                    status.Text="Wait for the active task.";
+                    return;
+                }
+                if (confirm.IsChecked != true || choices.SelectedIndex < 0 ||
+                        Flag(rows[choices.SelectedIndex],"ambiguous")) {
+                    status.Text="Select one distinct window and confirm its privacy.";
+                    return;
+                }
+                scopePending=true;
+                share.IsEnabled=false;
+                UpdateDialogueControls();
+                try {
+                    var granted=await ScopeRequest(new Dictionary<string,object>{{"action","grant"},
+                        {"window_id",rows[choices.SelectedIndex]["window_id"]},{"non_private",true}});
+                    if (granted != null && Map(granted,"scope") != null) {
+                        Find<TextBlock>("Hint").Text="Window shared for up to 5 minutes.";
+                        if (scopeWindow == picker) picker.Close();
+                    } else status.Text="Refresh the window list and check native permissions.";
+                } finally {
+                    scopePending=false;
+                    share.IsEnabled=true;
+                    UpdateDialogueControls();
+                }
+            };
+            var revoke = new Button { Content="Revoke scope" };
+            revoke.Click += async (s,e) => await RevokeScope();
+            var close = new Button { Content="Close" };
+            close.Click += (s,e) => picker.Close();
+            buttons.Children.Add(share);
+            buttons.Children.Add(revoke);
+            buttons.Children.Add(close);
+            layout.Children.Add(choices);
+            picker.Content=layout;
+            picker.Closed += (s,e) => { if (scopeWindow == picker) scopeWindow=null; };
+            picker.PreviewKeyDown += EscapeKey;
+            picker.Show();
+            choices.Focus();
+        } catch (Exception) {
+            Find<TextBlock>("Hint").Text="The window list is unavailable.";
+        } finally {
+            scopePending=false;
+            UpdateDialogueControls();
         }
     }
 

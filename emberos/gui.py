@@ -128,6 +128,9 @@ class EmberGUI:
         self.history_results = queue.SimpleQueue()
         self.history_pending = False
         self.history_window = None
+        self.scope_results = queue.SimpleQueue()
+        self.scope_pending = False
+        self.scope_window = None
         self.preview_results = queue.SimpleQueue()
         self.preview_pending = False
         self.conversation_results = queue.SimpleQueue()
@@ -242,6 +245,8 @@ class EmberGUI:
         actions.add_command(label="Task control (F6)", command=self._open_compact)
         actions.add_command(label="Stop (double Escape)", command=self._on_interrupt)
         actions.add_command(label="Mute", command=lambda: self._voice_command("mute"))
+        actions.add_command(label="Share window…", command=self._share_window)
+        actions.add_command(label="Revoke desktop scope", command=self._revoke_scope)
         actions.add_command(label="History", command=self._show_history)
         actions.add_command(label="New conversation", command=self._new_conversation)
         actions.add_command(label="Exit", command=self._on_close)
@@ -803,6 +808,7 @@ class EmberGUI:
         self._poll_dialogue()
         self._poll_status_results()
         self._poll_history()
+        self._poll_scope()
         self._poll_preview()
         self._poll_conversation()
         interval = 30 if self.active_request or self.service_task_busy or self.voice_mode != "idle" else 150
@@ -1420,6 +1426,98 @@ class EmberGUI:
                                           or self.approval_id or self.task_state.get("has_preview")):
             self.compact_collapsed = False
             self._render_compact()
+
+    def _scope_request(self, payload):
+        action = payload["action"]
+        if action != "revoke":
+            if (self.scope_pending or self.active_request or self.service_task_busy
+                    or self.conversation_pending or self.voice_mode in ("capture", "muting")):
+                self._append_chat("Wait for the active task before you share a window.", "system")
+                return
+            self.scope_pending = True
+        revision = self.query_revision
+
+        def request():
+            try:
+                response = api_post(self.api_base + "/desktop-scope", json=payload, timeout=20)
+                data = response.json()
+                self.scope_results.put((action, revision, response.status_code, data))
+            except (OSError, ValueError, requests.RequestException):
+                self.scope_results.put((action, revision, 503, {"error": "Desktop scope unavailable."}))
+        threading.Thread(target=request, daemon=True).start()
+
+    def _share_window(self):
+        self._scope_request({"action": "list"})
+
+    def _revoke_scope(self):
+        self._scope_request({"action": "revoke"})
+
+    def _poll_scope(self):
+        try:
+            action, revision, code, data = self.scope_results.get_nowait()
+        except queue.Empty:
+            return
+        if action != "revoke":
+            self.scope_pending = False
+        if code != 200 or "error" in data:
+            self._append_chat(data.get("error", "The desktop scope changed."), "system")
+            return
+        if action == "revoke" or action == "grant":
+            if self.scope_window is not None and self.scope_window.winfo_exists():
+                self.scope_window.destroy()
+            self.scope_window = None
+            message = "Desktop scope revoked." if action == "revoke" else "Window shared for up to 5 minutes."
+            self._append_chat(message, "system")
+            return
+        if action != "list" or revision != self.query_revision or "scope" not in data:
+            return
+        rows = data["scope"]["windows"]
+        if self.scope_window is not None and self.scope_window.winfo_exists():
+            self.scope_window.destroy()
+        self._expand_task()
+        window = self.scope_window = tk.Toplevel(self.root)
+        window.title("EmberOS share window")
+        window.geometry("620x390")
+        window.configure(bg=self.theme["bg"])
+        window.bind("<Escape>", self._on_escape)
+        window.bind("<KeyRelease-Escape>", self._release_escape)
+        space = data["scope"]["coordinate_space"]
+        tk.Label(window, text=f"Select a non-private window. Bounds use {space} coordinates.",
+                 wraplength=570, bg=self.theme["bg"], fg=self.theme["text"]).pack(padx=12, pady=10)
+        choices = tk.Listbox(window, exportselection=False, bg=self.theme["bg2"], fg=self.theme["text"],
+                             selectbackground=self.theme["accent"], selectforeground="#0b1933")
+        choices.pack(fill=tk.BOTH, expand=True, padx=12)
+        for row in rows:
+            process = row["process"]
+            bounds = ", ".join(str(value) for value in row["bounds"])
+            suffix = " • ambiguous" if row["ambiguous"] else ""
+            choices.insert(tk.END, f'{process["application"]} · PID {process["pid"]} · {row["role"]} · {bounds}{suffix}')
+        if not rows:
+            tk.Label(window, text="No accessible windows. Check native permissions.",
+                     bg=self.theme["bg"], fg=self.theme["text"]).pack(pady=4)
+        confirmed = tk.BooleanVar(window, False)
+        tk.Checkbutton(window, text="I confirm this window contains no private data.",
+                       variable=confirmed, bg=self.theme["bg"], fg=self.theme["text"],
+                       selectcolor=self.theme["bg2"], activebackground=self.theme["bg2"]).pack(pady=8)
+
+        def grant():
+            selected = choices.curselection()
+            if not confirmed.get() or len(selected) != 1 or rows[selected[0]]["ambiguous"]:
+                status.configure(text="Select one distinct window and confirm its privacy.")
+                return
+            self._scope_request({"action": "grant", "window_id": rows[selected[0]]["window_id"],
+                                 "non_private": True})
+
+        status = tk.Label(window, text="The window list expires after 60 seconds.",
+                          bg=self.theme["bg"], fg=self.theme["text"])
+        status.pack(padx=12, pady=3)
+        buttons = tk.Frame(window, bg=self.theme["bg"])
+        buttons.pack(pady=8)
+        for label, callback in (("Share selected window", grant), ("Revoke scope", self._revoke_scope),
+                                ("Close", window.destroy)):
+            tk.Button(buttons, text=label, command=callback, bg=self.theme["btn_bg"],
+                      fg=self.theme["btn_text"], activebackground=self.theme["accent"]).pack(side=tk.LEFT, padx=4)
+        choices.focus_set()
 
     def _show_history(self):
         if self.history_pending:

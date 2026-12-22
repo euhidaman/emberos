@@ -125,6 +125,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self._handle_query()
         elif self.path == "/operations":
             self._handle_operations()
+        elif self.path == "/desktop-scope":
+            self._handle_desktop_scope()
         elif self.path == "/dialogue":
             self._handle_dialogue()
         elif self.path == "/revision":
@@ -386,6 +388,44 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         self.server.approval_id = None
         self.agent.pending_confirmation = None
 
+
+    def _handle_desktop_scope(self):
+        """Only authenticated program controls can grant a desktop scope."""
+        from emberos.policy import PolicyError
+        from emberos.model_catalog import ModelError
+        data = self._read_request()
+        if data is None:
+            return
+        action = data.get("action")
+        if action == "revoke" and set(data) == {"action"}:
+            self.server.revoke_desktop_scope()
+            self._send_json(200, {"status": "revoked"})
+            return
+        if not (action == "list" and set(data) == {"action"}
+                or action == "grant" and set(data) == {"action", "window_id", "non_private"}
+                and data.get("non_private") is True and isinstance(data["window_id"], str)
+                or action == "crop" and set(data) == {"action", "path", "bounds", "non_private"}
+                and data.get("non_private") is True and isinstance(data["path"], str)):
+            self._send_json(400, {"error": "Invalid desktop scope control."})
+            return
+
+        def scope():
+            self._invalidate_preview()
+            try:
+                desktop = self.agent.tools.desktop
+                if action == "list":
+                    result = desktop.list_windows()
+                elif action == "grant":
+                    result = desktop.grant(data["window_id"])
+                else:
+                    result = desktop.share_crop(data["path"], data["bounds"])
+                return 200, {"scope": result}
+            except (PolicyError, ModelError) as exc:
+                return 409, {"error": str(exc)}
+            except (OSError, RuntimeError):
+                return 409, {"error": "The desktop scope failed. Check native permissions or refresh the window list."}
+
+        self._exclusive(scope)
 
     def _handle_operations(self):
         data = self._read_request()
