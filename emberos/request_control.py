@@ -14,6 +14,7 @@ class Job:
         self.generation = generation
         self.interruptible = interruptible
         self.cancelled = threading.Event()
+        self.finished = threading.Event()
         self.condition = threading.Condition()
         self.state = "running"
         self.voice_id = None
@@ -28,6 +29,10 @@ class Job:
         self.changed = changed
         self.progress = None
         self.action_title = "Local request"
+        self.background_suggestion = None
+        self.suggestion_guard = None
+        self.suggestion_result = None
+        self.suggestion_error = None
 
     def begin_progress(self, unit, total):
         with self.condition:
@@ -149,6 +154,8 @@ class AgentServer(ThreadingHTTPServer):
         self._event_sequence = 0
         self._event_epoch = uuid4().hex
         self._event_slots = threading.BoundedSemaphore(4)
+        from emberos.suggestions import SuggestionScheduler
+        self.suggestions = SuggestionScheduler(self)
         if address[0] not in ("127.0.0.1", "localhost"):
             raise ValueError("The local API requires the IPv4 loopback address.")
         self.access = None
@@ -187,6 +194,7 @@ class AgentServer(ThreadingHTTPServer):
             if self._closing:
                 return None
             job = self._active
+            self.suggestions.invalidate(ident)
             if ident not in self._used_ids or self._used_ids[ident] == "canceled":
                 # start_job checks this same identity table and lock before effects.
                 self._used_ids[ident] = "canceled"
@@ -226,10 +234,12 @@ class AgentServer(ThreadingHTTPServer):
             return result
 
     def new_conversation(self, generation):
+        self._yield_background(expected_generation=generation)
         with self._state:
             if (self._closing or self._active is not None or self._dialogue is not None
                     or generation != self._generation):
                 return None
+            self.suggestions.invalidate()
             self.agent.new_conversation()
             self.approval_id = None
             self._revision = None
@@ -257,6 +267,8 @@ class AgentServer(ThreadingHTTPServer):
         super().server_bind()
 
     def server_close(self):
+        self.stop_for_shutdown()
+        self.suggestions.close()
         if self.access is not None:
             self.access.close()
             self.access = None
@@ -267,15 +279,32 @@ class AgentServer(ThreadingHTTPServer):
         conn.settimeout(15)
         return conn, addr
 
-    def start_job(self, ident=None, *, interruptible=True, expected_generation=None, preview=None,
-                  revision=None, require_no_preview=False):
+    def _yield_background(self, ident=None, expected_generation=None):
+        # Foreground controls have priority. Wait outside the state lock so
+        # Stop, status, and the model's cleanup can proceed independently.
         with self._state:
-            ident = ident or uuid4().hex
-            if (self._closing or self._active is not None or self._dialogue is not None
-                    or ident in self._used_ids
-                    or require_no_preview and self.agent.pending_confirmation is not None):
+            job = self._active
+            if (self._closing or ident in self._used_ids
+                    or expected_generation is not None and expected_generation != self._generation
+                    or job is None or job.background_suggestion is None):
+                return
+            self.suggestions.invalidate(job.background_suggestion)
+            if job.control("interrupt"):
+                self.agent.interrupt_flag = True
+        job.finished.wait(5)
+
+    def start_job(self, ident=None, *, interruptible=True, expected_generation=None, preview=None,
+                  revision=None, require_no_preview=False, background_suggestion=None,
+                  accept_suggestion=None):
+        ident = ident or uuid4().hex
+        if background_suggestion is None and accept_suggestion is None and preview is None and revision is None:
+            self._yield_background(ident, expected_generation)
+        with self._state:
+            if (self._closing or ident in self._used_ids
+                    or expected_generation is not None and expected_generation != self._generation):
                 return None
-            if expected_generation is not None and expected_generation != self._generation:
+            if (self._active is not None or self._dialogue is not None
+                    or require_no_preview and self.agent.pending_confirmation is not None):
                 return None
             if preview is not None:
                 pending = self.agent.pending_confirmation
@@ -294,10 +323,19 @@ class AgentServer(ThreadingHTTPServer):
                         or time.monotonic() >= record["expires"]):
                     return None
                 draft = record["draft"]
+            if background_suggestion is not None:
+                if not self.suggestions.matches(background_suggestion):
+                    return None
+            elif accept_suggestion is not None:
+                if not self.suggestions.matches(accept_suggestion, ready=True):
+                    return None
+            else:
+                self.suggestions.invalidate()
             self._revision = None
             self._generation += 1
             self._used_ids[ident] = "job"
             job = Job(ident, self._generation, interruptible, self.task_changed)
+            job.background_suggestion = background_suggestion
             job.revision = draft
             self._active = job
             self.agent.interrupt_flag = False
@@ -353,7 +391,12 @@ class AgentServer(ThreadingHTTPServer):
                                    "action_title": job.action_title}
                 data["progress"] = self._last_task["progress"]
                 data["action_title"] = job.action_title
+                if job.background_suggestion is not None:
+                    self.suggestions.settle(job)
+                elif job.state != "completed":
+                    self.suggestions.invalidate()
                 self._active = None
+                job.finished.set()
                 self.task_changed()
                 return code, data
 
@@ -429,6 +472,8 @@ class AgentServer(ThreadingHTTPServer):
                 self._revision = None
             if action in ("interrupt", "pause", "voice_pause"):
                 self.agent.tools.desktop.invalidate()
+                if job.background_suggestion is not None:
+                    self.suggestions.invalidate(job.background_suggestion)
             self.agent.interrupt_flag = job.cancelled.is_set()
             return {"pause_generation": job.pause_generation, "voice_id": job.voice_id}
 
@@ -451,6 +496,7 @@ class AgentServer(ThreadingHTTPServer):
     def stop_for_shutdown(self):
         with self._state:
             self._closing = True
+            self.suggestions.invalidate()
             self.task_changed()
             job = self._active
             if job is not None and job.control("interrupt"):

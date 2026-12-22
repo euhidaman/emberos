@@ -50,16 +50,24 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
         return self.server.agent
 
     def _exclusive(self, handler, ident=None, *, interruptible=True,
-                   expected_generation=None, preview=None, revision=None, require_no_preview=False):
+                   expected_generation=None, preview=None, revision=None, require_no_preview=False,
+                   accept_suggestion=None, preserve_note_review=False):
         job = self.server.start_job(ident, interruptible=interruptible,
                                     expected_generation=expected_generation, preview=preview,
-                                    revision=revision, require_no_preview=require_no_preview)
+                                    revision=revision, require_no_preview=require_no_preview,
+                                    accept_suggestion=accept_suggestion)
         if job is None:
-            message = ("Finish or cancel the active task or review before memory inspection."
-                       if require_no_preview else "A task or dialogue is active, or the review or task identity expired.")
+            if accept_suggestion is not None:
+                message = "The suggestion expired or another task is active. Review the suggestion again."
+            elif require_no_preview:
+                message = "Finish or cancel the active task or review before this control."
+            else:
+                message = "A task or dialogue is active, or the review or task identity expired."
             self._send_json(409, {"error": message})
             return
         try:
+            if not preserve_note_review and self.agent is not None:
+                self.agent.notes_mgr.cancel_update()
             code, data = handler()
         except Exception:
             logger.error("The local task failed.")
@@ -133,6 +141,8 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             self._handle_desktop_scope()
         elif self.path == "/memory":
             self._handle_memory()
+        elif self.path == "/suggestions":
+            self._handle_suggestions()
         elif self.path == "/dialogue":
             self._handle_dialogue()
         elif self.path == "/revision":
@@ -395,6 +405,9 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
             or action == "note-apply" and fields == {"action", "update_id", "confirmed"}
             and isinstance(data["update_id"], str) and len(data["update_id"]) == 32 and data["confirmed"] is True
             or action == "note-cancel" and fields == {"action"}
+            or action == "note-recovery" and fields == {"action"}
+            or action == "note-restore" and fields == {"action", "recovery_id", "confirmed"}
+            and isinstance(data["recovery_id"], str) and len(data["recovery_id"]) == 32 and data["confirmed"] is True
         )
         if not valid:
             self._send_json(400, {"error": "Invalid memory control."})
@@ -420,7 +433,15 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                     result = agent.notes_mgr.prepare_update(data["note_id"], data["title"],
                                                            data["content"], data["tags"])
                 elif action == "note-apply":
-                    result = {"record": agent.notes_mgr.apply_update(data["update_id"])}
+                    result = {"record": agent.notes_mgr.apply_update(
+                        data["update_id"], cancelled=lambda: agent._model_cancelled() or agent._model_paused())}
+                    self.server.reset_memory_context(agent.job_token)
+                    result["cleanup_pending"] = agent.notes_mgr.status()["cleanup_pending"]
+                elif action == "note-recovery":
+                    result = agent.notes_mgr.preview_recovery()
+                elif action == "note-restore":
+                    result = {"record": agent.notes_mgr.restore_update(
+                        data["recovery_id"], cancelled=lambda: agent._model_cancelled() or agent._model_paused())}
                     self.server.reset_memory_context(agent.job_token)
                     result["cleanup_pending"] = agent.notes_mgr.status()["cleanup_pending"]
                 elif action == "note-cancel":
@@ -461,8 +482,60 @@ class AgentAPIHandler(BaseHTTPRequestHandler):
                              "removed": removed}
 
         # These bounded, explicit maintenance controls reserve the idle service.
-        self._exclusive(control, interruptible=False,
-                        require_no_preview=action in ("status", "search", "inspect", "note-preview", "note-cancel"))
+        self._exclusive(control, interruptible=action in ("note-apply", "note-restore"),
+                        require_no_preview=action in ("status", "search", "inspect", "note-preview",
+                                                      "note-cancel", "note-recovery", "note-restore", "note-apply"),
+                        preserve_note_review=action in ("status", "search", "inspect", "note-apply", "note-restore"))
+
+    def _handle_suggestions(self):
+        from emberos.model_packs import ModelError
+
+        data = self._read_request()
+        if data is None:
+            return
+        action = data.get("action")
+        fields = set(data)
+        ident = data.get("suggestion_id")
+        valid_id = (isinstance(ident, str) and len(ident) == 32
+                    and all(char in "0123456789abcdef" for char in ident))
+        if action == "status" and fields == {"action"}:
+            self._send_json(200, {"suggestion": self.server.suggestions.status()})
+            return
+        if action == "cancel" and fields == {"action", "suggestion_id"} and valid_id:
+            if self.server.suggestions.invalidate(ident):
+                self.server.cancel_submission(ident)
+                self._send_json(200, {"suggestion": {"state": "canceled"}})
+            else:
+                self._send_json(409, {"error": "The suggestion expired or was canceled."})
+            return
+        schedule = (action == "schedule" and fields == {"action", "source", "record_id", "request", "confirmed"}
+                    and data["source"] in ("notes", "conversations")
+                    and type(data["record_id"]) is int and 0 < data["record_id"] <= 2**63-1
+                    and isinstance(data["request"], str) and len(data["request"]) <= 4096
+                    and data["confirmed"] is True)
+        accept = (action == "accept" and fields == {"action", "suggestion_id", "confirmed"}
+                  and valid_id and data["confirmed"] is True)
+        if not (schedule or accept):
+            self._send_json(400, {"error": "Invalid suggestion control."})
+            return
+
+        def control():
+            job = self.agent.job_token
+            try:
+                if schedule:
+                    result = self.server.suggestions.schedule(data["source"], data["record_id"],
+                                                               data["request"], job.generation)
+                else:
+                    result = self.server.suggestions.accept(ident, job)
+                return 200, {"suggestion": result}
+            except ModelError as exc:
+                return 503, {"error": str(exc)}
+            except ValueError as exc:
+                return 409, {"error": str(exc)}
+            except (OSError, sqlite3.Error):
+                return 409, {"error": "The suggestion could not complete. Check local source and task status."}
+
+        self._exclusive(control, require_no_preview=True, accept_suggestion=ident if accept else None)
 
     def _handle_revision(self):
         data = self._read_request()

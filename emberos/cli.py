@@ -368,15 +368,17 @@ def memory_cmd():
 MEMORY_SOURCE = click.Choice(["conversations", "notes"])
 
 
-def _memory_request(action, **fields):
+def _memory_request(action, *, endpoint="memory", **fields):
     try:
-        response = api_post(f"{api_base()}/memory", json={"action": action, **fields}, timeout=60)
+        response = api_post(f"{api_base()}/{endpoint}", json={"action": action, **fields}, timeout=60)
         data = response.json()
-        if response.status_code != 200:
-            raise click.ClickException(_display(data.get("error", "Memory control failed.")))
-        return data["memory"]
+        key = "suggestion" if endpoint == "suggestions" else "memory"
+        if response.status_code != 200 or key not in data:
+            message = data.get("error", data.get("response", "Local record control failed."))
+            raise click.ClickException(_display(message))
+        return data[key]
     except (requests.RequestException, ValueError, KeyError) as exc:
-        raise click.ClickException("The local memory control is unavailable.") from exc
+        raise click.ClickException("The local record control is unavailable.") from exc
 
 
 def _memory_show(action, **fields):
@@ -490,6 +492,63 @@ def memory_note_apply(update_id, yes):
 def memory_note_cancel():
     """Discard the temporary note review."""
     _memory_show("note-cancel")
+
+
+@memory_cmd.command("note-recovery")
+def memory_note_recovery():
+    """Review the latest recoverable note replacement."""
+    _memory_show("note-recovery")
+
+
+@memory_cmd.command("note-restore")
+@click.argument("recovery_id")
+@click.option("--yes", is_flag=True, help="Confirm the exact note recovery review.")
+def memory_note_restore(recovery_id, yes):
+    """Restore the reviewed previous note once."""
+    if not yes:
+        raise click.UsageError("Confirm the note recovery with --yes.")
+    _memory_show("note-restore", recovery_id=recovery_id, confirmed=True)
+
+
+@cli.group("suggestions")
+def suggestions_cmd():
+    """Control one optional idle suggestion."""
+
+
+@suggestions_cmd.command("schedule")
+@click.argument("record_id", type=click.IntRange(1))
+@click.option("--source", type=MEMORY_SOURCE, default="notes", show_default=True)
+@click.option("--request", default="", help="Optional local request for the selected record.")
+@click.option("--yes", is_flag=True, help="Allow one local proposal from this record.")
+def suggestion_schedule(record_id, source, request, yes):
+    """Schedule one proposal for a saved record."""
+    if not yes:
+        raise click.UsageError("Confirm the selected record with --yes.")
+    _memory_show("schedule", endpoint="suggestions", source=source, record_id=record_id,
+                 request=request, confirmed=True)
+
+
+@suggestions_cmd.command("status")
+def suggestion_status():
+    """Review the current suggestion and its exact steps."""
+    _memory_show("status", endpoint="suggestions")
+
+
+@suggestions_cmd.command("accept")
+@click.argument("suggestion_id")
+@click.option("--yes", is_flag=True, help="Confirm the exact reviewed suggestion.")
+def suggestion_accept(suggestion_id, yes):
+    """Accept a current suggestion once."""
+    if not yes:
+        raise click.UsageError("Confirm the suggestion with --yes.")
+    _memory_show("accept", endpoint="suggestions", suggestion_id=suggestion_id, confirmed=True)
+
+
+@suggestions_cmd.command("cancel")
+@click.argument("suggestion_id")
+def suggestion_cancel(suggestion_id):
+    """Cancel the selected suggestion."""
+    _memory_show("cancel", endpoint="suggestions", suggestion_id=suggestion_id)
 
 
 @cli.command("snapshots")

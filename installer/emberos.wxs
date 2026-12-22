@@ -77,6 +77,8 @@
         <File Id="File_emberos_39" Source="$(var.ProjectRoot)\emberos\observation_worker.py" />
         <File Id="File_emberos_40" Source="$(var.ProjectRoot)\emberos\perception_ocr.py" />
         <File Id="File_emberos_41" Source="$(var.ProjectRoot)\emberos\native_input.py" />
+        <File Id="File_emberos_42" Source="$(var.ProjectRoot)\emberos\suggestion_idle.py" />
+        <File Id="File_emberos_43" Source="$(var.ProjectRoot)\emberos\suggestions.py" />
         <RegistryValue Root="HKCU" Key="Software\EmberOS\Components" Name="emberos" Type="integer" Value="1" KeyPath="yes" />
         <RemoveFolder Id="Remove_emberos" On="uninstall" />
       </Component>

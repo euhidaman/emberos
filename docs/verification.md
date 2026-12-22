@@ -18,6 +18,7 @@ Use the Python environment from the [quick start](../README.md#quick-start). In 
 | Shared task control and preview cancellation | Native test pending | Native test pending | Real loopback checks passed |
 | File recovery | Native test pending | Native test pending | Real file effects, process exits, and exact job recovery passed |
 | Memory consent, FTS5, retention, export, and removal | Shared source checks. Native SQLite and CLI tests pending. | Shared source checks. Native SQLite and CLI tests pending. | Real SQLite and authenticated API and CLI checks passed. |
+| Idle suggestion schedule, source review, and note recovery | Shared source and XML checks. Native model and idle checks pending. | Shared source checks. Native model and idle checks pending. | Real SQLite recovery, model-free controls, and private X11 idle limit checks passed. Model execution pending. |
 | Local memory panel | WPF source check. Native test pending. | Tk source check. Native test pending. | Tk source check. Native test pending. |
 | Voice process and absent packs | Native test pending | Native test pending | Actual Python process and CLI checks passed |
 | Desktop voice controls | XAML resource check passed. WPF runtime unverified. | Tk runtime unverified | Tk runtime unverified |
@@ -40,6 +41,94 @@ The Linux integration tests use actual loopback services and copies of project f
 The host reported CPU test 3178897 with Needle 3 and Cactus 4.2.2. It used 47 live capabilities, two CPU threads, and a 768 MiB child limit. The model selected uptime for a request about recent CPU load. No actions ran. The context check blocked a follow-up. Current model comprehension remains unverified.
 
 The registry offers native observation only after an authenticated manual grant. Native execution currently supports enabled two-state checkboxes. The service requires clear placement and an exact approval for each action. Focus, screen capture, clipboard access, and general input injection remain unavailable. Windows, macOS, and Wayland require native tests of permissions and placement.
+
+## Phase 11 suggestions and note recovery
+
+Use a disposable service profile and copies of actual project documents. Run the shared checks on Windows, macOS, and Linux.
+
+```sh
+python -B -m unittest discover -s tests -p test_memory.py -v
+python -B -m unittest discover -s tests -p test_suggestions.py -v
+python -B -m unittest discover -s tests -v
+```
+
+Repeat these steps on an authorized native desktop with a verified local text pack.
+
+1. Enable consent for notes and conversations.
+2. Save a project document as a note through an approved typed operation.
+3. Schedule one suggestion for the note.
+4. Check that the schedule remains idle while the user interacts with the desktop.
+5. Check the schedule on battery power and under CPU or memory pressure.
+6. Restore permitted idle and resource conditions.
+7. Check the source reference, consent version, expiration, and proposed steps.
+8. Change the selected note from a separate local database connection.
+9. Check that the service rejects the obsolete suggestion.
+10. Schedule another proposal and select Cancel suggestion.
+11. Check that the service rejects an acceptance for the canceled ID.
+12. Schedule a proposal and select Stop during inference.
+13. Check that the model releases its child process.
+14. Schedule a new proposal.
+15. Review a valid note replacement and explicitly accept it.
+16. Check the saved note and reject a duplicate acceptance.
+17. Review note recovery and restart the service.
+18. Check that the old recovery ID expires.
+19. Review and restore the prior note.
+20. Compare its text, tags, and original date.
+21. Schedule a proposal from a saved conversation.
+22. Request a message draft through ordinary language.
+23. Check that no message was sent.
+24. Revoke consent and check that the draft, review, and recovery copies disappear.
+25. Repeat the permission denial, Stop, and restart checks in Tk and WPF.
+
+Use the native idle adapter on each desktop. Check macOS Input Monitoring denial and Wayland session hint availability. On Linux, run the isolated X11 check with locally installed Xvfb and xauth.
+
+```sh
+python -B tests/native_suggestion_smoke.py
+```
+
+This check starts a private authenticated display and waits for the 60-second idle limit.
+ Measure actual CPU, resident memory, idle time, and model state. Record model and scheduler results separately from the model-free tests.
+
+### Phase 11 observed results
+
+The model-free service test used Python 3.11.4, SQLite 3.42.0, and glibc 2.37. The Linux kernel was `5.14.0-741.37.1.el9_9.0.1.x86_64`. The CPU was an AMD EPYC 9655 x86-64. Linux reported `MemTotal` of 791,944,772 kB.
+
+The service used CPU cores 0 and 1 and a 4,294,967,296-byte address-space limit. The test used hash seed 17 and UTC. The memory limit applies per process. A native 4 GiB computer remains unverified.
+
+The service saved the text from `CONTRIBUTING.md` in a note. It received a schedule request for that note and reported missing inference. The user-approved replacement used `README.md`. The test restored the original note and compared the complete record. The test then removed the notes source.
+
+| Actual measurement | Result |
+| --- | ---: |
+| Startup to authenticated status | 378.52 ms |
+| Initial resident memory | 39,520 KiB |
+| Idle interval | 1,000.11 ms |
+| Idle CPU | 0 ticks at 100 ticks/s |
+| Idle service threads | 1 |
+| Approved note save | 6.90 ms |
+| Suggestion status | 0.96 ms |
+| Absent-model schedule denial | 2.18 ms |
+| Note replacement review | 1.48 ms |
+| Approved note replacement | 4.23 ms |
+| Note recovery review | 1.87 ms |
+| Approved note restoration | 4.24 ms |
+| Complete note removal | 2.84 ms |
+| Peak resident memory | 40,576 KiB |
+| Project copy before final evidence update | 1,755,086 bytes |
+| Added data and log bytes | 94,288 bytes |
+| Idle and final model state | Stopped |
+| Model child processes | 0 |
+| Credential files after exit | 0 |
+| Service exit code | 0 |
+
+A separate run traced the same service operations with `strace -f -e trace=network -s 0`. The trace recorded two loopback binds, one IPv4 and one IPv6. It recorded zero connect calls, zero sends to explicit destination addresses, and zero non-loopback IP attempts. The service exited with code 0.
+
+The focused suites passed 28 memory tests, 2 idle policy tests, and 6 guide tests. The full suite passed 278 tests in each of two runs. Both runs used two CPU cores and a 4 GiB address-space limit. The hash seeds were 17 and 991. The time zones were UTC and America/Toronto. Python syntax checks passed for 74 files. XML syntax checks passed for 7 files. The full suite includes the prior fixture-based regressions.
+
+A restart check used three separate service processes. After the first restart, the old note replacement review failed. After the second restart, the old recovery review failed. A new recovery review restored the exact original note. A duplicate restoration failed. All three processes exited with code 0. No model children or credential files remained.
+
+A private authenticated Xvfb server used the native X11 Screen Saver query. The first idle interval was 0.160 seconds. The initial check required the 60-second idle interval. The second idle interval was 60.698 seconds. The resource and idle checks permitted work. A repeat measured 0.193 seconds and 60.667 seconds. Both checks permitted work after the idle limit. No model ran in these native checks.
+
+The native resource checks read permitted Linux CPU counters. One separate sample measured 0 percent CPU use for other work and 4,096 MiB of available model capacity. The power check permitted work. The headless idle check returned unavailable. The selected Python environment had no `psutil` package. The model-free service copy had no display or model packs. Physical desktop input and battery transitions remain unverified. Native Windows, macOS, WPF, Tk, Wayland, ARM64, and installer execution remain unverified. Actual suggestion generation, model selection quality, and acceptance of a model proposal require a permitted local model run.
 
 ## Phase 10 local memory checks
 

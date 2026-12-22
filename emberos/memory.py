@@ -211,13 +211,15 @@ class MemorySource:
         self._conn.execute(
             "UPDATE memory_sources SET index_revision=revision WHERE source=?", (self.source,))
 
-    def _rebuild_index(self):
+    def _rebuild_index(self, *, cancelled=lambda: False):
         self._drop_index()
         if not self.fts_available or not self._settings()[0]:
             return
         fields = ", ".join(self.searchable)
         self._conn.execute(f"CREATE VIRTUAL TABLE {self.index} USING fts5({fields})")
         for row in self._conn.execute(f"SELECT {', '.join(self.columns)} FROM {self.source} ORDER BY id"):
+            if cancelled():
+                raise InterruptedError("The memory update stopped.")
             self._index_row(row)
         self._index_current()
 
@@ -364,6 +366,31 @@ class MemorySource:
                 raise ValueError("Search results exceed the display limit. Select a smaller limit.")
         self.finish_cleanup()
         return records
+
+    def suggestion_source(self, record_id):
+        """Read one eligible persisted record and its consent version."""
+        if type(record_id) is not int or not 0 < record_id <= 2**63-1:
+            raise ValueError("Select an exact record ID.")
+        self.prune()
+        with self._transaction():
+            if not self.enabled():
+                raise ValueError("Enable consent for the selected memory source.")
+            # Reject oversized legacy rows before they enter model context.
+            size = " + ".join(f"COALESCE(length(CAST({field} AS BLOB)), 0)" for field in self.columns)
+            row = self._conn.execute(
+                f"SELECT {', '.join(self.columns)} FROM {self.source} WHERE id=? AND {size}<=?",
+                (record_id, MAX_RECORD_BYTES)).fetchone()
+            if row is None:
+                raise ValueError("The selected record is unavailable or exceeds the review limit.")
+            try:
+                record = self._row_to_dict(row)
+                eligible = self._safe_record(record)
+            except (TypeError, ValueError):
+                eligible = False
+            if not eligible:
+                raise ValueError("The record contains excluded data or exceeds the review limit.")
+            binding = self.binding()
+            return record, binding, digest({"source": binding, "record": record})
 
     def page(self, after=0, limit=MAX_RESULTS, revision=None):
         if (type(after) is not int or not 0 <= after <= 2**63-1
@@ -519,6 +546,13 @@ class ConversationStore(MemorySource):
             self._after_insert(cur.lastrowid, revision)
             return cur.lastrowid
 
+    def suggestion_source(self, record_id):
+        record, binding, observation = super().suggestion_source(record_id)
+        if (record["role"] not in ("user", "assistant") or record["is_summary"]
+                or record["tool_calls"] is not None or record["context_snapshot"] is not None):
+            raise ValueError("Select an ordinary saved text record.")
+        return record, binding, observation
+
     def get_recent(self, session_id: Optional[str], n: int = 50) -> list[dict]:
         self.prune()
         with self._lock:
@@ -625,6 +659,11 @@ def export_memory_pages(fetch_page, destination):
                 revision = page["revision"]
                 for row in page["records"]:
                     writer.write(json.dumps(row, ensure_ascii=True) + "\n")
+                    count += 1
+                if "recovery_error" in page:
+                    raise ValueError(page["recovery_error"])
+                if "recovery" in page:
+                    writer.write(json.dumps(page["recovery"], ensure_ascii=True) + "\n")
                     count += 1
                 after = page["next"]
                 if after is None:

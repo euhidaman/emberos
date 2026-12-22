@@ -103,10 +103,10 @@ def _save_config_value(key, value):
 class MemoryPanel:
     """Explicit source controls in the expanded portable desktop."""
 
-    def __init__(self, owner):
+    def __init__(self, owner, *, suggestions=False):
         self.owner = owner
         self.window = tk.Toplevel(owner.root)
-        self.window.title("Local memory")
+        self.window.title("Local memory and suggestions")
         self.window.geometry("760x580")
         self.window.minsize(540, 420)
         self.window.configure(bg=owner.theme["bg"])
@@ -116,6 +116,8 @@ class MemoryPanel:
         self.status = tk.StringVar(value="Select a source.")
         self.days = tk.StringVar(value="0")
         self.query = tk.StringVar()
+        self.record_id = tk.StringVar()
+        self.suggestion_id = self.ready_suggestion = self.recovery_id = None
         self.cursor = self.revision = None
         self.view_generation = 0
         self.pending = False
@@ -137,6 +139,19 @@ class MemoryPanel:
         self._button(controls, "Apply retention", self._retention, 1, 2)
         self._button(controls, "Remove source", lambda: self._remove(self.source.get()), 1, 3)
         self._button(controls, "Remove all", lambda: self._remove("all"), 1, 4)
+        tk.Label(controls, text="Record ID", bg=owner.theme["bg"], fg=owner.theme["text"]).grid(row=2, column=0)
+        tk.Entry(controls, textvariable=self.record_id, width=10).grid(row=2, column=1, sticky="w")
+        self._button(controls, "Schedule suggestion", self._schedule_suggestion, 2, 2)
+        self._button(controls, "Review suggestion", self._suggestion_status, 2, 3)
+        self._button(controls, "Cancel suggestion", self._cancel_suggestion, 2, 4)
+        tk.Label(controls, text="Optional request", bg=owner.theme["bg"], fg=owner.theme["text"]).grid(row=3, column=0)
+        self.suggestion_request = tk.Text(controls, height=2, width=24, wrap=tk.WORD,
+                                          bg=owner.theme["bg2"], fg=owner.theme["text"],
+                                          insertbackground=owner.theme["text"])
+        self.suggestion_request.grid(row=3, column=1, columnspan=3, sticky="ew")
+        self._button(controls, "Accept suggestion", self._accept_suggestion, 3, 4)
+        self._button(controls, "Review note recovery", self._review_note_recovery, 4, 2)
+        self._button(controls, "Restore note", self._restore_note, 4, 3)
         tk.Label(self.window, textvariable=self.status, wraplength=710, justify=tk.LEFT,
                  bg=owner.theme["bg"], fg=owner.theme["text"]).pack(fill=tk.X, padx=12, pady=6)
         search = tk.Frame(self.window, bg=owner.theme["bg"])
@@ -153,7 +168,10 @@ class MemoryPanel:
                                              fg=owner.theme["text"], padx=10, pady=10, state=tk.DISABLED)
         self.text.pack(fill=tk.BOTH, expand=True, padx=12, pady=8)
         tk.Button(self.window, text="Close", command=self.window.destroy).pack(pady=(0, 8))
-        self._refresh()
+        if suggestions:
+            self._suggestion_status()
+        else:
+            self._refresh()
 
     def _make_button(self, parent, label, command):
         theme = self.owner.theme
@@ -168,20 +186,27 @@ class MemoryPanel:
     def clear(self):
         self.view_generation += 1
         self.cursor = self.revision = None
+        self.suggestion_id = self.ready_suggestion = self.recovery_id = None
         self.text.configure(state=tk.NORMAL)
         self.text.delete("1.0", tk.END)
         self.text.configure(state=tk.DISABLED)
 
-    def _source_changed(self, _event):
+    def clear_private(self):
         self.clear()
+        self.query.set("")
+        self.record_id.set("")
+        self.suggestion_request.delete("1.0", tk.END)
+
+    def _source_changed(self, _event):
         self._refresh()
 
-    def _request(self, action, **fields):
-        response = api_post(self.owner.api_base + "/memory", json={"action": action, **fields}, timeout=60)
+    def _request(self, action, *, endpoint="memory", **fields):
+        response = api_post(self.owner.api_base + "/" + endpoint, json={"action": action, **fields}, timeout=60)
         data = response.json()
-        if not response.ok:
-            raise ValueError(data.get("error", "The local memory control failed."))
-        return data["memory"]
+        key = "suggestion" if endpoint == "suggestions" else "memory"
+        if not response.ok or key not in data:
+            raise ValueError(data.get("error", data.get("response", "The local record control failed.")))
+        return data[key]
 
     def _run(self, operation, finished):
         if self.pending:
@@ -220,6 +245,10 @@ class MemoryPanel:
         self.window.after(60, check)
 
     def _refresh(self):
+        if self.pending:
+            return
+        self.clear()
+
         def show(data, _generation):
             source = next(row for row in data["sources"] if row["source"] == self.source.get())
             consent = "enabled" if source["enabled"] else "disabled"
@@ -268,14 +297,18 @@ class MemoryPanel:
         if generation != self.view_generation:
             self.status.set("The source changed. Refresh the records.")
             return
+        self.suggestion_id = self.ready_suggestion = self.recovery_id = None
         self.text.configure(state=tk.NORMAL)
         self.text.delete("1.0", tk.END)
         for record in data["records"]:
             self.text.insert(tk.END, json.dumps(record, ensure_ascii=False, indent=2) + "\n\n")
+        if "recovery" in data:
+            self.text.insert(tk.END, json.dumps(data["recovery"], ensure_ascii=True, indent=2) + "\n\n")
         self.text.configure(state=tk.DISABLED)
         self.cursor = data.get("next")
         self.revision = data.get("revision")
-        self.status.set(f'{len(data["records"])} records.' + (" Select Next page for more." if self.cursor else ""))
+        self.status.set(f'{len(data["records"])} records.' + (" Select Next page for more." if self.cursor else "")
+                        + (" " + data["recovery_error"] if "recovery_error" in data else ""))
 
     def _search(self):
         if self.pending:
@@ -298,6 +331,88 @@ class MemoryPanel:
         source = self.source.get()
         self._run(lambda: self._request("inspect", source=source, after=after, limit=20, revision=revision),
                   self._display)
+
+    def _show_record_control(self, data, generation):
+        if generation != self.view_generation:
+            self.status.set("The approved change completed. Refresh the records." if "record" in data
+                            else "The source changed. Refresh the records.")
+            return
+        self.suggestion_id = data.get("suggestion_id")
+        self.ready_suggestion = self.suggestion_id if data.get("state") == "ready" else None
+        self.recovery_id = data.get("recovery_id")
+        self.text.configure(state=tk.NORMAL)
+        self.text.delete("1.0", tk.END)
+        metadata = {key: value for key, value in data.items() if key not in ("answer", "clarification")}
+        self.text.insert(tk.END, json.dumps(metadata, ensure_ascii=True, indent=2))
+        for field, label in (("answer", "Draft text"), ("clarification", "Question")):
+            if field in data:
+                self.text.insert(tk.END, "\n\n" + label + "\n" + data[field])
+        self.text.configure(state=tk.DISABLED)
+        self.status.set(data.get("detail", "Review the local record."))
+
+    def _suggestion_status(self):
+        if self.pending:
+            return
+        self.clear()
+        self._run(lambda: self._request("status", endpoint="suggestions"), self._show_record_control)
+
+    def _schedule_suggestion(self):
+        if self.pending:
+            return
+        try:
+            record_id = int(self.record_id.get())
+            if not 0 < record_id <= 2**63 - 1:
+                raise ValueError()
+        except ValueError:
+            self.status.set("Select an exact record ID.")
+            return
+        source, request = self.source.get(), self.suggestion_request.get("1.0", "end-1c")
+        if not messagebox.askyesno("Schedule suggestion",
+                                   f"Allow one local proposal from {source} record {record_id} while idle?",
+                                   parent=self.window):
+            return
+        self.clear()
+        self._run(lambda: self._request("schedule", endpoint="suggestions", source=source,
+                                        record_id=record_id, request=request, confirmed=True), self._show_record_control)
+
+    def _accept_suggestion(self):
+        ident = self.ready_suggestion
+        if not ident or self.pending:
+            self.status.set("Review a current suggestion first.")
+            return
+        if not messagebox.askyesno("Accept suggestion", "Accept the exact steps or draft in this review?",
+                                   parent=self.window):
+            return
+        self.clear()
+        self._run(lambda: self._request("accept", endpoint="suggestions", suggestion_id=ident,
+                                        confirmed=True), self._show_record_control)
+
+    def _cancel_suggestion(self):
+        ident = self.suggestion_id
+        if not ident or self.pending:
+            self.status.set("Review the current suggestion first.")
+            return
+        self.clear()
+        self._run(lambda: self._request("cancel", endpoint="suggestions", suggestion_id=ident),
+                  self._show_record_control)
+
+    def _review_note_recovery(self):
+        if self.pending:
+            return
+        self.clear()
+        self._run(lambda: self._request("note-recovery"), self._show_record_control)
+
+    def _restore_note(self):
+        ident = self.recovery_id
+        if not ident or self.pending:
+            self.status.set("Review the recoverable note first.")
+            return
+        if not messagebox.askyesno("Restore note", "Restore the exact previous note in this review?",
+                                   parent=self.window):
+            return
+        self.clear()
+        self._run(lambda: self._request("note-restore", recovery_id=ident, confirmed=True),
+                  self._show_record_control)
 
     def _export(self):
         if self.pending:
@@ -465,6 +580,7 @@ class EmberGUI:
         actions.add_command(label="Review desktop actions", command=self._review_desktop_actions)
         actions.add_command(label="History", command=self._show_history)
         actions.add_command(label="Local memory", command=self._show_memory)
+        actions.add_command(label="Suggestions", command=lambda: self._show_memory(suggestions=True))
         actions.add_command(label="New conversation", command=self._new_conversation)
         actions.add_command(label="Exit", command=self._on_close)
         menu.add_cascade(label="EmberOS", menu=actions)
@@ -1475,6 +1591,8 @@ class EmberGUI:
             self.dialogue_id = self.revision_offer = self.last_reply = None
             self.control_id = self.pending_control = None
             self._voice_command("mute")
+            if self.memory_panel is not None and self.memory_panel.window.winfo_exists():
+                self.memory_panel.clear_private()
         before = self.task_state
         if (self.task_epoch == epoch and before.get("conversation_generation") is not None
                 and task["conversation_generation"] != before["conversation_generation"]
@@ -1491,7 +1609,7 @@ class EmberGUI:
             if self.history_window is not None and self.history_window.winfo_exists():
                 self.history_window.destroy()
             if self.memory_panel is not None and self.memory_panel.window.winfo_exists():
-                self.memory_panel.clear()
+                self.memory_panel.clear_private()
         if task.get("busy") and task.get("request_id") == self.finished_request:
             return
         self.task_epoch, self.task_sequence = epoch, sequence
@@ -1857,12 +1975,14 @@ class EmberGUI:
         tk.Button(window,text="Local memory",command=self._show_memory).pack(pady=4)
         tk.Button(window, text="Close", command=window.destroy).pack(pady=4)
 
-    def _show_memory(self):
+    def _show_memory(self, *, suggestions=False):
         self._expand_task()
         if self.memory_panel is not None and self.memory_panel.window.winfo_exists():
             self.memory_panel.window.lift()
+            if suggestions:
+                self.memory_panel._suggestion_status()
             return
-        self.memory_panel = MemoryPanel(self)
+        self.memory_panel = MemoryPanel(self, suggestions=suggestions)
 
     def _new_conversation(self):
         if (self.conversation_pending or self.active_request or self.service_task_busy

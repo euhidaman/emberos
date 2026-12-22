@@ -126,10 +126,12 @@ class ToolRegistry:
             return self.conversation_store is not None and self.conversation_store.enabled()
         return True
 
-    def list_tools(self) -> list[dict]:
+    def list_tools(self, *, names=None) -> list[dict]:
         """Derive schemas and policy effects from the live registrations."""
         result = []
         for tool in self._tools.values():
+            if names is not None and tool.name not in names:
+                continue
             if not self._available(tool.name):
                 continue
             signature = inspect.signature(tool.func)

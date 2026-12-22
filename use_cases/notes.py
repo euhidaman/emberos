@@ -1,12 +1,13 @@
 """User-approved local notes and temporary update previews."""
 
+import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from emberos.config import ROOT_DIR
-from emberos.memory import MemorySource, MAX_RECORD_BYTES, record_size, contains_sensitive
-from emberos.policy import APPROVAL_SECONDS, digest
+from emberos.memory import MemorySource, MAX_RECORD_BYTES, MAX_RESULTS, record_size, contains_sensitive
+from emberos.policy import APPROVAL_SECONDS, digest, parse_json
 
 
 class NotesManager(MemorySource):
@@ -14,6 +15,8 @@ class NotesManager(MemorySource):
 
     def __init__(self, db_path: str = None):
         self._draft = None
+        self._recovery_review = None
+        self._recovery_ready = False
         super().__init__(db_path or ROOT_DIR / "data" / "ember.db", "notes", """
             CREATE TABLE IF NOT EXISTS notes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -23,6 +26,46 @@ class NotesManager(MemorySource):
                 tags TEXT DEFAULT ''
             )
         """, ("id", "title", "content", "timestamp", "tags"), ("title", "content", "tags"))
+
+        # The recovery row belongs to the notes source. Any source revision
+        # invalidates it, including changes from a second SQLite connection.
+        try:
+            with self._transaction():
+                self._conn.execute("""
+                    CREATE TABLE IF NOT EXISTS note_recovery (
+                        slot INTEGER PRIMARY KEY CHECK(slot=1), id TEXT NOT NULL UNIQUE, note_id INTEGER NOT NULL,
+                        previous TEXT NOT NULL, previous_timestamp TEXT NOT NULL,
+                        previous_digest TEXT NOT NULL, observation TEXT NOT NULL
+                    )
+                """)
+                self._conn.execute("""
+                    CREATE TRIGGER IF NOT EXISTS note_recovery_invalidate
+                    AFTER UPDATE OF revision ON memory_sources
+                    WHEN NEW.source='notes' AND NEW.revision<>OLD.revision
+                    BEGIN DELETE FROM note_recovery; END
+                """)
+                self._conn.execute("""
+                    CREATE TRIGGER IF NOT EXISTS note_recovery_cleanup
+                    AFTER DELETE ON note_recovery
+                    BEGIN
+                        UPDATE memory_sources SET cleanup_pending=2 WHERE source='notes';
+                    END
+                """)
+            self._recovery_ready = True
+            self.prune()
+        except Exception:
+            self._conn.close()
+            raise
+
+    def _prune(self, cutoff=None):
+        removed = super()._prune(cutoff)
+        days = self._settings()[1]
+        if self._recovery_ready and days:
+            cutoff = cutoff or (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+            expired = self._conn.execute("DELETE FROM note_recovery WHERE previous_timestamp < ?", (cutoff,)).rowcount
+            if expired:
+                self._conn.execute("UPDATE memory_sources SET revision=revision+1 WHERE source='notes'")
+        return removed
 
     @staticmethod
     def _validate(title, content, tags):
@@ -131,10 +174,17 @@ class NotesManager(MemorySource):
             (replacement["title"], replacement["content"], ",".join(replacement["tags"]),
              datetime.now(timezone.utc).isoformat(), previous["id"]))
         self._mark_cleanup()
-        self._rebuild_index()
+        self._rebuild_index(cancelled=cancelled)
+        current, observation = self._observed(note_id)
+        # Never retain a second copy of an excluded legacy record.
+        if self._recoverable(previous):
+            self._conn.execute(
+                "INSERT INTO note_recovery VALUES (1, ?, ?, ?, ?, ?, ?)",
+                (uuid4().hex, note_id, json.dumps(previous, ensure_ascii=True),
+                 previous["timestamp"], digest(previous), observation))
         if cancelled():
             raise InterruptedError("The note review expired or the task stopped.")
-        return self._get(note_id)
+        return current
 
     def replace(self, note_id, title, content, tags, *, expected, cancelled=lambda: False):
         """Apply the exact replacement from a consumed registry approval."""
@@ -146,7 +196,7 @@ class NotesManager(MemorySource):
         self.finish_cleanup()
         return result
 
-    def apply_update(self, token):
+    def apply_update(self, token, *, cancelled=lambda: False):
         self.prune()
         with self._transaction():
             draft = self._draft
@@ -157,13 +207,107 @@ class NotesManager(MemorySource):
                 raise ValueError("The note review expired. Prepare a new review.")
             result = self._replace_locked(
                 draft["before"]["id"], draft["after"], draft["observation"],
-                lambda: time.monotonic() >= draft["expires"])
+                lambda: cancelled() or time.monotonic() >= draft["expires"])
         self.finish_cleanup()
         return result
+
+    def _recoverable(self, record):
+        try:
+            self._validate(record["title"], record["content"], record["tags"])
+            return self._safe_record(record)
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def _recovery_record(self):
+        row = self._conn.execute(
+            "SELECT id, note_id, previous, previous_timestamp, previous_digest, observation FROM note_recovery"
+        ).fetchone()
+        if row is None:
+            return None
+        current = self._get(row[1])
+        if current is None or not isinstance(row[2], str) or len(row[2]) > MAX_RECORD_BYTES:
+            raise ValueError("The note recovery source changed.")
+        try:
+            observation = digest({"source": self.binding(), "record": current})
+        except (TypeError, ValueError):
+            raise ValueError("The note recovery source changed.") from None
+        if row[5] != observation:
+            raise ValueError("The note recovery source changed.")
+        try:
+            previous = parse_json(row[2])
+        except (ValueError, RecursionError):
+            raise ValueError("The note recovery record is invalid.") from None
+        if (not isinstance(previous, dict) or set(previous) != set(current)
+                or type(previous["id"]) is not int or previous["id"] != current["id"]
+                or previous["source"] != "notes"
+                or previous["timestamp"] != row[3] or digest(previous) != row[4]
+                or not self._recoverable(previous)):
+            raise ValueError("The note recovery record is invalid.")
+        return row[0], current, previous, observation
+
+    def page(self, after=0, limit=MAX_RESULTS, revision=None):
+        page = super().page(after, limit, revision)
+        if after == 0:
+            with self._transaction():
+                if page["revision"] != self._settings()[2]:
+                    raise ValueError("The source changed. Start inspection or export again.")
+                try:
+                    recovery = self._recovery_record()
+                except ValueError as exc:
+                    page["recovery_error"] = str(exc)
+                    return page
+                if recovery is not None:
+                    _, current, previous, observation = recovery
+                    page["recovery"] = {"source": "notes", "record_type": "note_recovery",
+                                        "note_id": current["id"], "previous": previous,
+                                        "observation": observation}
+        return page
+
+    def preview_recovery(self):
+        self.prune()
+        with self._transaction():
+            self._recovery_review = None
+            self._require_consent()
+            recovery = self._recovery_record()
+            if recovery is None:
+                return {"available": False}
+            ident, current, previous, _ = recovery
+            token = uuid4().hex
+            self._recovery_review = (token, ident, digest(recovery), time.monotonic() + APPROVAL_SECONDS)
+            return {"available": True, "recovery_id": token, "before": current,
+                    "after": previous, "expires_in_seconds": APPROVAL_SECONDS}
+
+    def restore_update(self, token, *, cancelled=lambda: False):
+        self.prune()
+        with self._transaction():
+            review = self._recovery_review
+            if review is None or token != review[0]:
+                raise ValueError("The note recovery review expired. Prepare a new review.")
+            self._recovery_review = None
+            self._require_consent()
+            recovery = self._recovery_record()
+            if recovery is None or (recovery[0], digest(recovery)) != review[1:3]:
+                raise ValueError("The note recovery source changed. Prepare a new review.")
+            _, current, previous, _ = recovery
+            replacement = {key: previous[key] for key in ("title", "content", "tags")}
+            self._validate(**replacement)
+            if cancelled() or time.monotonic() >= review[3]:
+                raise ValueError("The note recovery review expired or the task stopped.")
+            self._conn.execute("UPDATE notes SET title=?,content=?,tags=?,timestamp=? WHERE id=?",
+                               (previous["title"], previous["content"], ",".join(previous["tags"]),
+                                previous["timestamp"], current["id"]))
+            self._mark_cleanup()
+            self._rebuild_index(cancelled=lambda: cancelled() or time.monotonic() >= review[3])
+            if cancelled() or time.monotonic() >= review[3]:
+                raise ValueError("The note recovery review expired or the task stopped.")
+            restored = self._get(current["id"])
+        self.finish_cleanup()
+        return restored
 
     def cancel_update(self):
         with self._lock:
             self._draft = None
+            self._recovery_review = None
 
     def set_consent(self, enabled):
         self.cancel_update()

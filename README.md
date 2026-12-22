@@ -76,4 +76,4 @@ See the [user guide](USER_GUIDE.md) for controls, privacy, and recovery. See [de
 | `tests/` | Regression tests and native smoke checks |
 | `docs/` | Offline models, verification, and historical records |
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before a change. See the [capability table and native test gaps](docs/verification.md#evidence-and-gaps) and the [historical records](docs/history/README.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before a change. See [local memory and optional suggestions](USER_GUIDE.md#optional-suggestions), the [capability table and native test gaps](docs/verification.md#evidence-and-gaps), and the [historical records](docs/history/README.md).

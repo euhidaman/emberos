@@ -51,6 +51,7 @@
           <Button Name="Organize" Content="Choose folder…" AutomationProperties.Name="Preview folder organization"/>
           <Button Name="Memory" Content="Check RAM"/>
           <Button Name="OpenHistory" Content="History"/>
+          <Button Name="OpenSuggestions" Content="Suggestions"/>
           <Button Name="ShareWindow" Content="Share window…"/>
           <Button Name="RevokeScope" Content="Revoke scope"/>
           <Button Name="ReviewDesktopActions" Content="Desktop actions"/>

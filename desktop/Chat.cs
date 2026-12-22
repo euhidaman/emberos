@@ -133,6 +133,7 @@ internal sealed class EmberChat
         Find<Button>("PauseTask").Click += async (s,e) => await PauseTask();
         Find<Button>("OpenCompact").Click += (s,e) => OpenCompact();
         Find<Button>("OpenHistory").Click += async (s,e) => await ShowHistory();
+        Find<Button>("OpenSuggestions").Click += async (s,e) => await ShowMemory(true);
         Find<Button>("ShareWindow").Click += async (s,e) => await ShareWindow();
         Find<Button>("RevokeScope").Click += async (s,e) => await RevokeScope();
         Find<Button>("ReviewDesktopActions").Click += async (s,e) => await ReviewDesktopActions();
@@ -716,6 +717,7 @@ internal sealed class EmberChat
             ClearApproval();
             ClearRevision();
             MuteVoice();
+            if (memoryPanel != null) memoryPanel.ClearPrivate();
         }
         if (Flag(task,"busy") && Object.Equals(task["request_id"],finishedRequest)) return;
         var before = taskState;
@@ -736,7 +738,7 @@ internal sealed class EmberChat
             messages.Children.Add(welcome);
             welcome.Visibility = Visibility.Visible;
             if (historyWindow != null) historyWindow.Close();
-            if (memoryPanel != null) memoryPanel.Clear();
+            if (memoryPanel != null) memoryPanel.ClearPrivate();
         }
         eventEpoch = epoch;
         eventSequence = sequence;
@@ -1251,16 +1253,17 @@ internal sealed class EmberChat
         } finally { historyPending=false; }
     }
 
-    async Task ShowMemory() {
+    async Task ShowMemory(bool suggestions = false) {
         ExpandTask();
         if (memoryPanel != null) {
             memoryPanel.View.Activate();
+            if (suggestions) await memoryPanel.ShowSuggestions();
             return;
         }
         var panel = new MemoryPanel(window, client, EscapeKey);
         memoryPanel = panel;
         panel.View.Closed += (s,e) => { if (memoryPanel == panel) memoryPanel = null; };
-        await panel.Open();
+        await panel.Open(suggestions);
     }
 
     async Task NewConversation() {
@@ -1512,17 +1515,21 @@ internal sealed class MemoryPanel
     readonly ComboBox source = new ComboBox { ItemsSource=new[]{"conversations","notes"}, SelectedIndex=0, MinWidth=140 };
     readonly TextBox days = new TextBox { Text="0", Width=72 };
     readonly TextBox query = new TextBox { MinWidth=150 };
+    readonly TextBox recordId = new TextBox { Width=90 };
+    readonly TextBox suggestionRequest = new TextBox { MinWidth=150, Height=48, AcceptsReturn=true,
+                                                       TextWrapping=TextWrapping.Wrap, VerticalScrollBarVisibility=ScrollBarVisibility.Auto };
     readonly TextBlock status = new TextBlock { TextWrapping=TextWrapping.Wrap, Margin=new Thickness(0,8,0,8) };
     readonly TextBox records = new TextBox { IsReadOnly=true, TextWrapping=TextWrapping.Wrap,
                                             VerticalScrollBarVisibility=ScrollBarVisibility.Auto };
     bool pending;
     long viewGeneration;
     object next, revision;
+    string suggestionId, readySuggestion, recoveryId;
     public readonly Window View;
 
     public MemoryPanel(Window owner, HttpClient client, KeyEventHandler escape) {
         this.client = client;
-        View = new Window { Title="Local memory", Owner=owner, Width=760, Height=580, MinWidth=540,
+        View = new Window { Title="Local memory and suggestions", Owner=owner, Width=760, Height=580, MinWidth=540,
                             MinHeight=420, WindowStartupLocation=WindowStartupLocation.CenterOwner };
         View.PreviewKeyDown += escape;
         var layout = new DockPanel { Margin=new Thickness(12) };
@@ -1536,6 +1543,14 @@ internal sealed class MemoryPanel
         retention.Children.Add(ButtonFor("Apply retention", Retention));
         retention.Children.Add(ButtonFor("Remove source", () => Remove(CurrentSource)));
         retention.Children.Add(ButtonFor("Remove all", () => Remove("all")));
+        var suggestions = Row("Record ID",recordId);
+        suggestions.Children.Add(ButtonFor("Schedule suggestion", ScheduleSuggestion));
+        suggestions.Children.Add(ButtonFor("Review suggestion", ShowSuggestions));
+        suggestions.Children.Add(ButtonFor("Cancel suggestion", CancelSuggestion));
+        var request = Row("Optional request",suggestionRequest);
+        request.Children.Add(ButtonFor("Accept suggestion", AcceptSuggestion));
+        request.Children.Add(ButtonFor("Review note recovery", ReviewNoteRecovery));
+        request.Children.Add(ButtonFor("Restore note", RestoreNote));
         controls.Children.Add(status);
         var search = Row("Search phrase",query);
         search.Children.Add(ButtonFor("Search", Search));
@@ -1572,28 +1587,38 @@ internal sealed class MemoryPanel
         return button;
     }
 
-    public async Task Open() {
+    public async Task Open(bool suggestions) {
         View.Show();
-        await Run(Refresh);
+        if (suggestions) await ShowSuggestions();
+        else await Run(Refresh);
     }
 
     public void Clear() {
         viewGeneration++;
         next = revision = null;
+        suggestionId = readySuggestion = recoveryId = null;
         records.Clear();
     }
 
-    async Task<Dictionary<string,object>> Request(Dictionary<string,object> payload) {
+    public void ClearPrivate() {
+        Clear();
+        query.Clear();
+        recordId.Clear();
+        suggestionRequest.Clear();
+    }
+
+    async Task<Dictionary<string,object>> Request(Dictionary<string,object> payload, string endpoint = "memory") {
         using (var timeout = new CancellationTokenSource(60000))
         using (var body = new StringContent(json.Serialize(payload),Encoding.UTF8,"application/json"))
-        using (var response = await client.PostAsync("memory",body,timeout.Token)) {
+        using (var response = await client.PostAsync(endpoint,body,timeout.Token)) {
             var data = json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
-            if (!response.IsSuccessStatusCode) {
+            string key = endpoint == "suggestions" ? "suggestion" : "memory";
+            if (!response.IsSuccessStatusCode || !data.ContainsKey(key)) {
                 object error;
-                throw new InvalidOperationException(data.TryGetValue("error",out error) ?
-                    Convert.ToString(error) : "The memory control failed.");
+                throw new InvalidOperationException(data.TryGetValue("error",out error) ||
+                    data.TryGetValue("response",out error) ? Convert.ToString(error) : "The local record control failed.");
             }
-            return (Dictionary<string,object>)data["memory"];
+            return (Dictionary<string,object>)data[key];
         }
     }
 
@@ -1609,6 +1634,7 @@ internal sealed class MemoryPanel
     }
 
     async Task Refresh() {
+        Clear();
         var data = await Request(new Dictionary<string,object>{{"action","status"}});
         foreach (var item in (System.Collections.IEnumerable)data["sources"]) {
             var row = (Dictionary<string,object>)item;
@@ -1666,16 +1692,20 @@ internal sealed class MemoryPanel
             status.Text = "The source changed. Refresh the records.";
             return;
         }
+        suggestionId = readySuggestion = recoveryId = null;
         var output = new StringBuilder();
         int count = 0;
         foreach (var row in (System.Collections.IEnumerable)data["records"]) {
             output.AppendLine(json.Serialize(row)).AppendLine();
             count++;
         }
+        object recovery;
+        if (data.TryGetValue("recovery",out recovery)) output.AppendLine(json.Serialize(recovery)).AppendLine();
         records.Text = output.ToString();
         data.TryGetValue("next",out next);
         data.TryGetValue("revision",out revision);
-        status.Text = count + " records." + (next == null ? "" : " Select Next page for more.");
+        status.Text = count + " records." + (next == null ? "" : " Select Next page for more.") +
+            (data.TryGetValue("recovery_error",out recovery) ? " " + Convert.ToString(recovery) : "");
     }
 
     async Task Search() {
@@ -1696,6 +1726,96 @@ internal sealed class MemoryPanel
                                               {"after",after},{"limit",20},{"revision",expected}});
             Display(data,generation);
         });
+    }
+
+    async Task RecordControl(Dictionary<string,object> payload, string endpoint = "memory") {
+        await Run(async () => {
+            Clear();
+            long generation = viewGeneration;
+            var data = await Request(payload,endpoint);
+            if (generation != viewGeneration) {
+                status.Text = data.ContainsKey("record") ? "The approved change completed. Refresh the records." :
+                    "The source changed. Refresh the records.";
+                return;
+            }
+            object value;
+            suggestionId = data.TryGetValue("suggestion_id",out value) ? Convert.ToString(value) : null;
+            readySuggestion = data.TryGetValue("state",out value) && Object.Equals(value,"ready") ? suggestionId : null;
+            recoveryId = data.TryGetValue("recovery_id",out value) ? Convert.ToString(value) : null;
+            var output = new StringBuilder();
+            foreach (var field in data) {
+                if (field.Key == "answer" || field.Key == "clarification") continue;
+                output.AppendLine(field.Key + ": " + ReviewJson(field.Value)).AppendLine();
+            }
+            if (data.TryGetValue("answer",out value))
+                output.AppendLine("Draft text").AppendLine(Convert.ToString(value));
+            if (data.TryGetValue("clarification",out value))
+                output.AppendLine("Question").AppendLine(Convert.ToString(value));
+            records.Text = output.ToString();
+            status.Text = data.TryGetValue("detail",out value) ? Convert.ToString(value) : "Review the local record.";
+        });
+    }
+
+    string ReviewJson(object value) {
+        var output = new StringBuilder();
+        foreach (char c in json.Serialize(value)) {
+            if (c > 127) output.Append("\\u").Append(((int)c).ToString("x4"));
+            else output.Append(c);
+        }
+        return output.ToString();
+    }
+
+    public Task ShowSuggestions() {
+        return RecordControl(new Dictionary<string,object>{{"action","status"}},"suggestions");
+    }
+
+    async Task ScheduleSuggestion() {
+        long id;
+        if (!Int64.TryParse(recordId.Text,out id) || id <= 0) {
+            status.Text = "Select an exact record ID.";
+            return;
+        }
+        if (MessageBox.Show(View,"Allow one local proposal from " + CurrentSource + " record " + id + " while idle?",
+                            "Schedule suggestion",MessageBoxButton.YesNo,MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        await RecordControl(new Dictionary<string,object>{{"action","schedule"},{"source",CurrentSource},{"record_id",id},
+                                  {"request",suggestionRequest.Text},{"confirmed",true}},"suggestions");
+    }
+
+    async Task AcceptSuggestion() {
+        string ident = readySuggestion;
+        if (String.IsNullOrEmpty(ident)) {
+            status.Text = "Review a current suggestion first.";
+            return;
+        }
+        if (MessageBox.Show(View,"Accept the exact steps or draft in this review?","Accept suggestion",
+                            MessageBoxButton.YesNo,MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        await RecordControl(new Dictionary<string,object>{{"action","accept"},{"suggestion_id",ident},
+                                  {"confirmed",true}},"suggestions");
+    }
+
+    async Task CancelSuggestion() {
+        string ident = suggestionId;
+        if (String.IsNullOrEmpty(ident)) {
+            status.Text = "Review the current suggestion first.";
+            return;
+        }
+        await RecordControl(new Dictionary<string,object>{{"action","cancel"},{"suggestion_id",ident}},"suggestions");
+    }
+
+    Task ReviewNoteRecovery() {
+        return RecordControl(new Dictionary<string,object>{{"action","note-recovery"}});
+    }
+
+    async Task RestoreNote() {
+        string ident = recoveryId;
+        if (String.IsNullOrEmpty(ident)) {
+            status.Text = "Review the recoverable note first.";
+            return;
+        }
+        if (MessageBox.Show(View,"Restore the exact previous note in this review?","Restore note",
+                            MessageBoxButton.YesNo,MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        await RecordControl(new Dictionary<string,object>{{"action","note-restore"},{"recovery_id",ident},
+                                  {"confirmed",true}});
     }
 
     async Task Export() {
@@ -1721,6 +1841,13 @@ internal sealed class MemoryPanel
                             expected = page["revision"];
                             foreach (var row in (System.Collections.IEnumerable)page["records"]) {
                                 writer.WriteLine(json.Serialize(row));
+                                count++;
+                            }
+                            object recovery;
+                            if (page.TryGetValue("recovery_error",out recovery))
+                                throw new InvalidOperationException(Convert.ToString(recovery));
+                            if (page.TryGetValue("recovery",out recovery)) {
+                                writer.WriteLine(json.Serialize(recovery));
                                 count++;
                             }
                             after = page["next"];

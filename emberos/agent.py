@@ -146,7 +146,8 @@ class EmberAgent:
         if job is None:
             return self.interrupt_flag
         return (job.cancelled.is_set() or (job.language_generation is not None
-                                          and job.language_generation != job.pause_generation))
+                                          and job.language_generation != job.pause_generation)
+                or (getattr(job, "suggestion_guard", None) is not None and job.suggestion_guard()))
 
     def _model_paused(self):
         if getattr(self._dialogue, "obsolete", None) is not None:
