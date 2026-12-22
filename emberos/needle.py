@@ -247,7 +247,7 @@ def schemas(descriptors):
     return tools
 
 
-def decode(raw, descriptors):
+def decode(raw, descriptors, measurement=None):
     from emberos.interpreter import validate_steps
 
     envelope = parse_json(raw.decode("utf-8"))
@@ -259,6 +259,13 @@ def decode(raw, descriptors):
             or any(not isinstance(n, str) or n not in registry for n in names)
             or len(set(names)) != len(names) or not isinstance(envelope["raw"], str)):
         raise PolicyError("Invalid Cactus capability list.")
+    if measurement is not None:
+        # The private worker returns its real ranked shortlist in order.
+        # Record the names and the size of the schemas sent to Cactus.
+        measurement["offered"] = tuple(names)
+        schema = json.dumps(schemas([registry[name] for name in names]), ensure_ascii=False,
+                            separators=(",", ":")).encode("utf-8")
+        measurement["schema_bytes"] = len(schema)
     reply = parse_json(envelope["raw"])
     if not isinstance(reply, dict) or reply.get("success") is not True or reply.get("error") or reply.get("error_code"):
         raise ModelError("The Cactus engine did not return a valid result.")
@@ -289,7 +296,7 @@ def _bounded_text(text):
             and bool(text.strip()) and "\0" not in text and len(text.encode("utf-8")) <= MAX_REQUEST_BYTES)
 
 
-def propose(manager, entry, text, descriptors):
+def propose(manager, entry, text, descriptors, measurements=None):
     if not _bounded_text(text):
         raise ModelError("The request exceeds the Needle input limit.")
     if (not 1 <= len(descriptors) <= MAX_CAPABILITIES
@@ -351,9 +358,15 @@ def propose(manager, entry, text, descriptors):
                                           creationflags=background_process_flags()) as child:
                         manager._proc = child
 
+                        measurement = {"backend": "needle", "input_bytes": len(frame),
+                                       "offered": None, "schema_bytes": None,
+                                       "runtime_digests": [pin["sha256"]]}
+
                         def exchange(monitor):
                             # Windows job assignment and the first process check precede this frame.
                             checkpoint()
+                            if measurements is not None:
+                                measurements.append(measurement)
                             child.stdin.write(frame + b"\n")
                             child.stdin.flush()
                             data = child.stdout.read(MAX_RESPONSE_BYTES + 1)
@@ -373,7 +386,7 @@ def propose(manager, entry, text, descriptors):
                     manager.active_family = manager.active_backend = manager.active_runtime = None
                 checkpoint()
                 try:
-                    return decode(response, descriptors)
+                    return decode(response, descriptors, measurement if measurements is not None else None)
                 except (PolicyError, ValueError, RecursionError) as exc:
                     raise ModelError("The local proposal failed validation.") from exc
     except InterruptedError:
@@ -387,7 +400,7 @@ def propose(manager, entry, text, descriptors):
         raise ModelError("The verified Cactus CPU process or local files are unavailable.") from exc
 
 
-def route(agent, text, attachments=()):
+def route(agent, text, attachments=(), *, measurements=None):
     """None selects the text path before any native Needle proposal attempt."""
     config = agent.config
     if agent.llm is None:
@@ -420,7 +433,7 @@ def route(agent, text, attachments=()):
         identity = agent._identity()
         pause_generation = agent._pause_generation()
         descriptors = agent.tools.list_tools()
-        result = propose(agent.bitnet, entry, text, descriptors)
+        result = propose(agent.bitnet, entry, text, descriptors, measurements)
         if agent._cancelled() or identity != agent._identity():
             raise InterruptedError("Stopped.")
         if pause_generation != agent._pause_generation():

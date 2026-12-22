@@ -221,7 +221,7 @@ def _attachment_data(agent, attachments):
 
 def interpret(agent, user_input, attachments=(), *, answer_only=False,
               observations=(), interrupted=None, controls=(), deadline=None,
-              document_operation=None, prior_task=None):
+              document_operation=None, prior_task=None, measurements=None):
     if not isinstance(user_input, str) or len(user_input) > 65536:
         raise PolicyError("Invalid request text.")
     if agent._cancelled():
@@ -271,8 +271,19 @@ def interpret(agent, user_input, attachments=(), *, answer_only=False,
         checkpoint()
         messages = offer.messages(agent, system, request, output_tokens)
         checkpoint()
+        measurement = None
+        if measurements is not None:
+            # Local evaluation records only sizes and capability identifiers.
+            # The request and model response remain outside the measurements.
+            measurement = {
+                "backend": "text", "offered": tuple(offer.offered),
+                "input_bytes": sum(len(message["content"].encode("utf-8")) for message in messages),
+                "schema_bytes": len(_json(list(offer.offered.values())).encode("utf-8")),
+                "native_attempts": 0, "reported_prompt_tokens": [], "runtime_digests": [],
+            }
+            measurements.append(measurement)
         raw = agent.llm.complete(messages, purpose="text" if answer_only else "proposals", temperature=0,
-                                 max_tokens=output_tokens, deadline=deadline)
+                                 max_tokens=output_tokens, deadline=deadline, measurement=measurement)
         checkpoint()
         proposal = parse_proposal(raw, offer.offered, offer.groups, available=offer.registry, controls=controls)
         if not answer_only and descriptors != agent.tools.list_tools():

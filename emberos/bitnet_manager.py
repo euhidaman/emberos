@@ -210,7 +210,7 @@ class BitNetManager:
                 return binary, config.gpu_layers, device
         return None
 
-    def _ready_and_complete(self, process, port, token, payload, deadline):
+    def _ready_and_complete(self, process, port, token, payload, deadline, measurement=None):
         # Each request uses a fresh socket. Health checks do not send private
         # task data and the owner check precedes every HTTP request.
         while time.monotonic() < deadline:
@@ -231,13 +231,15 @@ class BitNetManager:
                                   deadline=deadline, payload={})
         if status not in (401, 403):
             raise RuntimeFailure("The local runtime does not enforce API authentication.")
+        if measurement is not None:
+            measurement["native_attempts"] += 1
         status, body = owned_request(process, port, "POST", "/v1/chat/completions",
                                      deadline=deadline, token=token, payload=payload)
         if status != 200:
             raise RuntimeFailure("The local runtime rejected inference.")
-        return completion_text(body)
+        return completion_text(body, measurement)
 
-    def _run(self, pack, model, binary, layers, device, payload, deadline, capacity):
+    def _run(self, pack, model, binary, layers, device, payload, deadline, capacity, measurement=None):
         self._checkpoint(deadline)
         release = pack.accelerator if layers else pack.runtime
         self._server_port = _find_free_port("127.0.0.1", self.config.server_port,
@@ -269,9 +271,12 @@ class BitNetManager:
                 self.active_family = pack.family
                 self.active_runtime = release.runtime
                 self.active_backend = "cuda" if layers else "cpu"
+                if measurement is not None:
+                    measurement["runtime_digests"].append(release.digest)
                 return supervise(
                     self._proc,
-                    lambda process: self._ready_and_complete(process, port, token, payload, deadline),
+                    lambda process: self._ready_and_complete(process, port, token, payload, deadline,
+                                                             measurement),
                     lambda: self._checkpoint(deadline), capacity * MIB,
                     pause=self.paused, wait=lambda: self._wait_paused(deadline),
                 )
@@ -310,7 +315,8 @@ class BitNetManager:
         except (ModelError, OSError):
             return False
 
-    def complete(self, messages, *, temperature=None, max_tokens=None, purpose="proposals", deadline=None):
+    def complete(self, messages, *, temperature=None, max_tokens=None, purpose="proposals",
+                 deadline=None, measurement=None):
         self._limits()
         config = self.config
         limit = config.max_tokens if max_tokens is None else max_tokens
@@ -364,12 +370,13 @@ class BitNetManager:
                                                         accelerator_deadline, capacity)
                         if accelerated is not None:
                             return self._run(pack, model, *accelerated, payload,
-                                             accelerator_deadline, capacity)
+                                             accelerator_deadline, capacity, measurement)
                     except (RuntimeFailure, ModelTimeout):
                         self._checkpoint(deadline)
                         logger.warning("The optional accelerator failed. Retry inference on the CPU.")
                     try:
-                        return self._run(pack, model, cpu_binary, 0, None, payload, deadline, capacity)
+                        return self._run(pack, model, cpu_binary, 0, None, payload,
+                                         deadline, capacity, measurement)
                     except RuntimeFailure as exc:
                         self._checkpoint(deadline)
                         last_failure = exc

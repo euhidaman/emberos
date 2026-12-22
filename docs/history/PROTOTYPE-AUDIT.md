@@ -1,6 +1,6 @@
 # EmberOS-Windows — audit prototipe, 11 Desember 2026
 
-Basis audit adalah checkout lokal codex/windows-prototype, pengujian pengguna atas paket 20261210, sepuluh bagian Local_Agentic_Operating_Layer_Visual_Guide.docx beserta delapan ilustrasinya, dan pesan mentor yang dibagikan di chat. Ilustrasi pada dokumen adalah rancangan. Belum ada rekaman pengukuran latensi atau video demo pembanding yang dapat diuji di sini. Audit ini tidak mengubah backend, routing, kebijakan, atau desain chat.
+Basis audit adalah checkout lokal cabang prototipe Windows, pengujian pengguna atas paket 20261210, sepuluh bagian Local_Agentic_Operating_Layer_Visual_Guide.docx beserta delapan ilustrasinya, dan pesan mentor yang dibagikan di chat. Ilustrasi pada dokumen adalah rancangan. Belum ada rekaman pengukuran latensi atau video demo pembanding yang dapat diuji di sini. Audit ini tidak mengubah backend, routing, kebijakan, atau desain chat.
 
 ## Dari pesan ke tindakan
 
@@ -17,7 +17,7 @@ Basis audit adalah checkout lokal codex/windows-prototype, pengujian pengguna at
 |---|---|---|
 | BitNet b1.58 2B-4T GGUF | Inferensi teks lokal lewat llama-server. Model yang sama dipakai untuk pemilihan handler bila diperlukan, chat, serta tugas tertentu seperti ringkasan dan pengelompokan konten. CPU-only sudah dilaporkan bekerja pada laptop. | scripts/download_model.py, config/default.json, emberos/bitnet_manager.py (start_server), emberos/agent.py (start dan _warmup_llm), emberos/llm_client.py |
 | all-MiniLM-L6-v2 | Membuat vektor untuk pencarian kemiripan percakapan di Chroma. Tidak menghasilkan jawaban chat atau memilih operasi. | emberos/memory.py, VectorStore.__init__, add, search. Identitas model dari source. Tidak ada trace pemuatan per-model dari laptop. |
-| Komponen lain | Python/psutil membaca RAM dan proses, SQLite menyimpan percakapan, Python mengelola file. Tidak ditemukan pemuatan model ketiga, model visi, Needle, SmolLM2, Laya, Kev, atau runner EdgeJev di jalur runtime Windows yang diperiksa. | emberos/context.py, emberos/tools.py, use_cases/system_queries.py, emberos/agent.py dan config. Paket transformers yang terpasang sendiri tidak membuktikan model lain dimuat. |
+| Komponen lain | Python/psutil membaca RAM dan proses, SQLite menyimpan percakapan, Python mengelola file. Tidak ditemukan pemuatan model ketiga, model visi, Needle, SmolLM2, model pembanding lain, atau runner evaluasi eksternal di jalur runtime Windows yang diperiksa. | emberos/context.py, emberos/tools.py, use_cases/system_queries.py, emberos/agent.py dan config. Paket transformers yang terpasang sendiri tidak membuktikan model lain dimuat. |
 
 ## Mengapa percakapan terasa kaku
 
@@ -37,9 +37,9 @@ Tiga contoh terakhir dan contoh listing diuji langsung pada fungsi router di Lin
 
 ## Posisi fine-tune SmolLM2
 
-Workspace terpisah Ember_Needle-Smollm memiliki scripts/intent_sft, emberos/intent_planner.py (generate_plan), needle_router.py, dan artefak terlatih experiments/intent/run2-135m-r16/Q4_K_M.gguf. Model dasarnya sendiri juga ada di models. Paket Windows tidak memuat artefak terlatih atau mengimpor planner tersebut. Menyalin GGUF atau mengganti nama model BitNet saja tidak cukup.
+Workspace eksperimen terpisah memiliki skrip pelatihan intent, planner, router, dan artefak GGUF hasil pelatihan. Model dasarnya juga tersedia di workspace tersebut. Paket Windows tidak memuat artefak terlatih atau mengimpor planner tersebut. Menyalin GGUF atau mengganti nama model BitNet saja tidak cukup.
 
-Jika diteruskan di ronde lain, siapkan runner CPU Windows yang kompatibel dengan GGUF SmolLM2 dan template pelatihannya. Panggil planner pada permintaan ambigu, validasi keluaran plan/clarify/no_action/unsupported dan dependensi langkah, lalu petakan worker ke handler Windows yang diizinkan. Pertahankan pemeriksaan scope, pratinjau, persetujuan dan Undo di kode tepercaya. Ukur akurasi terhadap aturan saat ini, penolakan yang tepat, waktu respons dan RAM di laptop sebelum menjadikannya default. Tidak ada integrasi yang dilakukan pada ronde ini.
+Pada saat audit, usulan tindak lanjut mencakup runner CPU Windows yang kompatibel dengan GGUF SmolLM2 dan template pelatihannya. Usulan tersebut mencakup pemanggilan planner pada permintaan ambigu, validasi keluaran plan/clarify/no_action/unsupported dan dependensi langkah, lalu pemetaan worker ke handler Windows yang diizinkan. Pemeriksaan scope, pratinjau, persetujuan dan Undo tetap menjadi syarat dalam kode tepercaya. Usulan pengujian mencakup pengukuran akurasi terhadap aturan saat ini, penolakan yang tepat, waktu respons dan RAM di laptop sebelum menjadikannya default. Tidak ada integrasi yang dilakukan pada ronde ini.
 
 ## Perbandingan dengan panduan mentor
 
@@ -49,8 +49,8 @@ Met menandai persyaratan sempit yang didukung bukti. Partial berarti sebagian te
 |---|---|---|---|
 | Aplikasi Windows terpisah dari browser, berjalan di laptop CPU-only | met | Pengguna membuka WPF melalui desktop/launch.cmd, menjalankan RAM dan alur 11 file di laptop CPU-only | Berlaku untuk perangkat dan build yang diuji |
 | Respons terasa langsung; sesuai video contoh mentor | cannot verify | Tampilan disetujui pengguna; DOCX menyebut target performa belum diukur | Video tidak tersedia sebagai artefak pembanding yang dapat diperiksa; ukur waktu respons dingin/hangat termasuk persentil |
-| Kerja di repo yang sama pada branch terpisah; review mentor sebelum merge | partial | Remote euhidaman/EmberOS-Windows, branch lokal codex/windows-prototype | Perubahan belum dipush; belum ada bukti PR/review/merge atau presentasi |
-| Aturan untuk kasus murah, model keputusan kecil opsional, keputusan terpisah dari eksekusi | partial | _route_special_intents, router.route, ToolRegistry | BitNet memilih sebagian handler; tidak ada evaluasi Laya/Kev/EdgeJev atau perbandingan dengan aturan dan abstention |
+| Kerja di repo yang sama pada branch terpisah; review mentor sebelum merge | partial | Remote euhidaman/EmberOS-Windows, cabang lokal prototipe Windows | Perubahan belum dipush; belum ada bukti PR/review/merge atau presentasi |
+| Aturan untuk kasus murah, model keputusan kecil opsional, keputusan terpisah dari eksekusi | partial | _route_special_intents, router.route, ToolRegistry | BitNet memilih sebagian handler; tidak ada evaluasi model pembanding atau perbandingan dengan aturan dan abstention |
 | Prioritas rendah, 1–2 thread awal, model dimuat sesuai perlu, jeda saat CPU/RAM tertekan, watcher folder dengan rescan bila overflow | not met | setup.ps1 memakai jumlah logical processor; agent.start melakukan warm-up; SystemContextMonitor melakukan polling | Tidak ditemukan rangkaian pembatasan, unload saat idle, dan watcher tersebut |
 | Core idle di bawah 150 MB, benchmark 8 GB/16 GB, tetap responsif saat kerja biasa | cannot verify | Pengujian CPU laptop tersedia; tidak ada pengukuran working set core yang memisahkan worker inferensi | Profil RAM, CPU, puncak, latensi, cold/warm, dan kedua kelas perangkat |
 | Privasi offline setelah instalasi | cannot verify | Endpoint model loopback dan Chroma lokal; unduhan dependensi/model saat setup | Uji cold start dengan cache lengkap dan jaringan mati, verifikasi telemetry serta koneksi keluar |

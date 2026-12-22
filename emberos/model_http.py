@@ -40,7 +40,7 @@ def completion_payload(messages, temperature, max_tokens, context_size):
             "max_tokens": max_tokens, "stream": False}
 
 
-def completion_text(body):
+def completion_text(body, measurement=None):
     if len(body) > MAX_RESPONSE_BYTES:
         raise ModelError("The local model response exceeds its size limit.")
     try:
@@ -58,6 +58,12 @@ def completion_text(body):
         # Native tool-call structures must never bypass the proposal parser.
         if message.get("tool_calls") or message.get("function_call"):
             raise ValueError("Unexpected native tool call")
+        if measurement is not None:
+            usage = data.get("usage")
+            tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+            if type(tokens) is int and tokens >= 0:
+                # Use the native response count. Byte budgets are not tokens.
+                measurement["reported_prompt_tokens"].append(tokens)
         return text
     except (TypeError, KeyError, ValueError, AttributeError, RecursionError) as exc:
         raise ModelError("Invalid or incomplete local model response.") from exc

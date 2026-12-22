@@ -35,12 +35,63 @@ Use the Python environment from the [quick start](../README.md#quick-start). In 
 | Native scope picker | WPF and Tk source checks. Native tests pending. | Tk source check. Native test pending. | Tk source check. Native test pending. |
 | Tray or menu access | Native test pending | Source check passed. Native test pending. | Source check passed. Native test pending. |
 | Compact task control | WPF XML and source checks passed. Native test pending. | Tk source check passed. Native test pending. | Tk source and loopback checks passed. Native window test pending. |
+| CPU latency and Stop evaluation | Native run pending | Native run pending | Real constrained model-free startup, read, Stop, and cleanup measurements passed. |
 
 The Linux integration tests use actual loopback services and copies of project files. Windows and macOS native results remain pending. The earlier Windows prototype evidence applies to its original build.
 
 The host reported CPU test 3178897 with Needle 3 and Cactus 4.2.2. It used 47 live capabilities, two CPU threads, and a 768 MiB child limit. The model selected uptime for a request about recent CPU load. No actions ran. The context check blocked a follow-up. Current model comprehension remains unverified.
 
 The registry offers native observation only after an authenticated manual grant. Native execution currently supports enabled two-state checkboxes. The service requires clear placement and an exact approval for each action. Focus, screen capture, clipboard access, and general input injection remain unavailable. Windows, macOS, and Wayland require native tests of permissions and placement.
+
+## Phase 12 CPU evaluation
+
+Follow the [benchmark guide](../benchmarks/README.md) for the model-free service runner and authorized model proposals. Run each native command on the matching OS. Keep evaluator evidence separate from service timing and prior fixture regressions.
+
+### Phase 12 observed results
+
+The Linux test used Python 3.11.4 on x86-64 with kernel `5.14.0-741.37.1.el9_9.0.1.x86_64`. The CPU was an AMD EPYC 9655. The host reported 810,951,446,528 bytes of RAM. The test used allowed logical CPUs 0 and 1 and a 4,294,967,296-byte address-space limit per process. The hash seed was 17 and the time zone was UTC.
+
+The Git base was `32265164f478aed9eabbc90f91cd7edde42534e1` with the Phase 12 changes. The copied service source digest was `f6e508203da27e053f4fc8545edd303d681c9a1295580fab60dc4d96ada88cd4`. The source copy used 964,829 bytes. The service used default CPU settings and no model packs. Native runtimes and drivers were unnecessary for these operations.
+
+The command used 10 cold starts, 10 warm samples per process, and a 1-second idle interval. It read the real copied `CONTRIBUTING.md` and compared the full response. It canceled separate read reviews and submitted actual CPU diagnostics. An approved summary request tested the absent-model denial. No destructive operation ran.
+
+| Measurement | Samples | Failures | Median | p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Startup to authenticated ready (ms) | 10 | 0 | 203.76 | 264.02 |
+| Warm authenticated status (ms) | 100 | 0 | 1.10 | 1.41 |
+| Read preview (ms) | 100 | 0 | 3.15 | 9.56 |
+| Approved document read, full API interval (ms) | 100 | 0 | 8.09 | 23.66 |
+| Preview cancel acknowledgement (ms) | 100 | 0 | 1.08 | 1.24 |
+| Stop before admission acknowledgement (ms) | 36 | 0 | 1.83 | 1.91 |
+| Active Stop acknowledgement (ms) | 64 | 0 | 1.85 | 1.94 |
+| Active Stop to observed quiescence (ms) | 64 | 0 | 3.94 | 4.16 |
+| Missing model denial after approval (ms) | 10 | 0 | 4.31 | 4.38 |
+| Idle CPU seconds per wall second | 10 | 0 | 0 | 0 |
+| Idle resident memory (bytes) | 10 | 0 | 40,288,256 | 40,325,120 |
+| Peak service resident memory (bytes) | 10 | 0 | 44,091,392 | 44,126,208 |
+| Local data and log footprint (bytes) | 10 | 0 | 53,825 | 53,825 |
+
+All 100 Stop attempts canceled their submissions or stopped active diagnostics. All ten services exited with code 0. No credential files remained. Twenty idle and final process checks found zero direct children and zero mapped libraries with the checked prefixes. These prefixes included CUDA, NVIDIA, Vulkan, ONNX Runtime, llama.cpp, and Cactus libraries. Peak memory used the Linux native high-water mark.
+
+A separate network trace used the same source digest, two cold starts, and ten warm samples. It found 5 loopback binds, 100 loopback connect attempts, and 664 send calls without explicit destinations. It found zero non-loopback IP attempts. Both services exited with code 0. The trace stayed in a disposable directory.
+
+### Phase 12 process and interruption checks
+
+The current monitor retains the private leader PID. It retries only a missing RSS field for at most 50 ms. It checks cancellation during the retry. The Linux child has a parent-death signal and a per-process address-space limit. The Needle worker also sets a POSIX CPU time limit. Windows applies the native job limits. macOS uses native process status and RSS checks. Their native behavior remains unverified.
+
+A separate experiment used 64 real Python children. Each child calculated the SHA-256 digest of a copy of the contributor guide. Each had a 256 MiB address-space limit. The experiment observed 59 absent RSS samples. In 49 of those samples, a second liveness check still reported a live child. The monitor made 90 retry checkpoint calls. The maximum observed resource check was 5.076 ms. All 64 children returned code 0 and the parent reaped each child.
+
+The RSS race is real. A persistent missing sample and POSIX CPU time exhaustion remain unverified. Periodic RSS and child checks can miss transient peaks. The existing regressions cover real memory excess, child creation, nonzero exits, timeout, Pause, Stop, stale approval, and recovery.
+
+Before the editorial review, three constrained full regression runs passed 288 tests each. The runs used seeds 17, 991, and 83. The second used America/Toronto. The third used reverse test order and a 1 ms Python thread interval. A fourth run on the final source copy used seed 31 and UTC. It passed all 288 tests. All 80 Python syntax checks passed. The earlier fixture-based tests remain in the regression total.
+
+The existing software voice regressions measured manual Stop acknowledgements of 0.56, 0.64, 0.52, and 0.58 ms. Paused dialogue acknowledgements were 1.02, 1.03, 1.04, and 1.03 ms. The model-free voice process and six software commands took 130.50, 127.12, 140.84, and 172.94 ms. These measurements concern controlled software events. Actual speech onset, acoustic playback silence, microphone, physical input, and inference latency remain unverified.
+
+### Phase 12 local model gaps
+
+The proposal evaluator accepts independently labelled authorized requests. It records actual ranked prefixes, selected schemas, response forms, tool accuracy, native call attempts, and available token counts. It uses the existing verified model routes and executes zero proposed actions. No authorized corpus or permitted live model run was available for this phase. The earlier MiniLM and Needle selection results have no new comparison. Live proposal quality, model memory, candidate recall beyond the current offers, and model latency remain unverified.
+
+Native Windows, macOS, ARM64, desktop permission, absent-driver installation, and real audio checks remain pending. The Linux address-space limit does not establish a native 4 GiB minimum.
 
 ## Phase 11 suggestions and note recovery
 
