@@ -53,7 +53,7 @@ Use the local native packages for your OS. The native observer loads its optiona
 
 Install the packages from local media for your Python version and CPU architecture. Use an interactive Windows session. On macOS, allow Accessibility access for the local Python process in System Settings. The native permission prompt can appear when you request the window list. macOS placement clearance requires an existing screen permission grant.
 
-On Linux, use the native AT-SPI service. X11 uses the local X11 library and the native window stack for overlap checks. Desktop actions also require the local XInput 2.2 library and notifications. Wayland supplies window-relative accessibility bounds when the application supports them. Global placement remains unverified on Wayland. Use the normal compositor permission controls.
+On Linux, use the native AT-SPI service. X11 uses the local X11 library and the native window stack for overlap checks. Desktop actions require one X11 screen, XRes 1.2 and XInput 2.2 notifications. The server must confirm the window owner. Release the pointer buttons before approval. If another window covers the target, clear the obstruction and request a new observation. Wayland supplies window-relative accessibility bounds when the application supports them. Global placement remains unverified on Wayland. Use the normal compositor permission controls.
 
 On macOS, desktop actions also require permission for Input Monitoring and screen placement. Use System Settings to grant these permissions to the authorized local Python process. Check the observation result if a permission is unavailable.
 
@@ -108,6 +108,8 @@ The voice process uses local CPU speech recognition and output. It starts when y
 - Select Mute microphone to cancel capture or recognition.
 - Select Read reply for speech output. Select Silence to stop output.
 
+Speech detection requests a pause. Check the task state for confirmation. If the service, task or pause changes before activation, select the voice control again. Mute and Stop cancel the current voice turn.
+
 Use Talk if echo cancellation is unavailable. Use the OS microphone permission prompt. Respect a denial of permission. Silence leaves an interrupted task paused.
 
 ### Local packs
@@ -130,7 +132,7 @@ The wheel directory must contain the dependencies for the selected platform. The
 
 Use trusted local ASR and TTS files. Verify their publisher license and file digests independently before use. The speech adapters check file presence. A trusted speech catalog and automatic digest checks remain pending.
 
-Copy the compatible ASR and TTS files to local directories. Use a 16 kHz streaming transducer with 80 feature dimensions. Keep the original Piper configuration that matches the voice.
+Copy the compatible ASR and TTS files to local directories. Use a 16 kHz streaming transducer with 80 feature dimensions. Keep the original Piper configuration that matches the voice. Use regular local files without links. The configuration limit is 4 MiB. The supported voice sample rate is 8,000 to 48,000 Hz.
 
 ```text
 models/voice/asr/tokens.txt
@@ -160,7 +162,7 @@ python -B -m emberos.cli talk
 python -B -m emberos.cli talk --listen --request-id REQUEST_ID
 ```
 
-Press Ctrl+C to mute. The CLI uses the shared dialogue path for a paused task. Review the recognized text and result.
+Press Ctrl+C to mute. The CLI uses the shared dialogue path for a paused task. Review the recognized text in the terminal. Confirm only if you want to send that draft for local interpretation. The default answer is No. The CLI cannot send a voice draft without an interactive terminal. Each action still requires its own permission check.
 
 ## Phase 07-desktop evidence and native acceptance
 

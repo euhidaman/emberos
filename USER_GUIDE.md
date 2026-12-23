@@ -36,6 +36,8 @@ python -B -m emberos.cli task-control resume REQUEST_ID
 python -B -m emberos.cli task-control interrupt REQUEST_ID
 ```
 
+A pause can outlast the original request connection. If the client shows an unknown outcome, check the task state before another request. Stop targets the active service task first. If a task has no result yet, Stop can also cancel its submission. A service restart invalidates old previews.
+
 Silence or unavailable inference leaves a task paused. Use `dialogue REQUEST_ID TEXT` to submit a follow-up to a paused task. Review a proposed revision after Stop. Approve its new preview separately.
 
 ## Review actions

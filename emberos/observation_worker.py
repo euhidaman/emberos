@@ -212,23 +212,24 @@ class Observer:
         reason = None
         if not complete:
             reason = "The observation is incomplete."
-        elif placement != "clear":
-            reason = "Desktop placement is blocked or unverified."
+        elif placement.status != "clear" or placement.identity is None:
+            reason = placement.detail or "Desktop placement is blocked or unverified."
         elif not any(control.checked is not None for control in controls):
             reason = "No supported enabled checkbox is visible."
         else:
             try:
                 with input_guard() as unchanged:
                     if not unchanged():
-                        reason = "Native input changed. Observe the window again."
+                        reason = "Native input occurred or is active. Observe the window again."
             except ObservationError as exc:
                 reason = str(exc)
             except Exception:
                 reason = "Native input takeover notifications are unavailable."
-        self.last = (ident, time.monotonic() + OBSERVATION_SECONDS, window, controls)
+        self.last = (ident, time.monotonic() + OBSERVATION_SECONDS, window, controls,
+                     placement, reason is None)
         result = {"observation_id": ident, "window": window.public(),
                   "controls": [control.public(window) for control in controls],
-                  "coordinate_space": self.reader.space, "placement": placement,
+                  "coordinate_space": self.reader.space, "placement": placement.status,
                   "complete": complete, "checkbox_execution": reason is None,
                   "valid_for_seconds": OBSERVATION_SECONDS}
         if reason:
@@ -241,7 +242,7 @@ class Observer:
         self.last = None  # A failed or consumed check needs a new observation.
         if last is None or last[0] != observation_id or time.monotonic() >= last[1]:
             raise ObservationError("The observation expired. Observe the window again.")
-        _, _, window, controls = last
+        _, _, window, controls, previous_placement, _ = last
         current = self._live(window)
         if control_id is None:
             self._scan(current, labels=False)
@@ -255,10 +256,12 @@ class Observer:
             target = expected.public(current)
         self._live(current)
         placement = self.reader.placement(current.reference, current.state)
+        if previous_placement.identity is not None and placement.identity != previous_placement.identity:
+            raise ObservationError("The native window identity changed. Observe the window again.")
         if time.monotonic() >= last[1]:
             raise ObservationError("The observation expired. Observe the window again.")
         return {"observation_id": observation_id, "target": target,
-                "process": current.process.public(), "placement": placement,
+                "process": current.process.public(), "placement": placement.status,
                 "coordinate_space": self.reader.space}
 
     def _fresh_control(self, window, expected, *, checked, complete_required=False, allow_previous=False):
@@ -272,12 +275,12 @@ class Observer:
             raise ObservationError("The control identity or state changed. Observe the window again.")
         return matches[0]
 
-    def _check_action(self, window, expected, checked, *, allow_previous=False):
+    def _check_action(self, window, expected, checked, placement, *, allow_previous=False):
         current = self._live(window)
         actual = self._fresh_control(current, expected, checked=checked, complete_required=True,
                                      allow_previous=allow_previous)
         self._live(current)
-        if (self.reader.placement(current.reference, current.state) != "clear"
+        if (self.reader.placement(current.reference, current.state) != placement
                 or not self._in_window(actual, current)
                 or self.reader.describe(actual.reference, labels=True) != expected.state
                 or self.reader.checkbox_state(actual.reference) is not actual.checked
@@ -292,7 +295,9 @@ class Observer:
                 or type(expires) not in (int, float) or not math.isfinite(expires)
                 or time.monotonic() >= min(last[1], expires)):
             raise ObservationError("The checkbox observation or approval expired.")
-        _, deadline, window, controls = last
+        _, deadline, window, controls, placement, offered = last
+        if not offered:
+            raise ObservationError("The observation does not permit a desktop action. Observe the window again.")
         expected = next((control for control in controls if control.ident == control_id), None)
         if (expected is None or expected.state.role != "checkbox"
                 or expected.state.enabled is not True or expected.checked is None
@@ -302,11 +307,11 @@ class Observer:
         unchanged = guard.__enter__()
         try:
             deadline = min(deadline, expires)
-            self._check_action(window, expected, expected.checked)
+            self._check_action(window, expected, expected.checked, placement)
             if not unchanged() or time.monotonic() >= deadline:
                 raise ObservationError("Input or approval changed. Request a new preview.")
             ticket = uuid4().hex
-            self.armed = (ticket, deadline, window, expected, checked, guard, unchanged)
+            self.armed = (ticket, deadline, window, expected, checked, placement, guard, unchanged)
             return {"ticket": ticket, "observation_id": observation_id,
                     "window": window.public(), "target": expected.public(window)}
         except BaseException:
@@ -318,7 +323,7 @@ class Observer:
         armed, self.armed = self.armed, None
         if armed is None or ticket != armed[0]:
             raise ObservationError("The desktop action ticket is unavailable.")
-        _, deadline, window, expected, checked, guard, unchanged = armed
+        _, deadline, window, expected, checked, placement, guard, unchanged = armed
         attempted = False
 
         def permitted():
@@ -328,7 +333,7 @@ class Observer:
         try:
             if not permitted():
                 raise ObservationError("Input or approval changed. Request a new preview.")
-            actual = self._check_action(window, expected, expected.checked)
+            actual = self._check_action(window, expected, expected.checked, placement)
             if not permitted():
                 raise ObservationError("Input or approval changed. Request a new preview.")
             def before_effect():
@@ -337,7 +342,7 @@ class Observer:
                 allowed = (not attempted and self._in_window(actual, current)
                            and self.reader.describe(actual.reference, labels=True) == expected.state
                            and self.reader.checkbox_state(actual.reference) is expected.checked
-                           and self.reader.placement(current.reference, current.state) == "clear"
+                           and self.reader.placement(current.reference, current.state) == placement
                            and process_identity(current.process.pid) == current.process
                            and permitted())
                 # No native action retry is permitted after admission.
@@ -353,7 +358,7 @@ class Observer:
             for attempt in range(VERIFY_ATTEMPTS):
                 if not permitted():
                     raise ObservationError("Input or approval changed during the action.")
-                observed = self._check_action(window, expected, checked, allow_previous=True)
+                observed = self._check_action(window, expected, checked, placement, allow_previous=True)
                 if not permitted():
                     raise ObservationError("Input or approval changed during the action.")
                 if observed.checked is checked:

@@ -5,6 +5,8 @@ import re
 import subprocess
 import sys
 
+import requests
+
 from emberos.local_access import api_post
 
 BASE = "#0b1933"
@@ -82,6 +84,76 @@ def dialogue_matches(reply, current, request_id, generation, pause_generation, d
             and current.get("request_id") == request_id
             and current.get("generation") == generation
             and current.get("pause_generation") == reply["pause_generation"])
+
+
+def submit_task(base, endpoint, payload, *, timeout=(3, None)):
+    """Return a terminal reply or an unknown outcome for the local submission."""
+    try:
+        response = api_post(f"{base}/{endpoint}", json=payload, timeout=timeout)
+        data = response.json()
+        if (isinstance(data, dict) and data.get("request_id") == payload["request_id"]
+                and data.get("service_epoch") == payload["service_epoch"]
+                and type(data.get("generation")) is int and data["generation"] > 0
+                and data.get("task_state") in ("completed", "stopped", "failed")):
+            return data.get("response", data.get("error", "(no response)")), "reply", data
+        if (400 <= response.status_code < 500 and isinstance(data, dict)
+                and "request_id" not in data and isinstance(data.get("error"), str)):
+            return f"[Error {response.status_code}] {data['error']}", "reply", {}
+    except (OSError, ValueError, requests.RequestException):
+        pass
+    return "The service did not confirm the request outcome. Check task state.", "unknown", {}
+
+
+def observe_submission(task, request_id, generation, outcome_unknown):
+    """Bind the observed generation and detect completion or replacement."""
+    if request_id is None:
+        return generation, False
+    if task.get("busy") and task.get("request_id") == request_id:
+        return task["generation"], False
+    last = task.get("last_task") or {}
+    if last.get("request_id") == request_id:
+        generation = last["generation"]
+        if outcome_unknown:
+            return generation, True
+    return generation, generation is not None and task.get("generation", 0) > generation
+
+
+def current_task_reply(task, reply):
+    """A newer task snapshot supersedes an older request reply."""
+    generation = task.get("generation", 0)
+    return (task.get("service_epoch") == reply["service_epoch"]
+            and generation <= reply["generation"]
+            and not (generation == reply["generation"] and task.get("busy")
+                     and task.get("request_id") != reply["request_id"]))
+
+
+def current_preview_reply(task, reply, canceled_request):
+    return (current_task_reply(task, reply)
+            and bool(reply.get("pending_confirmation"))
+            and isinstance(reply.get("approval_id"), str)
+            and reply["request_id"] != canceled_request
+            and not (task.get("generation") == reply["generation"]
+                     and not task.get("busy") and not task.get("has_preview")))
+
+
+def control_target(task, service_busy, request_id, generation, approval_request, approval_generation):
+    """Select the actual service task before a local submission or preview."""
+    if service_busy:
+        return task["request_id"], task["generation"]
+    if request_id is not None:
+        return request_id, generation
+    if approval_request is not None:
+        return approval_request, approval_generation
+    if task.get("has_preview"):
+        last = task["last_task"]
+        return last["request_id"], last["generation"]
+    return None, None
+
+
+def task_can_stop(task, service_busy, request_id, approval_id):
+    if service_busy:
+        return bool(task.get("display", {}).get("can_stop"))
+    return bool(request_id or approval_id or task.get("has_preview"))
 
 
 class TaskEvents:

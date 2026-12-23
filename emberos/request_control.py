@@ -228,6 +228,7 @@ class AgentServer(ThreadingHTTPServer):
                     or "display_response" not in pending):
                 return None
             result = {"request_id": self._last_task["request_id"], "generation": self._last_task["generation"],
+                      "service_epoch": self.service_epoch,
                       "approval_id": self.approval_id, "response": pending["display_response"]}
             if pending["action"] == "undo_last":
                 result["record_count"] = len(pending["params"]["ids"])

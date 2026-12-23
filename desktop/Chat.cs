@@ -26,6 +26,8 @@ internal sealed class EmberChat
     StackPanel approval;
     bool busy;
     string activeRequest;
+    long? activeGeneration;
+    bool outcomeUnknown;
     string approvalId;
     string approvalRequest;
     long approvalGeneration;
@@ -33,7 +35,7 @@ internal sealed class EmberChat
     readonly CompactControl compact;
     readonly CancellationTokenSource eventsClosed = new CancellationTokenSource();
     Dictionary<string,object> taskState = new Dictionary<string,object>();
-    string eventEpoch, finishedRequest, pendingControl, controlId;
+    string eventEpoch, finishedRequest, pendingControl, controlId, controlTarget;
     long eventSequence = -1, latestGeneration;
     Window historyWindow, scopeWindow;
     MemoryPanel memoryPanel;
@@ -371,10 +373,7 @@ internal sealed class EmberChat
         talk.IsEnabled = mode != "muting";
         System.Windows.Automation.AutomationProperties.SetName(talk,
             voiceCapture ? (string)talk.Content : "Push to talk");
-        foreach (string name in new[]{"Memory","Organize","Undo"})
-            Find<Button>(name).IsEnabled = !voiceCapture && !busy && !serviceBusy && !conversationPending;
         UpdateDialogueControls();
-        if (approval != null) approval.IsEnabled = !voiceCapture && !busy && !serviceBusy && !conversationPending;
         Find<Button>("VoiceListen").IsEnabled = mode == "idle";
         Find<Button>("VoiceRead").Content = voiceSpeech ? "Silence" : "Read reply";
         Find<Button>("VoiceRead").IsEnabled = voiceSpeech || (mode == "idle" && lastReply != null);
@@ -393,8 +392,9 @@ internal sealed class EmberChat
         var pause = Find<Button>("PauseTask");
         bool canResume = Flag(view,"can_resume");
         pause.Content = canResume ? "Resume" : "Pause";
-        pause.IsEnabled = occupied && serviceConnected && pendingControl == null &&
+        pause.IsEnabled = serviceBusy && serviceConnected && pendingControl == null &&
             (Flag(view,"can_pause") || (canResume && dialogueId == null && !voiceCapture));
+        Find<Button>("StopTask").IsEnabled = CanStopTask();
         Find<Button>("NewConversation").IsEnabled = serviceConnected && !occupied && !voiceCapture && !conversationPending;
         Find<Button>("ShareWindow").IsEnabled = serviceConnected && !occupied && !voiceCapture &&
             !conversationPending && !scopePending;
@@ -402,11 +402,11 @@ internal sealed class EmberChat
         Find<Button>("ReviewDesktopActions").IsEnabled = serviceConnected && !occupied
             && !voiceCapture && !conversationPending && !scopePending;
         Find<Button>("ReviewPreview").IsEnabled = serviceConnected && !occupied && !voiceCapture
-            && !previewPending && approvalId == null && Flag(taskState,"has_preview");
+            && !previewPending && approvalId == null && pendingControl == null && Flag(taskState,"has_preview");
         foreach (string name in new[]{"Memory","Organize","Undo"})
-            Find<Button>(name).IsEnabled = !occupied && !voiceCapture && !conversationPending;
+            Find<Button>(name).IsEnabled = serviceConnected && !occupied && !voiceCapture && !conversationPending;
         if (approval != null)
-            approval.IsEnabled = !occupied && !voiceCapture && !conversationPending && pendingControl == null;
+            approval.IsEnabled = serviceConnected && !occupied && !voiceCapture && !conversationPending && pendingControl == null;
         Find<Button>("VoiceRead").IsEnabled = voiceSpeech || (!voiceCapture && lastReply != null);
         Find<Button>("VoiceDuplex").IsEnabled = !voiceSpeech && !voiceCapture && lastReply != null;
         if (revisionButton != null)
@@ -656,6 +656,8 @@ internal sealed class EmberChat
             voiceQueryAtStart = queryRevision;
             pendingVoiceCommand = json.Serialize(new {
                 action=action, generation=voiceGeneration, request_id=voiceTaskAtStart,
+                service_epoch=eventEpoch, task_generation=latestGeneration,
+                pause_generation=serviceBusy ? Field(taskState,"pause_generation") : null,
                 text=message == null ? null : message.Substring(0, Math.Min(400, message.Length))
             });
             if (action == "listen" || action == "listen_onset")
@@ -754,7 +756,8 @@ internal sealed class EmberChat
                         string epoch = data["epoch"] as string;
                         long sequence = Convert.ToInt64(data["sequence"]);
                         var task = Map(data,"task");
-                        if (String.IsNullOrEmpty(epoch) || sequence < 0 || task == null)
+                        if (String.IsNullOrEmpty(epoch) || sequence < 0 || task == null ||
+                                !Object.Equals(Field(task,"service_epoch"),epoch))
                             throw new InvalidDataException("Invalid task event.");
                         ApplyTaskEvent(epoch,sequence,task);
                     }
@@ -771,15 +774,66 @@ internal sealed class EmberChat
         }
     }
 
+    void ClearSubmission() {
+        activeRequest = null;
+        activeGeneration = null;
+        busy = outcomeUnknown = false;
+    }
+
+    void ClearControl() {
+        controlId = controlTarget = pendingControl = null;
+    }
+
+    void ReconcileSubmission() {
+        if (activeRequest == null) return;
+        long generation = Convert.ToInt64(Field(taskState,"generation") ?? 0);
+        if (serviceBusy && Object.Equals(Field(taskState,"request_id"),activeRequest)) {
+            activeGeneration = generation;
+            return;
+        }
+        var last = Map(taskState,"last_task");
+        if (Object.Equals(Field(last,"request_id"),activeRequest)) {
+            activeGeneration = Convert.ToInt64(last["generation"]);
+            if (outcomeUnknown) {
+                ClearSubmission();
+                return;
+            }
+        }
+        if (activeGeneration.HasValue && generation > activeGeneration.Value)
+            ClearSubmission();
+    }
+
+    bool CurrentTaskReply(Dictionary<string,object> reply) {
+        long generation = Convert.ToInt64(Field(taskState,"generation") ?? 0);
+        long replyGeneration = Convert.ToInt64(reply["generation"]);
+        return Object.Equals(Field(taskState,"service_epoch"),reply["service_epoch"]) &&
+            generation <= replyGeneration &&
+            !(generation == replyGeneration && Flag(taskState,"busy") &&
+              !Object.Equals(Field(taskState,"request_id"),reply["request_id"]));
+    }
+
+    bool CurrentPreviewReply(Dictionary<string,object> reply) {
+        return CurrentTaskReply(reply) && Flag(reply,"pending_confirmation") &&
+            Field(reply,"approval_id") is string && !Object.Equals(reply["request_id"],voiceCanceledRequest) &&
+            !(Convert.ToInt64(Field(taskState,"generation") ?? 0) == Convert.ToInt64(reply["generation"]) &&
+              !Flag(taskState,"busy") && !Flag(taskState,"has_preview"));
+    }
+
+    bool CanStopTask() {
+        if (serviceBusy) return Flag(Map(taskState,"display"),"can_stop");
+        return busy || approvalId != null || Flag(taskState,"has_preview");
+    }
+
     void ApplyTaskEvent(string epoch, long sequence, Dictionary<string,object> task) {
         if (epoch == eventEpoch && (sequence < eventSequence
                 || Convert.ToInt64(task["generation"]) < latestGeneration)) return;
         if (epoch != eventEpoch) latestGeneration = Convert.ToInt64(task["generation"]);
         if (eventEpoch != null && epoch != eventEpoch) {
             queryRevision++;
-            activeRequest = finishedRequest = null;
-            busy = false;
-            dialogueId = lastReply = pendingControl = controlId = null;
+            ClearSubmission();
+            finishedRequest = voiceCanceledRequest = null;
+            dialogueId = lastReply = null;
+            ClearControl();
             ClearApproval();
             ClearRevision();
             MuteVoice();
@@ -791,9 +845,10 @@ internal sealed class EmberChat
                 !Object.Equals(Field(before,"conversation_generation"),task["conversation_generation"])
                 && !conversationPending) {
             queryRevision++;
-            activeRequest = null;
-            busy = false;
-            dialogueId = lastReply = pendingControl = controlId = null;
+            ClearSubmission();
+            finishedRequest = voiceCanceledRequest = null;
+            dialogueId = lastReply = null;
+            ClearControl();
             ClearApproval();
             ClearRevision();
             MuteVoice();
@@ -811,6 +866,7 @@ internal sealed class EmberChat
         serviceConnected = true;
         taskState = task;
         serviceBusy = Flag(task,"busy");
+        ReconcileSubmission();
         if (Object.Equals(task["task_state"],"stopping") ||
                 (Flag(before,"busy") && !serviceBusy && Object.Equals(Field(Map(task,"last_task"),"task_state"),"stopped")))
             MuteVoice();
@@ -821,15 +877,19 @@ internal sealed class EmberChat
         if (approvalRequest != null && (generation > approvalGeneration ||
                 (generation == approvalGeneration && !serviceBusy && !Flag(task,"has_preview"))))
             ClearApproval();
+        if (controlTarget != null && controlTarget != CurrentControlTarget()) ClearControl();
         if (revisionOffer != null && generation > Convert.ToInt64(revisionOffer["task_generation"]))
             ClearRevision();
-        if (dialogueId != null && !Object.Equals(task["task_state"],"paused")
-                && !Object.Equals(task["task_state"],"pausing")) {
+        if (dialogueId != null && ((!Object.Equals(task["task_state"],"paused")
+                && !Object.Equals(task["task_state"],"pausing"))
+                || !Object.Equals(task["request_id"],Field(before,"request_id")))) {
             dialogueId = lastReply = null;
         }
         paused = serviceBusy && Object.Equals(task["task_state"],"paused");
-        if (!busy || Object.Equals(activeRequest,task["request_id"]))
+        if (serviceBusy || !busy)
             Find<TextBlock>("Status").Text = Convert.ToString(Field(Map(task,"display"),"title"));
+        else if (outcomeUnknown)
+            Find<TextBlock>("Status").Text = "Request outcome unknown";
         UpdateDialogueControls();
         RenderCompact();
         if (!Object.Equals(Field(before,"busy"),task["busy"]) ||
@@ -850,13 +910,13 @@ internal sealed class EmberChat
         bool active = busy || serviceBusy;
         bool review = approvalId != null || Flag(taskState,"has_preview");
         bool canPause = Flag(view,"can_pause"), canResume = Flag(view,"can_resume");
-        bool canStop = Flag(view,"can_stop") || busy;
+        bool canStop = CanStopTask();
         string title = Convert.ToString(Field(view,"title") ?? Find<TextBlock>("Status").Text);
         string actionTitle = Convert.ToString(Field(view,"action") ?? "Local request");
         var progress = Map(taskState,"progress");
         if (!active) canPause=canResume=false;
-        if (busy && !Object.Equals(Field(taskState,"request_id"),activeRequest)) {
-            title = "Submit request";
+        if (busy && !serviceBusy) {
+            title = outcomeUnknown ? "Request outcome unknown" : "Submit request";
             actionTitle = "Local request";
             progress = null;
             canPause = canResume = false;
@@ -869,8 +929,8 @@ internal sealed class EmberChat
         if (pendingControl == "interrupt") title = "Stop requested";
         else if (pendingControl == "pause") title = "Pause requested";
         else if (pendingControl == "resume") title = "Resume requested";
-        if (result != null) {
-            active = false;
+        if (active || review) terminalId = null;
+        if (result != null && !active) {
             review = approvalId != null;
             title = Find<TextBlock>("Status").Text;
             actionTitle = Convert.ToString(Field(result,"action_title") ?? "Local request");
@@ -924,7 +984,8 @@ internal sealed class EmberChat
     }
 
     async Task FetchPreview() {
-        if (previewPending || busy || serviceBusy || approvalId != null || !Flag(taskState,"has_preview")) return;
+        if (!serviceConnected || previewPending || busy || serviceBusy || approvalId != null
+                || pendingControl != null || !Flag(taskState,"has_preview")) return;
         var last = Map(taskState,"last_task");
         long revision = queryRevision;
         previewPending = true;
@@ -935,7 +996,9 @@ internal sealed class EmberChat
                 response.EnsureSuccessStatusCode();
                 var data = json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
                 if (revision != queryRevision || busy || serviceBusy || pendingControl != null ||
-                    !Flag(taskState,"has_preview") || approvalId != null ||
+                    !serviceConnected || !Flag(taskState,"has_preview") || approvalId != null ||
+                    !Object.Equals(Field(data,"service_epoch"),eventEpoch) ||
+                    Object.Equals(voiceCanceledRequest,data["request_id"]) ||
                     !Object.Equals(Field(last,"request_id"),data["request_id"]) ||
                     Convert.ToInt64(taskState["generation"]) != Convert.ToInt64(data["generation"]))
                     throw new InvalidOperationException("The preview changed.");
@@ -968,21 +1031,46 @@ internal sealed class EmberChat
         await ControlTask(action);
     }
 
+    string CurrentControlTarget() {
+        if (serviceBusy) return Field(taskState,"request_id") as string;
+        return activeRequest ?? approvalRequest ??
+            (Flag(taskState,"has_preview") ? Field(Map(taskState,"last_task"),"request_id") as string : null);
+    }
+
+    void SettleCanceledSubmission(string target, string message, bool beforeStart=false) {
+        if (activeRequest != target) return;
+        ClearSubmission();
+        finishedRequest = target;
+        if (Object.Equals(Field(taskState,"request_id"),target)) {
+            serviceBusy = paused = false;
+        }
+        if (!serviceBusy) {
+            lastReply = null;
+            Find<TextBlock>("Status").Text = beforeStart ? "Stopped before start" : message;
+        }
+        UpdateDialogueControls();
+        if (beforeStart && !serviceBusy && !Flag(taskState,"has_preview"))
+            RenderCompact(new Dictionary<string,object>(),target);
+        else RenderCompact();
+    }
+
     async Task ControlTask(string action) {
         var observed = serviceBusy ? taskState : Map(taskState,"last_task");
-        string target = activeRequest ?? approvalRequest ?? Field(observed,"request_id") as string;
-        if (target == null) {
+        string target = CurrentControlTarget();
+        if (target == null || eventEpoch == null) {
             Find<TextBlock>("Hint").Text = "No active task or preview.";
             return;
         }
-        long? generation = Object.Equals(Field(observed,"request_id"),target) ?
-            (long?)Convert.ToInt64(observed["generation"]) : null;
+        long? generation = serviceBusy ? (long?)Convert.ToInt64(observed["generation"]) :
+            target == activeRequest ? activeGeneration :
+            target == approvalRequest ? approvalGeneration : Convert.ToInt64(observed["generation"]);
         string epoch = eventEpoch;
         bool unregistered = action == "interrupt" && target == activeRequest && !generation.HasValue;
         object pause = action == "interrupt" ? null : Field(observed,"pause_generation");
         long revision = queryRevision;
         string ident = Guid.NewGuid().ToString("N");
         controlId = ident;
+        controlTarget = target;
         pendingControl = action;
         UpdateDialogueControls();
         RenderCompact();
@@ -991,24 +1079,30 @@ internal sealed class EmberChat
                 using (var timeout = new CancellationTokenSource(3000))
                 using (var body = new StringContent(json.Serialize(new { request_id=target, service_epoch=epoch }),Encoding.UTF8,"application/json"))
                 using (var response = await client.PostAsync("cancel-submission",body,timeout.Token)) {
+                    if (response.StatusCode == System.Net.HttpStatusCode.Conflict) {
+                        var state = await TaskStatus();
+                        if (revision != queryRevision || (controlId != ident && activeRequest != target)) return;
+                        if (Object.Equals(state["service_epoch"],epoch) && !Object.Equals(state["request_id"],target)) {
+                            SettleCanceledSubmission(target,"The submission is no longer current.");
+                            return;
+                        }
+                    }
                     response.EnsureSuccessStatusCode();
                     var canceled = json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
-                    if (revision != queryRevision || controlId != ident) return;
+                    if (revision != queryRevision || (controlId != ident && activeRequest != target)) return;
                     if (!Object.Equals(canceled["request_id"],target)
-                            || (epoch != null && !Object.Equals(canceled["service_epoch"],epoch)))
+                            || !Object.Equals(canceled["service_epoch"],epoch))
                         throw new InvalidOperationException("Submission identity changed.");
-                    if (Object.Equals(canceled["state"],"canceled")) {
-                        if (activeRequest == target) activeRequest = null;
-                        finishedRequest = target;
-                        busy = false;
-                        lastReply = null;
-                        Find<TextBlock>("Status").Text = "Stopped before start";
-                        RenderCompact(canceled,target);
-                    } else if (Object.Equals(canceled["state"],"discarded")) {
+                    if (Object.Equals(canceled["state"],"discarded")) {
                         voiceCanceledRequest = target;
-                        ClearApproval();
+                        if (approvalRequest == target) ClearApproval();
                     }
-                    Find<TextBlock>("Hint").Text = (string)canceled["status"];
+                    string message = (string)canceled["status"];
+                    if (new[]{"canceled","discarded","ended"}.Contains(canceled["state"] as string))
+                        SettleCanceledSubmission(target,message,Object.Equals(canceled["state"],"canceled"));
+                    if (controlId == ident) Find<TextBlock>("Hint").Text = message;
+                    UpdateDialogueControls();
+                    RenderCompact();
                 }
                 return;
             }
@@ -1045,10 +1139,15 @@ internal sealed class EmberChat
             using (var body = new StringContent(json.Serialize(command),Encoding.UTF8,"application/json"))
             using (var response = await client.PostAsync("control",body,timeout.Token)) {
                 response.EnsureSuccessStatusCode();
+                var receipt = json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
                 if (revision != queryRevision || controlId != ident) return;
+                if (!Object.Equals(receipt["request_id"],target) ||
+                        Convert.ToInt64(receipt["generation"]) != Convert.ToInt64(current["generation"]) ||
+                        !Object.Equals(receipt["service_epoch"],epoch))
+                    throw new InvalidOperationException("Task control identity changed.");
                 if (control == "discard_preview") {
                     voiceCanceledRequest = target;
-                    ClearApproval();
+                    if (approvalRequest == target) ClearApproval();
                 }
                 Find<TextBlock>("Hint").Text = control == "discard_preview" ? "Preview canceled." :
                     action == "interrupt" ? "Stop requested." : action == "pause" ? "Pause requested." : "Resume requested.";
@@ -1058,7 +1157,7 @@ internal sealed class EmberChat
                 Find<TextBlock>("Hint").Text = "The service did not confirm the control. Check task state.";
         } finally {
             if (controlId == ident) {
-                controlId = pendingControl = null;
+                ClearControl();
                 UpdateDialogueControls();
                 RenderCompact();
             }
@@ -1380,7 +1479,7 @@ internal sealed class EmberChat
     }
 
     Task Review(string decision, int? fileIndex=null) {
-        if (approvalId == null || pendingControl != null) return Task.FromResult(0);
+        if (!serviceConnected || approvalId == null || pendingControl != null) return Task.FromResult(0);
         var payload = new Dictionary<string,object>{{"decision",decision},{"approval_id",approvalId},
             {"preview_request_id",approvalRequest},{"preview_generation",approvalGeneration}};
         if (fileIndex.HasValue) payload["file_index"] = fileIndex.Value;
@@ -1399,10 +1498,11 @@ internal sealed class EmberChat
     }
 
     async Task<bool> SendRequest(string message, string endpoint, Dictionary<string,object> payload) {
-        if (busy || serviceBusy || voiceCapture || conversationPending) return false;
+        if (!serviceConnected || busy || serviceBusy || voiceCapture || conversationPending) return false;
         if (serviceConnected && !payload.ContainsKey("service_epoch"))
             payload["service_epoch"] = eventEpoch;
         queryRevision++;
+        ClearControl();
         dialogueId=null;
         ClearRevision();
         voiceCanceledRequest=null;
@@ -1415,7 +1515,10 @@ internal sealed class EmberChat
         compactCollapsed=false;
         finishedRequest=null;
         activeRequest=Guid.NewGuid().ToString("N");
+        activeGeneration=null;
+        outcomeUnknown=false;
         string target = activeRequest;
+        string epoch = (string)payload["service_epoch"];
         approvalId=null;
         approvalRequest=null;
         paused=false;
@@ -1438,62 +1541,81 @@ internal sealed class EmberChat
         RenderCompact();
         Bubble(message,true,false);
         Dictionary<string,object> result = null;
+        bool definitive = false;
+        string answer;
         try {
             payload["request_id"] = target;
             using (var body=new StringContent(json.Serialize(payload),Encoding.UTF8,"application/json"))
             using (var response=await client.PostAsync(endpoint,body)) {
-                if (!response.IsSuccessStatusCode) {
-                    var failure=json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
-                    throw new InvalidOperationException(Convert.ToString(failure["error"]));
-                }
                 var data=json.Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
-                if (activeRequest != target || !Object.Equals(data["request_id"], target))
-                    throw new InvalidOperationException("Task ID mismatch.");
-                result=data;
-                latestGeneration = Math.Max(latestGeneration,Convert.ToInt64(data["generation"]));
-                object pending, token;
-                bool needsApproval = data.TryGetValue("pending_confirmation",out pending) && Object.Equals(pending,true);
-                bool canceledPreview = needsApproval && voiceCanceledRequest == target;
-                approvalId = needsApproval && !canceledPreview &&
-                    Convert.ToInt64(Field(taskState,"generation") ?? 0) <= Convert.ToInt64(data["generation"])
-                    && !(Object.Equals(Field(taskState,"generation"),data["generation"])
-                         && !Flag(taskState,"busy") && !Flag(taskState,"has_preview"))
-                    && data.TryGetValue("approval_id",out token) ? token as string : null;
-                approvalRequest = approvalId != null ? target : null;
-                approvalGeneration = Convert.ToInt64(data["generation"]);
-                lastReply=canceledPreview ? "Preview canceled." : (string)data["response"];
-                Find<Button>("VoiceRead").IsEnabled=!voiceCapture && !voiceSpeech;
-                Find<Button>("VoiceDuplex").IsEnabled=!voiceCapture && !voiceSpeech;
-                object count;
-                int recordCount = data.TryGetValue("record_count", out count) ? Convert.ToInt32(count) : 0;
-                Bubble(lastReply,false,approvalId != null,recordCount);
-                status.Text=Object.Equals(data["task_state"],"stopped") ? "Stopped" :
-                    (approvalId != null ? "Approval required" :
-                    (Object.Equals(data["task_state"],"failed") ? "Request failed" : "Request complete"));
+                if (activeRequest != target) return false;
+                if (Object.Equals(Field(data,"request_id"),target) &&
+                        Object.Equals(Field(data,"service_epoch"),epoch) &&
+                        Convert.ToInt64(Field(data,"generation") ?? 0) > 0 &&
+                        new[]{"completed","stopped","failed"}.Contains(Field(data,"task_state") as string)) {
+                    result=data;
+                    answer=Convert.ToString(Field(data,"response") ?? Field(data,"error") ?? "(no response)");
+                    definitive=true;
+                } else if ((int)response.StatusCode >= 400 && (int)response.StatusCode < 500 &&
+                        Field(data,"request_id") == null && Field(data,"error") is string) {
+                    answer=Convert.ToString(data["error"]);
+                    definitive=true;
+                } else {
+                    throw new InvalidDataException("Task identity or outcome unavailable.");
+                }
             }
-        } catch (Exception ex) {
-            if (activeRequest == target) {
-                Bubble("Request failed.\n"+ex.Message,false,false);
-                status.Text="Request failed";
-            }
-        } finally {
-            if (activeRequest == target) {
-                dot.BeginAnimation(UIElement.OpacityProperty,null);
-                finishedRequest=target;
-                activeRequest=null;
-                busy=false;
-                if (Object.Equals(Field(taskState,"request_id"),target)) serviceBusy=false;
-                paused=false;
-                if (pendingControl != "interrupt") controlId=pendingControl=null;
-                Find<Button>("StopTask").IsEnabled=true;
-                Find<Button>("Send").Visibility=Visibility.Visible;
-                Find<TextBlock>("Hint").Text="Press Enter to send a request.";
-                UpdateDialogueControls();
-                RenderCompact(result ?? new Dictionary<string,object>(),target);
-                if (window.IsActive) Find<TextBox>("Input").Focus();
-                await RefreshModelStatus();
+        } catch (Exception) {
+            answer="The service did not confirm the request outcome. Check task state.";
+        }
+        if (activeRequest != target) return false;
+        if (!definitive) {
+            outcomeUnknown=true;
+            ReconcileSubmission();
+            status.Text=busy && !serviceBusy ? "Request outcome unknown" :
+                Convert.ToString(Field(Map(taskState,"display"),"title") ?? "Ready");
+            Bubble(answer,false,false);
+            UpdateDialogueControls();
+            RenderCompact();
+            return false;
+        }
+
+        ClearSubmission();
+        if (controlTarget == target && pendingControl != "interrupt") ClearControl();
+        if ((result != null && !CurrentTaskReply(result)) ||
+                (result == null && (serviceBusy || Flag(taskState,"has_preview")))) {
+            if (result == null) Bubble(answer,false,false);
+            status.Text=Convert.ToString(Field(Map(taskState,"display"),"title"));
+            UpdateDialogueControls();
+            RenderCompact();
+            return false;
+        }
+        dot.BeginAnimation(UIElement.OpacityProperty,null);
+        finishedRequest=target;
+        if (result != null) {
+            latestGeneration=Math.Max(latestGeneration,Convert.ToInt64(result["generation"]));
+            serviceBusy=false;
+            paused=false;
+            bool needsApproval=Flag(result,"pending_confirmation");
+            if (needsApproval && voiceCanceledRequest == target) {
+                answer="Preview canceled.";
+            } else if (CurrentPreviewReply(result)) {
+                approvalId=Field(result,"approval_id") as string;
+                approvalRequest=target;
+                approvalGeneration=Convert.ToInt64(result["generation"]);
+            } else if (needsApproval) {
+                answer="The preview is no longer available.";
             }
         }
+        lastReply=result != null ? answer : null;
+        Bubble(answer,false,approvalId != null,Convert.ToInt32(Field(result,"record_count") ?? 0));
+        status.Text=Object.Equals(Field(result,"task_state"),"stopped") ? "Stopped" :
+            (approvalId != null ? "Approval required" :
+            (Object.Equals(Field(result,"task_state"),"completed") ? "Request complete" : "Request failed"));
+        Find<TextBlock>("Hint").Text="Press Enter to send a request.";
+        UpdateDialogueControls();
+        RenderCompact(result ?? new Dictionary<string,object>(),target);
+        if (window.IsActive) Find<TextBox>("Input").Focus();
+        await RefreshModelStatus();
         return result != null && !Object.Equals(Field(result,"task_state"),"failed");
     }
 

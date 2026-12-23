@@ -2,15 +2,17 @@
 from collections import deque
 import ctypes
 import ctypes.util
-import json
 import math
 import queue
 import threading
 import time
 
+from emberos.model_catalog import ModelError, regular_file
+from emberos.policy import parse_json
 from emberos.voice import FRAME_BYTES, FRAME_MS, SAMPLE_RATE
 
 ECHO_TAIL_SECONDS = 0.2
+ECHO_REFERENCE_FRAMES = 32
 MAX_OUTPUT_SECONDS = 30
 
 
@@ -39,6 +41,7 @@ def abort_stream(stream):
 def close_stream(stream):
     try:
         abort_stream(stream)
+        return time.monotonic()
     finally:
         try:
             stream.close(ignore_errors=False)
@@ -48,8 +51,32 @@ def close_stream(stream):
 
 def require_files(folder, names):
     for name in names:
-        if not (folder / name).is_file():
-            raise VoiceUnavailable("The local voice pack is incomplete.")
+        path = folder / name
+        try:
+            path, _ = regular_file(path)
+            with path.open("rb") as stream:
+                if not stream.read(1):
+                    raise VoiceUnavailable("The local voice pack is incomplete.")
+        except (FileNotFoundError, ModelError) as exc:
+            raise VoiceUnavailable("The local voice pack is incomplete. Use ordinary local files without links.") from exc
+        except OSError as exc:
+            raise VoiceUnavailable("Cannot read the local voice pack. Check file permissions.") from exc
+
+
+def read_speech_config(path):
+    try:
+        limit = 4 * 1024 * 1024
+        with path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise VoiceUnavailable("The speech configuration exceeds 4 MiB. Check the voice pack.")
+        data = parse_json(raw.decode("utf-8"))
+        rate = data["audio"]["sample_rate"]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise VoiceUnavailable("Invalid local speech configuration. Check the voice pack.") from exc
+    if type(rate) is not int or not 8000 <= rate <= 48000:
+        raise VoiceUnavailable("The voice has an unsupported sample rate.")
+    return data
 
 
 class SherpaRecognizer:
@@ -91,14 +118,14 @@ class PiperSynthesizer:
 
     def __init__(self, folder):
         require_files(folder, ("voice.onnx", "voice.onnx.json"))
+        data = read_speech_config(folder / "voice.onnx.json")
         try:
             import onnxruntime as ort
             from piper.config import PiperConfig
             from piper.voice import PiperVoice
         except ImportError as exc:
             raise VoiceUnavailable("The local Piper package is unavailable.") from exc
-        with (folder / "voice.onnx.json").open(encoding="utf-8") as stream:
-            config = PiperConfig.from_dict(json.load(stream))
+        config = PiperConfig.from_dict(data)
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         options.inter_op_num_threads = 1
@@ -224,7 +251,8 @@ def device_time(timing, attribute):
     """Map one PortAudio timestamp to the monotonic clock of this process."""
     stamp = getattr(timing, attribute)
     delta = stamp - timing.currentTime
-    if stamp == 0 or not math.isfinite(delta):
+    if (stamp == 0 or not math.isfinite(delta)
+            or abs(delta) > ECHO_REFERENCE_FRAMES * FRAME_MS / 1000):
         raise VoiceUnavailable("The audio device clock is unavailable.")
     return time.monotonic() + delta
 
@@ -234,12 +262,16 @@ class EchoReference:
 
     def __init__(self, rate):
         self.rate = rate
-        self.frames = deque(maxlen=32)
+        self.frames = deque(maxlen=ECHO_REFERENCE_FRAMES)
+        self.discarded_until = None
         self.lock = threading.Lock()
 
     def append(self, pcm, timing):
         start = device_time(timing, "outputBufferDacTime")
         with self.lock:
+            if len(self.frames) == self.frames.maxlen:
+                oldest, block = self.frames[0]
+                self.discarded_until = oldest + len(block) / (self.rate * 2)
             self.frames.append((start, pcm))
 
     def samples(self, start, count):
@@ -247,6 +279,8 @@ class EchoReference:
         # Copy samples whose device timestamps overlap this capture block.
         result = bytearray(count * 2)
         with self.lock:
+            if self.discarded_until is not None and start < self.discarded_until:
+                raise VoiceUnavailable("The echo reference expired. Select Talk.")
             blocks = tuple(self.frames)
         for rendered_at, pcm in blocks:
             offset = round((rendered_at - start) * self.rate)
@@ -281,7 +315,9 @@ class Microphone:
     def mute(self):
         with self.lock:
             if self.stream is not None:
-                abort_stream(self.stream)
+                stream = self.stream
+                self.stream = None
+                close_stream(stream)
 
     def record(self, utterance, current, opened, *, rate=None, echo=None, reference=None):
         if not current():
@@ -305,17 +341,21 @@ class Microphone:
                 failed.set()
                 raise self.device.CallbackAbort
 
-        stream = self.device.RawInputStream(
-            device=self.name, samplerate=rate, channels=1, dtype="int16",
-            blocksize=block_samples, latency="low", callback=callback,
-        )
+        stream = None
         try:
             with self.lock:
                 if not current():
                     return
+                stream = self.device.RawInputStream(
+                    device=self.name, samplerate=rate, channels=1, dtype="int16",
+                    blocksize=block_samples, latency="low", callback=callback,
+                )
                 self.stream = stream
+                if not current():
+                    return
                 stream.start()
-            opened()
+                if current():
+                    opened()
             deadline = time.monotonic() + 11
             pending = bytearray()
             conversion = None
@@ -341,8 +381,9 @@ class Microphone:
                 raise VoiceUnavailable("Audio capture timed out.")
         finally:
             with self.lock:
-                self.stream = None
-                close_stream(stream)
+                if stream is not None and self.stream is stream:
+                    self.stream = None
+                    close_stream(stream)
 
 
 class Playback:
@@ -359,23 +400,29 @@ class Playback:
         self.stream = None
         self.finished = None
         self.echo_reference = None
-        self.reference = deque(maxlen=10)
         self.quiet_after = 0.0
 
     def flush(self):
         with self.lock:
-            if self.stream is not None:
-                # Abort discards the device queue. Stop would drain it.
-                cutoff = time.monotonic()
-                try:
-                    abort_stream(self.stream)
-                finally:
-                    self.finished.set()
-                    if self.echo_reference is not None:
-                        self.echo_reference.discard_future(cutoff)
-            if self.reference:
-                self.quiet_after = max(self.quiet_after, time.monotonic() + ECHO_TAIL_SECONDS)
-            self.reference.clear()
+            self._release()
+
+    def _release(self):
+        # The caller owns the lock. Abort discards the device queue.
+        if self.stream is None:
+            return
+        stream = self.stream
+        self.stream = None
+        cutoff = time.monotonic()
+        try:
+            cutoff = close_stream(stream)
+        finally:
+            if self.echo_reference is not None:
+                self.echo_reference.discard_future(cutoff)
+            if self.quiet_after > cutoff:
+                self.quiet_after = max(self.quiet_after, cutoff + ECHO_TAIL_SECONDS)
+            self.echo_reference = None
+            self.finished.set()
+            self.finished = None
 
     def wait_quiet(self, canceled):
         with self.lock:
@@ -397,9 +444,9 @@ class Playback:
 
         def callback(outdata, count, timing, status):
             nonlocal offset
-            if not current() or status:
+            if not current() or status or count != rate * FRAME_MS // 1000:
                 outdata[:] = bytes(count * 2)
-                if status:
+                if current():
                     failed.set()
                 raise self.device.CallbackAbort
             block = pcm[offset:offset + count * 2]
@@ -409,43 +456,42 @@ class Playback:
                 if echo_reference is not None:
                     echo_reference.append(rendered, timing)
                 # Use the DAC time for the last reference block.
-                tail = max(0.0, timing.outputBufferDacTime - timing.currentTime)
+                delay = timing.outputBufferDacTime - timing.currentTime
+                if not math.isfinite(delay) or delay > MAX_OUTPUT_SECONDS:
+                    raise VoiceUnavailable("The audio device clock is unavailable.")
+                tail = max(0.0, delay)
                 self.quiet_after = time.monotonic() + tail + count / rate + ECHO_TAIL_SECONDS
             except VoiceUnavailable:
                 outdata[:] = bytes(count * 2)
                 failed.set()
                 raise self.device.CallbackAbort
             outdata[:] = rendered
-            self.reference.append(block)
             if offset == len(pcm):
                 raise self.device.CallbackStop
 
-        stream = self.device.RawOutputStream(
-            device=self.name, samplerate=rate, channels=1, dtype="int16",
-            blocksize=rate * FRAME_MS // 1000, latency="low",
-            callback=callback, finished_callback=finished.set,
-        )
+        stream = None
         try:
             with self.lock:
                 if not current():
                     return
+                stream = self.device.RawOutputStream(
+                    device=self.name, samplerate=rate, channels=1, dtype="int16",
+                    blocksize=rate * FRAME_MS // 1000, latency="low",
+                    callback=callback, finished_callback=finished.set,
+                )
                 self.stream = stream
                 self.finished = finished
                 self.echo_reference = echo_reference
+                if not current():
+                    return
                 stream.start()
-            if not finished.wait(len(pcm) / (rate * 2) + 2):
-                raise VoiceUnavailable("Audio output timed out.")
-            if failed.is_set() and current():
+            deadline = time.monotonic() + len(pcm) / (rate * 2) + 2
+            while current() and not finished.wait(FRAME_MS / 1000):
+                if time.monotonic() >= deadline:
+                    raise VoiceUnavailable("Audio output timed out.")
+            if failed.is_set():
                 raise VoiceUnavailable("Audio output failed.")
         finally:
             with self.lock:
-                self.stream = None
-                self.finished = None
-                self.echo_reference = None
-                cutoff = time.monotonic()
-                try:
-                    close_stream(stream)
-                finally:
-                    if echo_reference is not None:
-                        echo_reference.discard_future(cutoff)
-                    self.reference.clear()
+                if stream is not None and self.stream is stream:
+                    self._release()

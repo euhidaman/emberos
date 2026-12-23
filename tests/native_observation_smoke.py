@@ -30,6 +30,8 @@ def linux_isolated(expiry, execute):
     tools = {name: shutil.which(name) for name in ("Xvfb", "xauth", "dbus-run-session", "zenity")}
     if not all(tools.values()):
         raise RuntimeError("Install the local Xvfb, xauth, D-Bus and Zenity packages.")
+    if execute and not shutil.which("xprop"):
+        raise RuntimeError("Install the local xprop tool for the X11 identity check.")
     os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:2])
     soft, hard = resource.getrlimit(resource.RLIMIT_AS)
     limit = min([4 * 1024**3] + [value for value in (soft, hard) if value != resource.RLIM_INFINITY])
@@ -164,7 +166,7 @@ def checkbox_target(evidence):
     return targets[0]
 
 
-def x11_takeover(evidence, click=False):
+def x11_takeover(evidence, click=False, button_down=None):
     """Deliver a real XInput event to the private test display."""
     import ctypes as C
     x = C.CDLL("libX11.so.6")
@@ -186,9 +188,155 @@ def x11_takeover(evidence, click=False):
         if click:
             assert test.XTestFakeButtonEvent(display, 1, 1, 0)
             assert test.XTestFakeButtonEvent(display, 1, 0, 0)
+        elif button_down is not None:
+            assert test.XTestFakeButtonEvent(display, 1, int(button_down), 0)
         x.XSync(display, 0)
     finally:
         x.XCloseDisplay(display)
+
+
+def x11_client_windows(pids, bounds):
+    """Find the actual Zenity client windows on the private Xvfb root."""
+    import ctypes as C
+
+    x = C.CDLL("libX11.so.6")
+    D, W, I = C.c_void_p, C.c_ulong, C.c_int
+    windows = C.POINTER(W)
+    x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [C.c_char_p], D
+    x.XCloseDisplay.argtypes = [D]
+    x.XDefaultRootWindow.argtypes, x.XDefaultRootWindow.restype = [D], W
+    x.XQueryTree.argtypes = [D, W, C.POINTER(W), C.POINTER(W),
+                             C.POINTER(windows), C.POINTER(C.c_uint)]
+    x.XQueryTree.restype = I
+    x.XGetGeometry.argtypes = [D, W, C.POINTER(W), C.POINTER(I), C.POINTER(I),
+                               *([C.POINTER(C.c_uint)] * 4)]
+    x.XGetGeometry.restype = I
+    x.XFree.argtypes = [D]
+    display = x.XOpenDisplay(None)
+    assert display, "The private X11 display is unavailable."
+    children, count = windows(), C.c_uint()
+    try:
+        root, parent = W(), W()
+        assert x.XQueryTree(display, x.XDefaultRootWindow(display), C.byref(root),
+                            C.byref(parent), C.byref(children), C.byref(count))
+        matches = {}
+        for index in range(count.value):
+            window = children[index]
+            left, top = I(), I()
+            width, height, border, depth = (C.c_uint() for _ in range(4))
+            assert x.XGetGeometry(display, window, C.byref(root), C.byref(left), C.byref(top),
+                                  C.byref(width), C.byref(height), C.byref(border), C.byref(depth))
+            if (left.value + border.value, top.value + border.value,
+                    width.value, height.value) != tuple(bounds):
+                continue
+            value = subprocess.run(["xprop", "-id", hex(window), "-notype", "_NET_WM_PID"],
+                                   capture_output=True, text=True, check=True, timeout=5).stdout.strip()
+            prefix, _, pid = value.partition(" = ")
+            if prefix == "_NET_WM_PID" and pid.isdecimal() and int(pid) in pids:
+                assert int(pid) not in matches, "The test app has multiple client windows."
+                matches[int(pid)] = window
+        assert set(matches) == set(pids), matches
+        return matches
+    finally:
+        if children:
+            x.XFree(children)
+        x.XCloseDisplay(display)
+
+
+def test_x11_forged_window_pid(server, pid, launch, project, verifier, metrics):
+    """Reject false placement after a real X11 window property change."""
+    grant(server, pid)
+    observed = observation(server)
+    control = checkbox_target(observed)
+    review = checked(server, "POST", "/operations",
+                     checkbox_call(observed, control, not control["checked"]))
+    assert review["pending_confirmation"]
+    overlay = launch("--text-info", "--filename=" + str(project / "README.md"),
+                     "--checkbox=" + (project / "README.md").name)
+    try:
+        deadline = time.monotonic() + 10
+        while True:
+            rows = verifier.list_windows()["windows"]
+            matches = [row for row in rows if row["process"]["pid"] == overlay.pid]
+            if len(matches) == 1:
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError("The second native window did not appear.")
+            time.sleep(0.05)
+        assert tuple(matches[0]["bounds"]) == tuple(observed["window"]["bounds"])
+        windows = x11_client_windows((pid, overlay.pid), observed["window"]["bounds"])
+
+        def set_pid(window, owner):
+            subprocess.run(["xprop", "-id", hex(window), "-f", "_NET_WM_PID", "32c",
+                            "-set", "_NET_WM_PID", str(owner)], check=True, timeout=5)
+
+        count = len(server.agent.snapshot_mgr.desktop_action_history())
+        try:
+            # Exchange the two actual process IDs. The upper window now
+            # declares ownership by the lower window's process.
+            set_pid(windows[pid], overlay.pid)
+            set_pid(windows[overlay.pid], pid)
+            result = approve(server, review)
+            assert result["task_state"] == "failed", result
+            assert len(server.agent.snapshot_mgr.desktop_action_history()) == count
+        finally:
+            set_pid(windows[pid], pid)
+            set_pid(windows[overlay.pid], overlay.pid)
+    finally:
+        overlay.terminate()
+        overlay.wait(timeout=5)
+    assert independent_checkbox(verifier, pid, control) is control["checked"]
+    metrics["forged_x11_pid_rejected"] = True
+
+
+def test_blocked_observation_cannot_arm(server, pid, launch, project, verifier, metrics):
+    """Require a new observation after an overlap ends."""
+    from emberos.native_observation import ObservationError
+
+    overlay = launch("--text-info", "--filename=" + str(project / "README.md"),
+                     "--checkbox=" + (project / "README.md").name)
+    try:
+        choose(server, overlay.pid)
+        grant(server, pid)
+        blocked = observation(server)
+        assert blocked["placement"] == "blocked" and not blocked["checkbox_execution"]
+        control = next(item for item in blocked["controls"] if type(item.get("checked")) is bool)
+    finally:
+        overlay.terminate()
+        overlay.wait(timeout=5)
+    scope = server.agent.tools.desktop
+    try:
+        scope._call("prepare_checkbox", observation_id=blocked["observation_id"],
+                    control_id=control["control_id"], checked=not control["checked"],
+                    expires=time.monotonic() + 10)
+    except ObservationError as exc:
+        assert "does not permit" in str(exc), str(exc)
+    else:
+        raise AssertionError("The blocked observation armed an action.")
+    finally:
+        scope.close()
+    assert independent_checkbox(verifier, pid, control) is control["checked"]
+    metrics["blocked_observation_rejected_after_clearance"] = True
+
+
+def test_x11_held_button_blocks_action(server, pid, verifier, metrics):
+    """Reject an action while a pointer button is already down."""
+    grant(server, pid)
+    observed = observation(server)
+    control = checkbox_target(observed)
+    review = checked(server, "POST", "/operations",
+                     checkbox_call(observed, control, not control["checked"]))
+    assert review["pending_confirmation"]
+    count = len(server.agent.snapshot_mgr.desktop_action_history())
+    x11_takeover(observed, button_down=True)
+    try:
+        result = approve(server, review)
+        assert result["task_state"] == "failed", result
+        assert len(server.agent.snapshot_mgr.desktop_action_history()) == count
+    finally:
+        x11_takeover(observed, button_down=False)
+    assert independent_checkbox(verifier, pid, control) is control["checked"]
+    metrics["held_pointer_button_rejected"] = True
 
 
 def independent_checkbox(observer, pid, target):
@@ -602,6 +750,9 @@ def execution_checks(server, pid, launch_linux, metrics, launch, project, root, 
             overlay.terminate()
             overlay.wait(timeout=5)
         assert independent_checkbox(verifier, pid, current) is current["checked"]
+        test_x11_forged_window_pid(server, pid, launch, project, verifier, metrics)
+        test_blocked_observation_cannot_arm(server, pid, launch, project, verifier, metrics)
+        test_x11_held_button_blocks_action(server, pid, verifier, metrics)
         grant(server, pid)
         third = observation(server)
         current = checkbox_target(third)

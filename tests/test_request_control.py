@@ -464,7 +464,7 @@ class RealRequestControl(unittest.TestCase):
         response = api_get(base+"/preview",timeout=2)
         self.assertEqual(response.status_code,200)
         review = response.json()
-        for key in ("request_id","generation","approval_id","response"):
+        for key in ("request_id","generation","service_epoch","approval_id","response"):
             self.assertEqual(review[key],preview[key])
         session = self.agent.session_id
         self.assertEqual(self.post("/new-conversation",generation=start["task"]["generation"])[0],409)
@@ -508,6 +508,226 @@ class RealRequestControl(unittest.TestCase):
         code, preview = self.post("/operations",steps=steps,request_id=uuid4().hex)
         self.assertEqual(code,200)
         self.assertTrue(preview["pending_confirmation"])
+        self.assertTrue(all(path.is_file() for path in files))
+
+    def _desktop_operation(self, directory):
+        from uuid import uuid4
+        files = self.project_files(self.root / directory)
+        payload = {"steps": [{"id": "organize", "depends_on": [], "tool": "organize_folder",
+                              "params": {"folder": str(files[0].parent), "preview_only": False}}],
+                   "request_id": uuid4().hex, "service_epoch": self.server.service_epoch}
+        return files, payload
+
+    def _wait_for_desktop_job(self, request_id):
+        deadline = time.monotonic() + 3
+        while self.server.active_job() != request_id and time.monotonic() < deadline:
+            threading.Event().wait(0.01)
+        self.assertEqual(self.server.active_job(), request_id)
+        return self.agent.job_token
+
+    def _check_desktop_timeout(self, *, pause_event_first):
+        from emberos.desktop_control import (TaskEvents, submit_task, observe_submission,
+                                              control_target, task_can_stop)
+        from emberos.voice import LocalTaskClient
+
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        reader = TaskEvents(base)
+        initial = reader.next()["task"]
+        files, payload = self._desktop_operation("paused-request")
+        originals = {path.name: path.read_bytes() for path in files}
+        ident = payload["request_id"]
+        client = LocalTaskClient(self.server.server_port)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                # Hold the real agent at its entry lock until Pause reaches the job.
+                with self.agent._lock:
+                    answer = pool.submit(submit_task, base, "operations", payload, timeout=(2, 1))
+                    job = self._wait_for_desktop_job(ident)
+                    running = client.status()
+                    self.assertTrue(client.control("pause", running, None))
+                with job.condition:
+                    self.assertTrue(job.condition.wait_for(lambda: job.state == "paused", timeout=3))
+                paused = reader.next()["task"]
+                self.assertEqual(paused["task_state"], "paused")
+                observed = paused if pause_event_first else initial
+                generation, settled = observe_submission(observed, ident, None, False)
+                self.assertFalse(settled)
+
+                # This is a real read timeout on the outstanding HTTP request.
+                _, kind, data = answer.result(timeout=4)
+                self.assertEqual(kind, "unknown")
+                self.assertFalse(data)
+                generation, settled = observe_submission(observed, ident, generation, True)
+                self.assertFalse(settled)
+                self.assertTrue(task_can_stop(observed, observed["busy"], ident, None))
+                if not pause_event_first:
+                    self.assertEqual(control_target(observed, False, ident, generation, None, None),
+                                     (ident, None))
+                generation, settled = observe_submission(paused, ident, generation, True)
+                self.assertFalse(settled)
+                self.assertTrue(task_can_stop(paused, True, ident, None))
+                target, generation = control_target(paused, True, ident, generation, None, None)
+                self.assertEqual((target, generation), (job.ident, job.generation))
+                self.assertEqual(client.status()["task_state"], "paused")
+                stop = client.control_reply("interrupt", {
+                    "request_id": target, "generation": generation, "service_epoch": paused["service_epoch"]}, None)
+                self.assertEqual((stop["request_id"], stop["generation"]), (target, generation))
+                self.assertTrue(job.finished.wait(3))
+                ended = reader.next()["task"]
+                self.assertEqual(ended["last_task"]["task_state"], "stopped")
+                self.assertFalse(ended["has_preview"])
+                self.assertTrue(observe_submission(ended, ident, generation, True)[1])
+                self.assertFalse(task_can_stop(ended, False, None, None))
+            finally:
+                self.server.stop_for_shutdown()
+        self.assertEqual({path.name: path.read_bytes() for path in files}, originals)
+
+    def test_desktop_timeout_before_pause_event_keeps_stop_target(self):
+        self._check_desktop_timeout(pause_event_first=False)
+
+    def test_desktop_timeout_after_pause_event_keeps_stop_target(self):
+        self._check_desktop_timeout(pause_event_first=True)
+
+    def test_desktop_paused_request_keeps_original_http_reply(self):
+        from emberos.desktop_control import submit_task, current_preview_reply
+        from emberos.voice import LocalTaskClient
+
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        client = LocalTaskClient(self.server.server_port)
+        files, payload = self._desktop_operation("long-pause")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with self.agent._lock:
+                    answer = pool.submit(submit_task, base, "operations", payload)
+                    job = self._wait_for_desktop_job(payload["request_id"])
+                    self.assertTrue(client.control("pause", client.status(), None))
+                with job.condition:
+                    self.assertTrue(job.condition.wait_for(lambda: job.state == "paused", timeout=3))
+                paused = client.status()
+                self.assertFalse(answer.done())
+                self.assertTrue(client.control("resume", paused, None, pause_generation=paused["pause_generation"]))
+                _, kind, reply = answer.result(timeout=5)
+                self.assertEqual(kind, "reply")
+                self.assertTrue(current_preview_reply(client.status(), reply, None))
+                self.assertTrue(client.control("discard_preview", reply, None))
+                self.assertFalse(current_preview_reply(client.status(), reply, None))
+                self.assertTrue(all(path.is_file() for path in files))
+            finally:
+                self.server.stop_for_shutdown()
+
+    def _check_desktop_late_reply(self, *, newer_event_first):
+        from emberos.desktop_control import (TaskEvents, submit_task, observe_submission, current_task_reply,
+                                              current_preview_reply, control_target, task_can_stop)
+        from emberos.voice import LocalTaskClient
+
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        reader = TaskEvents(base)
+        client = LocalTaskClient(self.server.server_port)
+        initial = reader.next()["task"]
+        first_files, first = self._desktop_operation("first-request")
+        second_files, second = self._desktop_operation("second-request")
+        _, kind, reply = submit_task(base, "operations", first)
+        self.assertEqual(kind, "reply")
+        review = reader.next()["task"]
+        self.assertTrue(current_preview_reply(review, reply, None))
+        self.assertTrue(current_preview_reply(initial, reply, None))
+        if not newer_event_first:
+            self.assertTrue(current_task_reply(initial, reply))
+            self.assertEqual(control_target(initial, False, None, None, reply["request_id"], reply["generation"]),
+                             (reply["request_id"], reply["generation"]))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with self.agent._lock:
+                    answer = pool.submit(submit_task, base, "operations", second)
+                    job = self._wait_for_desktop_job(second["request_id"])
+                    current = reader.next()["task"]
+                    self.assertEqual(current["request_id"], job.ident)
+                    self.assertEqual(current["service_epoch"], reply["service_epoch"])
+                    self.assertGreater(current["generation"], reply["generation"])
+                    self.assertFalse(current_task_reply(current, reply))
+                    self.assertFalse(current_preview_reply(current, reply, None))
+                    # The previous request can disappear between consecutive snapshots.
+                    self.assertTrue(observe_submission(current, first["request_id"], None, False)[1])
+                    local_id = first["request_id"] if newer_event_first else None
+                    self.assertTrue(task_can_stop(current, True, local_id, reply["approval_id"]))
+                    target, generation = control_target(current, True, local_id, reply["generation"],
+                                                        reply["request_id"], reply["generation"])
+                    self.assertEqual((target, generation), (job.ident, job.generation))
+                    self.assertFalse(client.control("interrupt", reply, None))
+                    self.assertFalse(client.control("discard_preview", reply, None))
+                    stop = client.control_reply("interrupt", {
+                        "request_id": target, "generation": generation, "service_epoch": current["service_epoch"]}, None)
+                    self.assertEqual((stop["request_id"], stop["generation"]), (target, generation))
+                _, kind, stopped = answer.result(timeout=5)
+                self.assertEqual(kind, "reply")
+                self.assertEqual(stopped["task_state"], "stopped")
+                self.assertFalse(client.status()["has_preview"])
+            finally:
+                self.server.stop_for_shutdown()
+        self.assertTrue(all(path.is_file() for path in first_files + second_files))
+
+    def test_desktop_newer_task_event_before_late_reply_preserves_stop(self):
+        self._check_desktop_late_reply(newer_event_first=True)
+
+    def test_desktop_reply_before_newer_task_event_preserves_stop(self):
+        self._check_desktop_late_reply(newer_event_first=False)
+
+    def test_desktop_cancel_unknown_submission_after_replacement(self):
+        from emberos.desktop_control import submit_task, control_target, current_preview_reply
+        from emberos.voice import LocalTaskClient
+
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        _, first = self._desktop_operation("old-submission")
+        _, second = self._desktop_operation("replacement-submission")
+        _, kind, old = submit_task(base, "operations", first)
+        self.assertEqual(kind, "reply")
+        _, kind, replacement = submit_task(base, "operations", second)
+        self.assertEqual(kind, "reply")
+        code, _ = self.post("/cancel-submission", request_id=old["request_id"],
+                            service_epoch=old["service_epoch"])
+        self.assertEqual(code, 409)
+        client = LocalTaskClient(self.server.server_port)
+        state = client.status()
+        self.assertEqual(state["service_epoch"], old["service_epoch"])
+        self.assertNotEqual(state["request_id"], old["request_id"])
+        self.assertFalse(current_preview_reply(state, old, None))
+        self.assertTrue(current_preview_reply(state, replacement, None))
+        self.assertEqual(control_target(state, False, None, None, None, None),
+                         (replacement["request_id"], replacement["generation"]))
+
+    def test_desktop_restart_rejects_old_reply_and_preview(self):
+        from emberos.desktop_control import submit_task, current_task_reply, current_preview_reply, control_target
+        from emberos.voice import LocalTaskClient
+
+        port = self.server.server_port
+        base = f"http://127.0.0.1:{port}"
+        files, payload = self._desktop_operation("restart-request")
+        _, kind, reply = submit_task(base, "operations", payload)
+        self.assertEqual(kind, "reply")
+        self.assertTrue(current_preview_reply(self.server.task_status(), reply, None))
+        self.service_cleanup.close()
+        self.start_service(port)
+        client = LocalTaskClient(port)
+        current = client.status()
+        self.assertNotEqual(current["service_epoch"], reply["service_epoch"])
+        self.assertFalse(current_task_reply(current, reply))
+        self.assertFalse(current_preview_reply(current, reply, None))
+        self.assertEqual(control_target(current, False, None, None, None, None), (None, None))
+        self.assertFalse(client.control("discard_preview", reply, None))
+        self.assertEqual(self.decide(reply, service_epoch=reply["service_epoch"])[0], 409)
+        # The replacement service can reuse the same request ID and generation.
+        from emberos.local_access import api_get
+        payload["service_epoch"] = current["service_epoch"]
+        _, kind, replacement = submit_task(base, "operations", payload)
+        self.assertEqual(kind, "reply")
+        review = api_get(base + "/preview", timeout=2).json()
+        self.assertEqual(review["request_id"], reply["request_id"])
+        self.assertEqual(review["generation"], reply["generation"])
+        self.assertEqual(review["service_epoch"], current["service_epoch"])
+        self.assertNotEqual(review["service_epoch"], reply["service_epoch"])
+        self.assertNotEqual(review["approval_id"], reply["approval_id"])
+        self.assertEqual(self.decide(reply, service_epoch=reply["service_epoch"])[0], 409)
+        self.assertTrue(client.control("discard_preview", replacement, None))
         self.assertTrue(all(path.is_file() for path in files))
 
     def test_desktop_event_connections_are_bounded_and_wake(self):

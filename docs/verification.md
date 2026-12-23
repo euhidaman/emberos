@@ -303,7 +303,7 @@ python -B tests/native_observation_smoke.py --linux --execute
 python -B tests/native_observation_smoke.py --linux --execute --expiry
 ```
 
-Install the phase 08 local dependencies. Install the local XInput 2.2 and XTest libraries for the Linux execution check. The script starts Zenity with a copy of README.md and a native checkbox. It uses two allowed CPU cores and a 4 GiB address-space limit.
+Install the phase 08 local dependencies. Install XInput 2.2, XRes 1.2, XTest and `xprop` for the Linux execution check. Use one private X11 screen. Check that a held pointer button blocks approval. Check that a false window owner and an earlier blocked observation cannot authorize an action. The script starts Zenity with a copy of README.md and a native checkbox. It uses two allowed CPU cores and a 4 GiB address-space limit.
 
 For Windows and macOS, use an authorized isolated desktop. Open a real native application with one visible enabled checkbox and disposable project data. Identify its process ID. Grant the native permissions from the [desktop guide](../desktop/README.md#execute-a-desktop-action). Use the following command.
 

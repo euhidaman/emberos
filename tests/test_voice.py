@@ -23,7 +23,8 @@ from emberos.request_control import AgentServer
 from emberos.service import AgentAPIHandler
 from emberos.voice import (LocalTaskClient, SAMPLE_RATE, Utterance, VoiceControlError,
                            VoiceTurn)
-from emberos.voice_audio import SpeexEcho, VoiceUnavailable, echo_library
+from emberos.voice_audio import (ECHO_TAIL_SECONDS, Playback, SpeexEcho, VoiceUnavailable,
+                                 echo_library, read_speech_config, require_files)
 from emberos.voice_client import VoiceClient, VoiceProcess
 
 
@@ -74,6 +75,49 @@ class VoiceBoundaryTests(unittest.TestCase):
         self.assertTrue(utterance.done)
         self.assertFalse(utterance.audio)
         self.assertFalse(utterance.prefix)
+
+    def test_voice_pack_rejects_directory_and_wrong_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source = ROOT_DIR / "config" / "default.json"
+            copied = folder / source.name
+            shutil.copy2(source, copied)
+            require_files(folder, (copied.name,))
+            with self.assertRaisesRegex(VoiceUnavailable, "Invalid local speech configuration"):
+                read_speech_config(copied)
+            with self.assertRaisesRegex(VoiceUnavailable, "pack is incomplete"):
+                require_files(folder.parent, (folder.name,))
+
+    def test_voice_pack_rejects_linked_project_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            copied = folder / "default.json"
+            shutil.copy2(ROOT_DIR / "config" / copied.name, copied)
+            (folder / "linked.json").hardlink_to(copied)
+            with self.assertRaisesRegex(VoiceUnavailable, "without links"):
+                require_files(folder, (copied.name,))
+
+    def test_voice_pack_rejects_empty_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source = ROOT_DIR / "config" / "default.json"
+            copied = folder / source.name
+            shutil.copy2(source, copied)
+            with copied.open("rb+") as stream:
+                stream.truncate(0)
+            with self.assertRaisesRegex(VoiceUnavailable, "pack is incomplete"):
+                require_files(folder, (copied.name,))
+
+    def test_quiet_guard_waits_for_deadline_and_accepts_mute(self):
+        # Test the real software timer without a device or PCM.
+        playback = Playback(None)
+        canceled = threading.Event()
+        playback.quiet_after = time.monotonic() + ECHO_TAIL_SECONDS
+        self.assertTrue(playback.wait_quiet(canceled))
+        self.assertGreaterEqual(time.monotonic(), playback.quiet_after)
+        playback.quiet_after = time.monotonic() + ECHO_TAIL_SECONDS
+        canceled.set()
+        self.assertFalse(playback.wait_quiet(canceled))
 
 
 class VoiceServiceTests(unittest.TestCase):
@@ -508,6 +552,7 @@ class VoiceServiceTests(unittest.TestCase):
         with self.paused_move() as (turn, task, answer):
             self.voice.command({"action": "mute", "generation": 1})
             self.assertEqual(self.events[-1]["mode"], "idle")
+            self.assertFalse(turn.check_current())
             self.assertIsNone(turn.finish("continue"))
             self.assertFalse(self.tasks.control("resume", task, turn.voice_id))
             self.assertFalse(self.tasks.control("voice_pause", task, turn.voice_id))
@@ -517,6 +562,90 @@ class VoiceServiceTests(unittest.TestCase):
             self.assertTrue(self.tasks.control("interrupt", task, None))
             self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
 
+    def test_onset_hold_does_not_block_capture_consumer(self):
+        with self.paused_move() as (turn, task, answer):
+            turn.close()
+            next_turn = self.new_turn()
+            self.assertTrue(next_turn.begin(task["request_id"], pause=False))
+            # The real service cannot accept the hold until this lock is free.
+            # The capture consumer must remain free during that interval.
+            with self.server._state:
+                onset = next_turn.start_speech()
+                self.assertFalse(onset.done())
+            onset.result(timeout=5)
+            self.assertTrue(next_turn.held)
+            status = self.tasks.status()
+            self.assertEqual(status["voice_id"], next_turn.voice_id)
+            self.assertEqual(status["task_state"], "paused")
+            next_turn.close()
+            self.assertFalse(answer.done())
+            self.assert_originals()
+
+    def test_manual_pause_rejects_delayed_voice_onset(self):
+        with self.paused_move() as (turn, task, answer):
+            turn.close()
+            next_turn = self.new_turn()
+            self.assertTrue(next_turn.begin(task["request_id"], pause=False))
+            self.assertTrue(next_turn.check_current())
+            self.assertTrue(self.tasks.control("pause", task, None))
+            manual = self.tasks.status()
+            with self.assertRaisesRegex(VoiceControlError, "Task state changed"):
+                next_turn.check_current()
+            with self.assertRaisesRegex(VoiceControlError, "cannot pause"):
+                next_turn.start_speech().result(timeout=5)
+            next_turn.close()
+            self.assertEqual(self.tasks.status()["pause_generation"], manual["pause_generation"])
+            self.assertIsNone(self.tasks.status()["voice_id"])
+            self.assertFalse(answer.done())
+            self.assert_originals()
+
+    def test_manual_resume_rejects_delayed_voice_onset(self):
+        preview = self.preview()
+        ident = uuid4().hex
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with self.agent._lock:
+                    answer = pool.submit(self.decide, preview, request_id=ident)
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        task = self.tasks.status()
+                        if task["request_id"] == ident:
+                            break
+                        time.sleep(0.005)
+                    self.assertEqual(task["request_id"], ident)
+                    self.assertTrue(self.tasks.control("pause", task, None))
+                    turn = self.new_turn()
+                    self.assertTrue(turn.begin(ident, pause=False))
+                    self.assertTrue(self.tasks.control("resume", task, None))
+                    with self.assertRaisesRegex(VoiceControlError, "cannot pause"):
+                        turn.start_speech().result(timeout=5)
+                    self.assertEqual(self.tasks.status()["task_state"], "running")
+                    self.assertIsNone(self.tasks.status()["voice_id"])
+                    self.assert_originals()
+                self.assertEqual(answer.result(timeout=5)[1]["task_state"], "completed")
+            finally:
+                self.server.stop_for_shutdown()
+        self.assert_moved()
+
+    def test_stop_rejects_delayed_onset_and_text(self):
+        with self.paused_move() as (turn, task, answer):
+            turn.close()
+            next_turn = self.new_turn()
+            self.assertTrue(next_turn.begin(task["request_id"], pause=False))
+            self.assertTrue(next_turn.check_current())
+            self.assertTrue(self.tasks.control("interrupt", task, None))
+            self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
+            with self.assertRaisesRegex(VoiceControlError, "Task state changed"):
+                next_turn.check_current()
+            with self.assertRaisesRegex(VoiceControlError, "cannot pause"):
+                next_turn.start_speech().result(timeout=5)
+            text = (self.folder / "README.md").read_text(encoding="utf-8")
+            result = next_turn.finish(text)
+            self.assertEqual(result.intent, "obsolete")
+            self.assertFalse(result.draft)
+            next_turn.close()
+            self.assert_originals()
+
     def test_empty_or_decision_text_cannot_resume_or_approve(self):
         with self.paused_move() as (turn, task, answer):
             self.assertEqual(turn.finish("").intent, "empty")
@@ -525,6 +654,23 @@ class VoiceServiceTests(unittest.TestCase):
             self.assertEqual(self.tasks.status()["task_state"], "paused")
             self.assertFalse(answer.done())
             self.assert_originals()
+
+    def test_delayed_voice_activation_rejects_new_service_or_task(self):
+        def observed():
+            task = self.tasks.status()
+            return task["service_epoch"], task["generation"], task["pause_generation"]
+
+        before = observed()
+        self.restart_listener()
+        after = observed()
+        self.assertNotEqual(before[0], after[0])
+        with self.assertRaises(VoiceControlError):
+            self.new_turn().begin(expected_state=before)
+        preview = self.preview()
+        with self.assertRaises(VoiceControlError):
+            self.new_turn().begin(expected_state=after)
+        self.assertEqual(self.server.approval_id, preview["approval_id"])
+        self.assert_originals()
 
     def test_voice_target_and_generation_must_match(self):
         with self.paused_move() as (turn, task, answer):
@@ -627,6 +773,8 @@ class VoiceServiceTests(unittest.TestCase):
 
         self.assertEqual(self.tasks.status()["generation"], turn.observed_generation)
         with self.assertRaisesRegex(VoiceControlError, "The service changed"):
+            turn.check_current()
+        with self.assertRaisesRegex(VoiceControlError, "The service changed"):
             turn.finish(text)
         self.assertFalse(self.tasks.status()["busy"])
         self.voice.command({"action": "mute", "generation": 1})
@@ -722,7 +870,7 @@ class VoiceServiceTests(unittest.TestCase):
     def copy_voice_program(self):
         package = self.root / "emberos"
         package.mkdir()
-        for name in ("__init__.py", "config.py", "voice.py", "voice_audio.py",
+        for name in ("__init__.py", "config.py", "model_catalog.py", "policy.py", "voice.py", "voice_audio.py",
                      "voice_client.py", "platform_runtime.py", "cli.py", "local_access.py"):
             shutil.copy2(ROOT_DIR / "emberos" / name, package)
 
@@ -774,6 +922,27 @@ class VoiceServiceTests(unittest.TestCase):
             process.process.wait(timeout=5)
         self.assertIsNotNone(process.process.returncode)
 
+    def test_audio_process_rejects_stale_reply_after_mute(self):
+        self.copy_voice_program()
+        text = (ROOT_DIR / "config" / "default.json").read_text(encoding="utf-8")
+        commands = [
+            {"action": "mute", "generation": 2},
+            {"action": "speak", "generation": 1, "text": text},
+            {"action": "read_listen", "generation": 2, "text": text},
+            {"action": "mute", "generation": 3},
+        ]
+        process = subprocess.run(
+            [sys.executable, "-B", "-u", "-m", "emberos.voice_client",
+             "--port", str(self.server.server_port)],
+            cwd=self.root, input="".join(json.dumps(command) + "\n" for command in commands),
+            text=True, capture_output=True, timeout=10, check=True)
+        events = [json.loads(line) for line in process.stdout.splitlines()]
+        self.assertEqual([event["generation"] for event in events], [2, 3])
+        self.assertTrue(all(event["mode"] == "idle" for event in events))
+        self.assertTrue(all(event["event"] == "state" for event in events))
+        self.assertTrue(all(not event["microphone_open"] for event in events))
+        self.assertEqual(process.stderr, "")
+
     def test_cli_uses_real_task_generation(self):
         from emberos.cli import _control_action
 
@@ -807,6 +976,14 @@ class VoiceServiceTests(unittest.TestCase):
             self.assert_originals()
             self.assertTrue(self.tasks.control("interrupt", task, None))
             self.assertEqual(answer.result(timeout=5)[1]["task_state"], "stopped")
+
+    def test_cli_voice_confirmation_requires_an_interactive_terminal(self):
+        result = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "from emberos.cli import _confirm_voice_draft; assert not _confirm_voice_draft()"],
+            cwd=ROOT_DIR, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"")
 
     def test_cli_talk_reports_missing_pack(self):
         self.copy_voice_program()

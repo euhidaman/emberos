@@ -124,6 +124,12 @@ def task_control(action, request_id):
     click.echo(result["status"])
 
 
+def _confirm_voice_draft():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return False
+    return click.confirm("Send the displayed draft for local interpretation?", default=False)
+
+
 @cli.command("talk")
 @click.option("--request-id", default=None, help="Optional ID of the task to control.")
 @click.option("--listen", is_flag=True, help="Request pause only after speech onset.")
@@ -158,10 +164,18 @@ def talk(request_id, listen):
                     transcript_result.update(event)
                 done.set()
 
+    try:
+        response = api_get(f"{api_base()}/task-status", timeout=3)
+        response.raise_for_status()
+        observed = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise click.ClickException("Cannot check the task. Check the local service.") from exc
     voice = VoiceProcess(address.port, show)
     try:
         action = "listen_onset" if listen else "listen"
-        voice.send({"action": action, "generation": generation, "request_id": request_id})
+        voice.send({"action": action, "generation": generation, "request_id": request_id,
+                    "service_epoch": observed["service_epoch"], "task_generation": observed["generation"],
+                    "pause_generation": observed["pause_generation"]})
         done.wait()
     except RuntimeError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -177,7 +191,10 @@ def talk(request_id, listen):
         voice.close()
     if failed.is_set():
         raise click.exceptions.Exit(1)
-    if (transcript_result and transcript_result.get("generation") == generation):
+    if transcript_result and transcript_result.get("generation") == generation:
+        if not _confirm_voice_draft():
+            click.echo("Draft not sent.")
+            return
         try:
             task = api_get(f"{api_base()}/task-status", timeout=3).json()
             expected = transcript_result["observed_generation"]

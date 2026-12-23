@@ -94,6 +94,21 @@ class DesktopView(unittest.TestCase):
         self.assertIn("escape_sequence(self.last_escape,time.monotonic_ns())",tk)
         self.assertIn("self.escape_down",tk)
 
+    def test_task_controls_use_current_state_in_both_desktop_clients(self):
+        root = Path(__file__).resolve().parents[1]
+        tk = (root / "emberos" / "gui.py").read_text()
+        wpf = (root / "desktop" / "Chat.cs").read_text()
+        self.assertIn("target, generation = self._control_binding()", tk)
+        self.assertIn("state=tk.NORMAL if self._can_stop()", tk)
+        self.assertIn("can_stop = self._can_stop()", tk)
+        self.assertIn("not current_task_reply(self.task_state, data)", tk)
+        self.assertIn("if result is not None and not active:", tk)
+        self.assertIn("string target = CurrentControlTarget();", wpf)
+        self.assertIn('Find<Button>("StopTask").IsEnabled = CanStopTask();', wpf)
+        self.assertIn("bool canStop = CanStopTask();", wpf)
+        self.assertIn("!CurrentTaskReply(result)", wpf)
+        self.assertIn("if (result != null && !active)", wpf)
+
     def test_blue_flame_uses_original_asset(self):
         from PIL import Image
         from emberos.desktop_control import flame_icon

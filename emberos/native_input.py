@@ -5,6 +5,8 @@ import sys
 
 from emberos.native_observation import ObservationError
 
+MAX_INPUT_ITEMS = 256
+
 
 @contextmanager
 def _windows_guard():
@@ -13,6 +15,7 @@ def _windows_guard():
     from ctypes import wintypes as W
     from uuid import uuid4
     import win32api
+    import win32con
     import win32gui
 
     class LastInput(C.Structure):
@@ -29,6 +32,10 @@ def _windows_guard():
     register = user.RegisterRawInputDevices
     register.argtypes = [C.POINTER(RawDevice), W.UINT, W.UINT]
     register.restype = W.BOOL
+    button_state = user.GetAsyncKeyState
+    button_state.argtypes, button_state.restype = [C.c_int], C.c_short
+    buttons = (win32con.VK_LBUTTON, win32con.VK_RBUTTON, win32con.VK_MBUTTON,
+               win32con.VK_XBUTTON1, win32con.VK_XBUTTON2)
 
     open_desktop = user.OpenInputDesktop
     open_desktop.argtypes, open_desktop.restype = [W.DWORD, W.BOOL, W.DWORD], W.HANDLE
@@ -96,7 +103,8 @@ def _windows_guard():
         def unchanged():
             # UI Automation may pump messages during a native call. The
             # window procedure preserves the notification in that case.
-            return not win32gui.PumpWaitingMessages() and not taken and stamp() == initial
+            return (not win32gui.PumpWaitingMessages() and not taken and stamp() == initial
+                    and not any(button_state(button) & 0x8000 for button in buttons))
 
         yield unchanged
     finally:
@@ -133,7 +141,14 @@ def _mac_guard():
                      for kind in kinds)
 
     initial = stamp()
-    return lambda: stamp() == initial
+    buttons = (Q.kCGMouseButtonLeft, Q.kCGMouseButtonRight, Q.kCGMouseButtonCenter)
+
+    def unchanged():
+        return (stamp() == initial
+                and not any(Q.CGEventSourceButtonState(Q.kCGEventSourceStateHIDSystemState, button)
+                            for button in buttons))
+
+    return unchanged
 
 
 @contextmanager
@@ -149,6 +164,21 @@ def _x11_guard():
     class EventMask(C.Structure):
         _fields_ = [("deviceid", C.c_int), ("mask_len", C.c_int),
                     ("mask", C.POINTER(C.c_ubyte))]
+
+    class ClassInfo(C.Structure):
+        _fields_ = [("type", C.c_int), ("sourceid", C.c_int)]
+
+    class ButtonState(C.Structure):
+        _fields_ = [("mask_len", C.c_int), ("mask", C.POINTER(C.c_ubyte))]
+
+    class ButtonClass(C.Structure):
+        _fields_ = [("type", C.c_int), ("sourceid", C.c_int), ("num_buttons", C.c_int),
+                    ("labels", C.c_void_p), ("state", ButtonState)]
+
+    class DeviceInfo(C.Structure):
+        _fields_ = [("deviceid", C.c_int), ("name", C.c_void_p), ("use", C.c_int),
+                    ("attachment", C.c_int), ("enabled", C.c_int), ("num_classes", C.c_int),
+                    ("classes", C.POINTER(C.POINTER(ClassInfo)))]
 
     try:
         x = C.CDLL("libX11.so.6")
@@ -166,6 +196,8 @@ def _x11_guard():
         (x, "XPending", [D], I),
         (xi, "XIQueryVersion", [D, C.POINTER(I), C.POINTER(I)], I),
         (xi, "XISelectEvents", [D, W, C.POINTER(EventMask), I], I),
+        (xi, "XIQueryDevice", [D, I, C.POINTER(I)], C.POINTER(DeviceInfo)),
+        (xi, "XIFreeDeviceInfo", [C.POINTER(DeviceInfo)], None),
     ):
         function = getattr(lib, name)
         function.argtypes, function.restype = args, result
@@ -195,11 +227,51 @@ def _x11_guard():
             raise ObservationError("XInput2 input notifications are unavailable.")
         x.XSync(display, 0)
 
+        def buttons_released():
+            # XIQueryDevice includes the native button state for each master
+            # pointer. Inspect only whether any button is down. Do not decode
+            # device names, key classes, labels or individual button numbers.
+            count = I()
+            devices = xi.XIQueryDevice(display, 1, C.byref(count))  # XIAllMasterDevices
+            if not devices:
+                raise ObservationError("XInput2 pointer state is unavailable.")
+            try:
+                if not 0 < count.value <= MAX_INPUT_ITEMS:
+                    raise ObservationError("XInput2 pointer state is unavailable.")
+                pointers = 0
+                for index in range(count.value):
+                    device = devices[index]
+                    if device.use != 1 or not device.enabled:  # XIMasterPointer
+                        continue
+                    pointers += 1
+                    if not 0 < device.num_classes <= MAX_INPUT_ITEMS or not device.classes:
+                        raise ObservationError("XInput2 pointer state is unavailable.")
+                    found = False
+                    for class_index in range(device.num_classes):
+                        info = device.classes[class_index]
+                        if not info:
+                            raise ObservationError("XInput2 pointer state is unavailable.")
+                        if info.contents.type != 1:  # XIButtonClass
+                            continue
+                        found = True
+                        state = C.cast(info, C.POINTER(ButtonClass)).contents.state
+                        if not 0 < state.mask_len <= MAX_INPUT_ITEMS or not state.mask:
+                            raise ObservationError("XInput2 pointer state is unavailable.")
+                        if any(C.string_at(state.mask, state.mask_len)):
+                            return False
+                    if not found:
+                        raise ObservationError("XInput2 pointer state is unavailable.")
+                if not pointers:
+                    raise ObservationError("XInput2 pointer state is unavailable.")
+                return True
+            finally:
+                xi.XIFreeDeviceInfo(devices)
+
         def unchanged():
             # A round trip places preceding native events in the queue.
             # Their presence is sufficient. Never decode input event data.
             x.XSync(display, 0)
-            return x.XPending(display) == 0
+            return buttons_released() and x.XPending(display) == 0
 
         yield unchanged
     finally:

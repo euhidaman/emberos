@@ -159,6 +159,13 @@ class ElementState:
     label: str = ""
 
 
+@dataclass(frozen=True)
+class Placement:
+    status: str
+    identity: tuple | None = None
+    detail: str | None = None
+
+
 # Read labels only from controls with these native semantic roles.
 # Never read input values, text ranges, document text, titles, URLs or descriptions.
 LABEL_ROLES = frozenset({"button", "checkbox", "radio_button", "toggle_button",
@@ -301,7 +308,7 @@ class LinuxAccessibility:
 
     def placement(self, window, state):
         if self.wayland:
-            return "unverified"
+            return Placement("unverified")
         return x11_placement(state)
 
 
@@ -321,16 +328,24 @@ def x11_placement(state):
                     ("your_event_mask", C.c_long), ("do_not_propagate_mask", C.c_long),
                     ("override_redirect", C.c_int), ("screen", C.c_void_p)]
 
+    class ClientIdSpec(C.Structure):
+        _fields_ = [("client", C.c_ulong), ("mask", C.c_uint)]
+
+    class ClientIdValue(C.Structure):
+        _fields_ = [("spec", ClientIdSpec), ("length", C.c_long), ("value", C.c_void_p)]
+
     try:
         # Resolve the standard X11 ABI through the native loader. A missing
         # local library leaves placement unverified without a helper command.
         x = C.CDLL("libX11.so.6")
+        res = C.CDLL("libXRes.so.1")
         D, W, I = C.c_void_p, C.c_ulong, C.c_int
         windows = C.POINTER(W)
         pp = C.POINTER
         signatures = {
             "XOpenDisplay": ([C.c_char_p], D), "XCloseDisplay": ([D], I),
             "XDefaultRootWindow": ([D], W), "XFree": ([D], I),
+            "XScreenCount": ([D], I),
             "XGetWindowAttributes": ([D, W, pp(Attributes)], I),
             "XQueryTree": ([D, W, pp(W), pp(W), pp(windows), pp(C.c_uint)], I),
             "XTranslateCoordinates": ([D, W, W, I, I, pp(I), pp(I), pp(W)], I),
@@ -341,17 +356,36 @@ def x11_placement(state):
         for name, (arguments, result) in signatures.items():
             function = getattr(x, name)
             function.argtypes, function.restype = arguments, result
+        for name, arguments, result in (
+            ("XResQueryExtension", [D, pp(I), pp(I)], I),
+            ("XResQueryVersion", [D, pp(I), pp(I)], I),
+            ("XResQueryClientIds", [D, C.c_long, pp(ClientIdSpec), pp(C.c_long),
+                                    pp(pp(ClientIdValue))], I),
+            ("XResGetClientPid", [pp(ClientIdValue)], I),
+            ("XResClientIdsDestroy", [C.c_long, pp(ClientIdValue)], None),
+        ):
+            function = getattr(res, name)
+            function.argtypes, function.restype = arguments, result
         display = x.XOpenDisplay(None)
         if not display:
-            return "unverified"
+            return Placement("unverified")
     except (OSError, AttributeError):
-        return "unverified"
+        return Placement("unverified", detail="Local X11 and XRes 1.2 support is required for verified placement.")
 
     try:
+        # Separate X screens have independent coordinate spaces. AT-SPI
+        # screen bounds do not identify which root owns the window.
+        event, error, major, minor = I(), I(), I(), I()
+        if x.XScreenCount(display) != 1:
+            return Placement("unverified", detail="Verified placement requires one X11 screen.")
+        if (not res.XResQueryExtension(display, C.byref(event), C.byref(error))
+                or not res.XResQueryVersion(display, C.byref(major), C.byref(minor))
+                or (major.value, minor.value) < (1, 2)):
+            return Placement("unverified", detail="The X11 server must support XRes 1.2 for verified placement.")
         root = x.XDefaultRootWindow(display)
         pid_atom = x.XInternAtom(display, b"_NET_WM_PID", 1)
         if not pid_atom:
-            return "unverified"
+            return Placement("unverified")
 
         def children(window):
             root_id, parent, array, count = W(), W(), windows(), C.c_uint()
@@ -380,7 +414,7 @@ def x11_placement(state):
                 raise ObservationError("An X11 window has unknown bounds.")
             return bounds, attrs.border_width
 
-        def owner(window):
+        def declared_owner(window):
             kind, fmt, count, after, data = W(), I(), W(), W(), D()
             code = x.XGetWindowProperty(display, window, pid_atom, 0, 1, 0, 6,
                                         C.byref(kind), C.byref(fmt), C.byref(count),
@@ -395,35 +429,56 @@ def x11_placement(state):
                 if data:
                     x.XFree(data)
 
+        def owner(window):
+            # _NET_WM_PID helps identify the client window, but any X11
+            # client can change that property. Require the server's PID.
+            if declared_owner(window) != state.pid:
+                return None
+            spec = ClientIdSpec(window, 2)  # XRES_CLIENT_ID_PID_MASK
+            count, ids = C.c_long(), pp(ClientIdValue)()
+            try:
+                if (res.XResQueryClientIds(display, 1, C.byref(spec), C.byref(count),
+                                           C.byref(ids)) != 0
+                        or count.value != 1 or not ids or ids[0].spec.mask != 2
+                        or res.XResGetClientPid(ids) != state.pid):
+                    return None
+                return ids[0].spec.client
+            finally:
+                if ids:
+                    res.XResClientIdsDestroy(count, ids)
+
         # XQueryTree orders siblings from bottom to top. Retain the path from
         # the root to the unique matching client, including any WM frame.
         root_bounds, _ = geometry(root)
         if not root_bounds or not inside(state.bounds, root_bounds):
-            return "unverified"
+            return Placement("unverified")
         stack = [(child, (root,)) for child in children(root)]
         matches, visited = [], 0
         while stack:
             window, parents = stack.pop()
             visited += 1
             if visited > MAX_NODES or len(parents) > MAX_DEPTH:
-                return "unverified"
+                return Placement("unverified")
             bounds, _ = geometry(window)
             if bounds is None:
                 continue
-            if bounds == state.bounds and owner(window) == state.pid:
-                matches.append((*parents, window))
+            if bounds == state.bounds:
+                client = owner(window)
+                if client is not None:
+                    matches.append(((*parents, window), client))
             # Only a visible ancestor which contains the client can match.
             if inside(state.bounds, bounds):
                 stack.extend((child, (*parents, window)) for child in children(window))
                 if len(stack) > MAX_NODES:
-                    return "unverified"
+                    return Placement("unverified")
         if len(matches) != 1:
-            return "unverified"
-        path = matches[0]
+            return Placement("unverified")
+        path, client = matches[0]
+        status = "clear"
         for parent, window in zip(path, path[1:]):
             siblings = children(parent)
             if window not in siblings:
-                return "unverified"
+                return Placement("unverified")
             for sibling in siblings[siblings.index(window) + 1:]:
                 bounds, border = geometry(sibling)
                 if bounds is None:
@@ -431,11 +486,13 @@ def x11_placement(state):
                 x_pos, y_pos, width, height = bounds
                 outer = (x_pos - border, y_pos - border, width + 2 * border, height + 2 * border)
                 if intersects(state.bounds, outer):
-                    return "blocked"
+                    status = "blocked"
         bounds, _ = geometry(path[-1])
-        return "clear" if bounds == state.bounds and owner(path[-1]) == state.pid else "unverified"
+        if bounds != state.bounds or owner(path[-1]) != client:
+            return Placement("unverified")
+        return Placement(status, (root, path[-1], client))
     except (ObservationError, OSError, ValueError):
-        return "unverified"
+        return Placement("unverified")
     finally:
         x.XCloseDisplay(display)
 
@@ -569,24 +626,38 @@ class WindowsAccessibility:
 
     def placement(self, window, state):
         if not self.dpi_aware:
-            return "unverified"
+            return Placement("unverified")
         handle = self._hwnd(window)
         import win32con
-        if not self.gui.IsWindow(handle) or not self.gui.IsWindowVisible(handle):
-            return "unverified"
+        if (not self.gui.IsWindow(handle) or not self.gui.IsWindowVisible(handle)
+                or self.gui.IsIconic(handle)):
+            return Placement("unverified")
+        thread, pid = self.process.GetWindowThreadProcessId(handle)
+        target_rect = self.gui.GetWindowRect(handle)
+        left, top, right, bottom = target_rect
+        bounds = rectangle(left, top, right - left, bottom - top)
+        if pid != state.pid or not bounds or not inside(state.bounds, bounds):
+            return Placement("unverified")
+        identity = (handle, thread, pid)
+        status = "clear"
         visited = {handle}
         candidate = self.gui.GetWindow(handle, win32con.GW_HWNDPREV)
         while candidate:
             if candidate in visited or len(visited) >= MAX_NODES:
-                return "unverified"
+                return Placement("unverified")
             visited.add(candidate)
             if self.gui.IsWindowVisible(candidate) and not self.gui.IsIconic(candidate):
                 x, y, right, bottom = self.gui.GetWindowRect(candidate)
                 bounds = rectangle(x, y, right - x, bottom - y)
                 if bounds and intersects(state.bounds, bounds):
-                    return "blocked"
+                    status = "blocked"
             candidate = self.gui.GetWindow(candidate, win32con.GW_HWNDPREV)
-        return "clear"
+        if (not self.gui.IsWindow(handle) or not self.gui.IsWindowVisible(handle)
+                or self.gui.IsIconic(handle)
+                or self.process.GetWindowThreadProcessId(handle) != (thread, pid)
+                or self.gui.GetWindowRect(handle) != target_rect):
+            return Placement("unverified")
+        return Placement(status, identity)
 
 
 class MacAccessibility:
@@ -704,25 +775,30 @@ class MacAccessibility:
         # A restricted compositor may omit other applications. Do not
         # certify overlap clearance without the native preflight grant.
         if not hasattr(Q, "CGPreflightScreenCaptureAccess") or not Q.CGPreflightScreenCaptureAccess():
-            return "unverified"
+            return Placement("unverified")
         rows = Q.CGWindowListCopyWindowInfo(Q.kCGWindowListOptionOnScreenOnly |
                                            Q.kCGWindowListExcludeDesktopElements, Q.kCGNullWindowID)
         if rows is None or len(rows) > MAX_NODES:
-            return "unverified"
+            return Placement("unverified")
         matches, stack = [], []
         for row in rows:
             rect = row.get(Q.kCGWindowBounds)
             if not rect:
-                return "unverified"
+                return Placement("unverified")
             bounds = rectangle(rect["X"], rect["Y"], rect["Width"], rect["Height"])
             if bounds is None:
                 continue
             if row.get(Q.kCGWindowOwnerPID) == state.pid and bounds == state.bounds:
-                matches.append(len(stack))
+                number = row.get(Q.kCGWindowNumber)
+                if not isinstance(number, int) or number <= 0:
+                    return Placement("unverified")
+                matches.append((len(stack), number))
             stack.append(bounds)
         if len(matches) != 1:
-            return "unverified"
-        return "blocked" if any(intersects(state.bounds, bounds) for bounds in stack[:matches[0]]) else "clear"
+            return Placement("unverified")
+        index, number = matches[0]
+        status = "blocked" if any(intersects(state.bounds, bounds) for bounds in stack[:index]) else "clear"
+        return Placement(status, (number, state.pid))
 
 
 def native_reader():

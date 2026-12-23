@@ -1,5 +1,6 @@
 """PCM utterances and task holds before local transcription."""
 from collections import deque
+from concurrent.futures import Future
 from dataclasses import dataclass
 from http.client import HTTPConnection
 import json
@@ -151,18 +152,23 @@ class VoiceTurn:
         self.closed = False
         self.lock = threading.Lock()
 
-    def begin(self, expected_id=None, *, pause=True):
+    def begin(self, expected_id=None, *, pause=True, expected_state=None):
         with self.lock:
             if self.closed:
                 return False
-            return self._begin(expected_id, pause)
+            return self._begin(expected_id, pause, expected_state)
 
-    def _begin(self, expected_id, pause):
+    def _begin(self, expected_id, pause, expected_state):
         if not self.current():
             return False
         self.flush()
         self.client = self.client.for_turn()
         task = self.client.status()
+        # The service can restart or admit another task before this process
+        # receives a desktop command. Never transfer consent to that task.
+        if expected_state is not None and expected_state != (
+                task["service_epoch"], task["generation"], task["pause_generation"]):
+            raise VoiceControlError("Task state changed. Select voice control again.")
         self.observed_generation = task["generation"]
         self.service_epoch = task["service_epoch"]
         self.active = bool(task["busy"])
@@ -177,16 +183,58 @@ class VoiceTurn:
 
     def _hold(self):
         if self.active and not self.held:
-            reply = self.client.control_reply("voice_pause", self.target, self.voice_id) if self.current() else None
+            reply = None
+            if self.current():
+                reply = self.client.control_reply("voice_pause", self.target, self.voice_id,
+                                                  pause_generation=self.target["pause_generation"])
             self.held = bool(reply and reply.get("voice_id") == self.voice_id
                              and type(reply.get("pause_generation")) is int)
             if not self.held:
                 raise VoiceControlError("The active task cannot pause. Check task status.")
             self.pause_generation = reply["pause_generation"]
 
-    def on_speech(self, notify=None):
-        # The render callback has its own cancellation gate. Request the task
-        # hold independently of a driver abort, then flush the device queue.
+    def pause(self):
+        with self.lock:
+            if self.closed or not self.current():
+                return False
+            self._hold()
+            return self.current()
+
+    def check_current(self):
+        """Check the task again before a native device opens."""
+        with self.lock:
+            if self.closed or not self.current():
+                return False
+            task = self.client.status()
+            if task["generation"] != self.observed_generation or task["busy"] != self.active:
+                raise VoiceControlError("Task state changed. Select voice control again.")
+            if self.active:
+                pause = self.pause_generation if self.held else self.target["pause_generation"]
+                if (task["request_id"] != self.target["request_id"]
+                        or task["task_state"] == "stopping" or task["pause_generation"] != pause
+                        or (self.held and task["voice_id"] != self.voice_id)):
+                    raise VoiceControlError("Task state changed. Select voice control again.")
+            elif task["last_task"] != self.target or bool(task["has_preview"]) != self.has_preview:
+                raise VoiceControlError("Task state changed. Select voice control again.")
+            return self.current()
+
+    def start_speech(self):
+        """Request the hold without blocking the capture consumer."""
+        result = Future()
+
+        def hold():
+            try:
+                self.on_speech(flush=False)
+            except Exception as exc:
+                result.set_exception(exc)
+            else:
+                result.set_result(None)
+
+        threading.Thread(target=hold, daemon=True).start()
+        return result
+
+    def on_speech(self, notify=None, *, flush=True):
+        # The audio worker supplies its own cancellation gate for an async hold.
         with self.lock:
             if self.closed or not self.current():
                 return
@@ -194,6 +242,7 @@ class VoiceTurn:
                 if not self.active:
                     task = self.client.status()
                     if (task["busy"] or task["last_task"] != self.target
+                            or task["generation"] != self.observed_generation
                             or bool(task["has_preview"]) != self.has_preview):
                         raise VoiceControlError("Task state changed. Select Talk or Listen again.")
                 self._hold()
@@ -204,7 +253,7 @@ class VoiceTurn:
                 if notify is not None and self.current():
                     notify()
             finally:
-                if self.current():
+                if flush and self.current():
                     self.flush()
 
     def _control(self, action):
@@ -224,13 +273,15 @@ class VoiceTurn:
             return VoiceResult("empty", "No speech detected. Check task status.",
                                invalidate_preview=self.preview_invalidated)
         task = self.client.status()
+        if not self.current():
+            return None
         target = task if task["busy"] else task["last_task"]
         if target is None:
             matching = self.target is None
         else:
             matching = (self.target is not None and target["request_id"] == self.target["request_id"]
                         and target["generation"] == self.target["generation"])
-        if not matching or task["generation"] != self.observed_generation:
+        if not matching or task["generation"] != self.observed_generation or task["busy"] != self.active:
             return VoiceResult("obsolete", "The task changed. Select Talk or Listen again.")
         # The client submits the complete transcript with the exact pause.
         if self.active:
@@ -240,7 +291,7 @@ class VoiceTurn:
                 return VoiceResult("obsolete", "The task pause changed. Select Talk or Listen again.")
             return VoiceResult("draft", "The task remains paused. Request local interpretation.",
                                draft=text)
-        return VoiceResult("draft", "Local interpretation requested.", draft=text,
+        return VoiceResult("draft", "Review the draft before you send it.", draft=text,
                            invalidate_preview=self.preview_invalidated)
 
     def close(self):
@@ -252,6 +303,7 @@ class VoiceTurn:
             self.closed = True
             if self.held:
                 try:
-                    self.client.control("voice_keep", self.target, self.voice_id)
+                    self.client.control("voice_keep", self.target, self.voice_id,
+                                        pause_generation=self.pause_generation)
                 except VoiceServiceChanged:
                     pass

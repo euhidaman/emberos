@@ -18,7 +18,9 @@ except ImportError:
         sys.exit("The portable desktop requires Python 3.11 with Tk.")
     raise
 from emberos.desktop_control import (CompactControl, TaskEvents, dialogue_matches, escape_sequence,
-                                     progress_view, flame_icon, draw_flame, style_button)
+                                     progress_view, flame_icon, draw_flame, style_button,
+                                     submit_task, observe_submission, current_task_reply, current_preview_reply, control_target,
+                                     task_can_stop)
 
 import requests
 from emberos.local_access import api_base, api_get, api_post
@@ -454,6 +456,8 @@ class EmberGUI:
         self.attached_files: list[str] = []
         self.response_queue: queue.Queue = queue.Queue()
         self.active_request = None
+        self.active_generation = None
+        self.outcome_unknown = False
         self.service_task_busy = False
         self.last_escape = None
         self.escape_down = False
@@ -467,6 +471,7 @@ class EmberGUI:
         self.service_connected = False
         self.finished_request = None
         self.control_id = None
+        self.control_target = None
         self.pending_control = None
         self.compact_collapsed = False
         self.compact_only = compact_only
@@ -1119,8 +1124,8 @@ class EmberGUI:
         self._start_query(dict(self.revision_offer), "revision")
 
     def _start_query(self, payload, endpoint='query'):
-        if (self.active_request is not None or self.service_task_busy or self.conversation_pending
-                or self.voice_mode in ("capture", "muting")):
+        if (not self.service_connected or self.active_request is not None or self.service_task_busy
+                or self.conversation_pending or self.voice_mode in ("capture", "muting")):
             return
         if self.voice_mode == "speech":
             self._voice_command("mute")
@@ -1137,68 +1142,84 @@ class EmberGUI:
         self.approval_request = None
         self.canceled_preview = None
         self.query_revision += 1
+        self._clear_control()
         self.active_request = uuid4().hex
+        self.active_generation = None
+        self.outcome_unknown = False
         self.compact_collapsed = False
         self.finished_request = None
         self.agent_status = "Submit request"
         self._update_action_buttons()
         self.last_escape = None
         payload["request_id"] = self.active_request
-        self.interrupt_btn.configure(state=tk.NORMAL)
         self._render_compact()
         threading.Thread(target=self._do_query, args=(payload, endpoint), daemon=True).start()
 
     def _do_query(self, payload: dict, endpoint):
-        data = {}
-        try:
-            resp = api_post(
-                f"{self.api_base}/{endpoint}",
-                json=payload, timeout=300,
-            )
-            if resp.status_code == 200:
-                result = resp.json()
-                if not isinstance(result, dict) or result.get("request_id") != payload["request_id"]:
-                    raise RuntimeError("Task ID mismatch.")
-                data = result
-                answer = data.get("response", "(no response)")
-            else:
-                answer = f"[Error {resp.status_code}] {resp.text}"
-        except requests.ConnectionError:
-            answer = "[Error] Cannot connect to EmberOS service. Is it running?"
-        except Exception as e:
-            answer = f"[Error] {e}"
-        self.response_queue.put((payload["request_id"], answer, True, data))
+        answer, kind, data = submit_task(self.api_base, endpoint, payload)
+        self.response_queue.put((payload["request_id"], answer, kind, data))
+
+    def _clear_submission(self):
+        self.active_request = self.active_generation = None
+        self.outcome_unknown = False
+
+    def _clear_control(self):
+        self.control_id = self.control_target = self.pending_control = None
+
+    def _reconcile_submission(self):
+        self.active_generation, settled = observe_submission(
+            self.task_state, self.active_request, self.active_generation, self.outcome_unknown)
+        if settled:
+            self._clear_submission()
+
+    def _control_binding(self):
+        return control_target(self.task_state, self.service_task_busy, self.active_request,
+                              self.active_generation, self.approval_request, self.approval_generation)
 
     def _poll_responses(self):
         self._poll_task_events()
         try:
             while True:
-                target, answer, final, data = self.response_queue.get_nowait()
-                if final:
+                target, answer, kind, data = self.response_queue.get_nowait()
+                if kind == "unknown":
                     if target != self.active_request:
                         continue
+                    self.outcome_unknown = True
+                    self._reconcile_submission()
+                    self.agent_status = ("Request outcome unknown" if self.active_request and not self.service_task_busy
+                                         else self.task_state.get("display", {}).get("title", "Ready"))
+                    self._update_ribbon()
+                    self._render_compact()
+                elif kind == "reply":
+                    if target != self.active_request:
+                        continue
+                    self._clear_submission()
+                    if self.control_target == target and self.pending_control != "interrupt":
+                        self._clear_control()
+                    if ((data and not current_task_reply(self.task_state, data))
+                            or (not data and (self.service_task_busy or self.task_state.get("has_preview")))):
+                        if not data:
+                            self._append_chat(answer, "agent")
+                        self.agent_status = self.task_state["display"]["title"]
+                        self._update_action_buttons()
+                        self._update_ribbon()
+                        self._render_compact()
+                        continue
                     self.finished_request = target
-                    if type(data.get("generation")) is int:
-                        self.latest_generation = max(self.latest_generation,data["generation"])
-                    self.active_request = None
-                    if self.task_state.get("request_id") == target:
+                    if data:
+                        self.latest_generation = max(self.latest_generation, data["generation"])
                         self.service_task_busy = False
-                    if self.pending_control != "interrupt":
-                        self.pending_control = None
-                        self.control_id = None
                     if data.get("pending_confirmation"):
                         if target == self.canceled_preview:
                             answer = "Preview canceled."
-                        elif (isinstance(data.get("approval_id"), str)
-                              and self.task_state.get("generation", 0) <= data["generation"]
-                              and not (self.task_state.get("generation") == data["generation"]
-                                       and not self.task_state.get("busy")
-                                       and not self.task_state.get("has_preview"))):
+                        elif current_preview_reply(self.task_state, data, self.canceled_preview):
                             self.approval_id = data["approval_id"]
                             self.approval_request = target
                             self.approval_generation = data["generation"]
                             self.approval_record_count = data.get("record_count", 0)
                             self.recovery_number.set("1")
+                        else:
+                            answer = "The preview is no longer available."
                     self.last_reply = answer
                     if data.get("task_state") == "stopped":
                         self.agent_status = "Stopped"
@@ -1209,19 +1230,29 @@ class EmberGUI:
                     self._refresh_status()
                     self._render_compact(result=data, terminal_request=target)
                 else:
-                    if data.get("revision") != self.query_revision or data.get("control_id") != self.control_id:
+                    if data.get("revision") != self.query_revision:
                         continue
-                    self.control_id = None
-                    self.pending_control = None
+                    current_control = data.get("control_id") == self.control_id
+                    submission_ended = data.get("submission_ended") and self.active_request == target
+                    if not current_control and not submission_ended:
+                        continue
+                    if current_control:
+                        self._clear_control()
                     if data.get("discarded"):
+                        self.canceled_preview = data["discarded"]
                         self._invalidate_preview(data["discarded"])
-                    if data.get("submission_canceled"):
-                        if self.active_request == target:
-                            self.active_request = None
+                    if submission_ended:
+                        self._clear_submission()
                         self.finished_request = target
-                        self.last_reply = None
+                        if self.task_state.get("request_id") == target:
+                            self.service_task_busy = False
+                        if not self.service_task_busy:
+                            self.last_reply = None
+                            self.agent_status = answer
+                    if (submission_ended and data.get("submission_canceled") and not self.service_task_busy
+                            and not self.task_state.get("has_preview")):
                         self.agent_status = "Stopped before start"
-                        self._render_compact(result={},terminal_request=target)
+                        self._render_compact(result={}, terminal_request=target)
                     else:
                         self._render_compact()
                 ts = datetime.now().strftime("%H:%M")
@@ -1267,40 +1298,45 @@ class EmberGUI:
         self._request_control(action)
 
     def _request_control(self, action):
-        observed = self.task_state if self.service_task_busy else self.task_state.get("last_task") or {}
-        target = self.active_request or self.approval_request or observed.get("request_id")
-        if target is None:
+        target, generation = self._control_binding()
+        if target is None or self.task_epoch is None:
             self.agent_status = "No active task or preview"
             self._update_ribbon()
             return
-        generation = observed.get("generation") if observed.get("request_id") == target else None
         epoch = self.task_epoch
         unregistered = action == "interrupt" and target == self.active_request and generation is None
-        pause = observed.get("pause_generation") if action != "interrupt" else None
+        pause = self.task_state.get("pause_generation") if action != "interrupt" else None
         revision = self.query_revision
         ident = uuid4().hex
         self.control_id = ident
+        self.control_target = target
         self.pending_control = action
         self._update_action_buttons()
         self._render_compact()
 
         def request():
             discarded = None
-            submission_canceled = False
             try:
                 if unregistered:
                     response = api_post(self.api_base+"/cancel-submission",
                                         json={"request_id":target,"service_epoch":epoch},timeout=3)
+                    if response.status_code == 409:
+                        # The service rejected the exact ID. A fresh state can
+                        # confirm that it is no longer active in this epoch.
+                        task = self._task_client().status()
+                        if task["service_epoch"] == epoch and task["request_id"] != target:
+                            self.response_queue.put((target, "The submission is no longer current.", "control",
+                                {"revision":revision,"control_id":ident,"submission_ended":True}))
+                            return
                     response.raise_for_status()
                     data = response.json()
-                    if (data.get("request_id") != target
-                            or (epoch is not None and data.get("service_epoch") != epoch)):
+                    if data.get("request_id") != target or data.get("service_epoch") != epoch:
                         raise RuntimeError("Submission identity changed.")
-                    submission_canceled = data["state"] == "canceled"
                     discarded = target if data["state"] == "discarded" else None
-                    self.response_queue.put((target,data["status"],False,
+                    self.response_queue.put((target,data["status"],"control",
                         {"revision":revision,"discarded":discarded,"control_id":ident,
-                         "submission_canceled":submission_canceled}))
+                         "submission_ended":data["state"] in ("canceled", "discarded", "ended"),
+                         "submission_canceled":data["state"] == "canceled"}))
                     return
                 client = self._task_client()
                 deadline = time.monotonic() + 3
@@ -1337,7 +1373,7 @@ class EmberGUI:
                            "resume": "Resume requested.", "discard_preview": "Preview canceled."}[control]
             except Exception:
                 message = "The service did not confirm the control. Check task state."
-            self.response_queue.put((target, message, False,
+            self.response_queue.put((target, message, "control",
                                      {"revision": revision, "discarded": discarded, "control_id": ident}))
 
         threading.Thread(target=request, daemon=True).start()
@@ -1379,8 +1415,8 @@ class EmberGUI:
             self.approval_request = None
 
     def _decide_preview(self, decision):
-        if (self.approval_id is None or self.active_request is not None or self.service_task_busy
-                or self.conversation_pending or self.pending_control or self.voice_mode in ("capture", "muting")):
+        if (not self.service_connected or self.approval_id is None or self.active_request is not None
+                or self.service_task_busy or self.conversation_pending or self.pending_control or self.voice_mode in ("capture", "muting")):
             return
         payload = {"decision": decision, "approval_id": self.approval_id,
                    "preview_request_id": self.approval_request,
@@ -1414,11 +1450,12 @@ class EmberGUI:
             self.revision_btn.configure(state=tk.DISABLED if blocked or self.dialogue_id or self.service_task_busy
                                         else tk.NORMAL)
         self.attach_btn.configure(state=tk.DISABLED if self.voice_mode in ("capture", "muting") else tk.NORMAL)
-        self.rollback_btn.configure(state=tk.NORMAL if self.has_snapshots and not blocked else tk.DISABLED)
-        self.folder_btn.configure(state=tk.DISABLED if blocked else tk.NORMAL)
-        self.ram_btn.configure(state=tk.DISABLED if blocked else tk.NORMAL)
-        self.preview_btn.configure(state=tk.NORMAL if self.task_state.get("has_preview")
-                                   and not blocked and not self.preview_pending and not self.approval_id
+        self.rollback_btn.configure(state=tk.NORMAL if self.has_snapshots and not blocked and self.service_connected
+                                    else tk.DISABLED)
+        self.folder_btn.configure(state=tk.NORMAL if self.service_connected and not blocked else tk.DISABLED)
+        self.ram_btn.configure(state=tk.NORMAL if self.service_connected and not blocked else tk.DISABLED)
+        self.preview_btn.configure(state=tk.NORMAL if self.service_connected and self.task_state.get("has_preview")
+                                   and not blocked and not self.preview_pending and not self.approval_id and not self.pending_control
                                    else tk.DISABLED)
         self.new_btn.configure(state=tk.DISABLED if blocked or not self.service_connected else tk.NORMAL)
         if self.task_state.get("has_preview") and not self.approval_id:
@@ -1429,21 +1466,23 @@ class EmberGUI:
             self.approval_row.grid_remove()
         else:
             self.approval_row.grid()
+            review_blocked = blocked or self.pending_control or not self.service_connected
             for button in (self.confirm_btn, self.reject_btn):
-                button.configure(state=tk.DISABLED if blocked or self.pending_control else tk.NORMAL)
+                button.configure(state=tk.DISABLED if review_blocked else tk.NORMAL)
             if self.approval_record_count > 1:
                 self.recovery_spin.configure(to=self.approval_record_count,
-                                             state="disabled" if blocked or self.pending_control else "readonly")
+                                             state="disabled" if review_blocked else "readonly")
                 self.recovery_spin.pack(side=tk.LEFT, padx=2)
-                self.recovery_select.configure(state=tk.DISABLED if blocked or self.pending_control else tk.NORMAL)
+                self.recovery_select.configure(state=tk.DISABLED if review_blocked else tk.NORMAL)
                 self.recovery_select.pack(side=tk.LEFT, padx=2)
             else:
                 self.recovery_spin.pack_forget()
                 self.recovery_select.pack_forget()
         can_resume = bool(view.get("can_resume") and self.voice_mode not in ("capture", "muting")
                           and self.dialogue_id is None)
-        can_pause = busy and bool(view.get("can_pause"))
-        can_resume = busy and can_resume
+        self.interrupt_btn.configure(state=tk.NORMAL if self._can_stop() else tk.DISABLED)
+        can_pause = self.service_task_busy and self.service_connected and bool(view.get("can_pause"))
+        can_resume = self.service_task_busy and self.service_connected and can_resume
         self.pause_btn.configure(text="Resume" if view.get("can_resume") else "Pause",
                                  state=tk.NORMAL if (can_pause or can_resume) and not self.pending_control
                                  else tk.DISABLED)
@@ -1516,7 +1555,9 @@ class EmberGUI:
             self.voice_task_at_start = self.active_request or self.approval_request
             self.voice_query_at_start = self.query_revision
             command = {"action": action, "generation": self.voice_generation,
-                       "request_id": self.voice_task_at_start,
+                       "request_id": self.voice_task_at_start, "service_epoch": self.task_epoch,
+                       "task_generation": self.latest_generation,
+                       "pause_generation": self.task_state.get("pause_generation") if self.service_task_busy else None,
                        "text": message[:400] if message else None}
             mode, status = {
                 "listen": ("capture", "Prepare microphone. Wait for the prompt."),
@@ -1695,11 +1736,11 @@ class EmberGUI:
             self.latest_generation = task["generation"]
         if self.task_epoch is not None and epoch != self.task_epoch:
             self.query_revision += 1
-            self.active_request = None
-            self.finished_request = None
+            self._clear_submission()
+            self.finished_request = self.canceled_preview = None
             self.approval_id = self.approval_request = None
             self.dialogue_id = self.revision_offer = self.last_reply = None
-            self.control_id = self.pending_control = None
+            self._clear_control()
             self._voice_command("mute")
             if self.memory_panel is not None and self.memory_panel.window.winfo_exists():
                 self.memory_panel.clear_private()
@@ -1708,9 +1749,10 @@ class EmberGUI:
                 and task["conversation_generation"] != before["conversation_generation"]
                 and not self.conversation_pending):
             self.query_revision += 1
-            self.active_request = None
+            self._clear_submission()
+            self.finished_request = self.canceled_preview = None
             self.approval_id = self.approval_request = self.revision_offer = self.dialogue_id = self.last_reply = None
-            self.control_id = self.pending_control = None
+            self._clear_control()
             self._voice_command("mute")
             self._show_transcript("")
             self.chat.configure(state=tk.NORMAL)
@@ -1728,6 +1770,7 @@ class EmberGUI:
         self.task_state = task
         self.latest_generation = max(self.latest_generation,task["generation"])
         self.service_task_busy = bool(task["busy"])
+        self._reconcile_submission()
         if (task.get("task_state") == "stopping"
                 or (task.get("last_task") or {}).get("task_state") == "stopped"
                 and before.get("busy") and not task["busy"]):
@@ -1739,20 +1782,28 @@ class EmberGUI:
                                       or (task["generation"] == self.approval_generation
                                           and not task["busy"] and not task["has_preview"])):
             self._invalidate_preview(self.approval_request)
+        if self.control_target is not None and self.control_target != self._control_binding()[0]:
+            self._clear_control()
         if self.revision_offer and not task.get("has_revision") and not task.get("dialogue_busy"):
             # A snapshot before the reserved dialogue can still arrive after its reply.
             if task["generation"] > self.revision_offer["task_generation"]:
                 self.revision_offer = None
-        if self.dialogue_id and task.get("task_state") not in ("paused", "pausing"):
+        if self.dialogue_id and (task.get("task_state") not in ("paused", "pausing")
+                                 or task.get("request_id") != before.get("request_id")):
             self.dialogue_id = None
             self.last_reply = None
-        if self.active_request is None or task.get("request_id") == self.active_request:
+        if self.service_task_busy or self.active_request is None:
             self.agent_status = task["display"]["title"]
+        elif self.outcome_unknown:
+            self.agent_status = "Request outcome unknown"
         self._update_action_buttons()
         self._update_ribbon()
         self._render_compact()
         if before.get("busy") != task["busy"] or before.get("generation") != task["generation"]:
             self._refresh_status()
+
+    def _can_stop(self):
+        return task_can_stop(self.task_state, self.service_task_busy, self.active_request, self.approval_id)
 
     def _render_compact(self, *, result=None, terminal_request=None, speech_onset=False, keyboard=False):
         if not hasattr(self, "compact"):
@@ -1766,11 +1817,12 @@ class EmberGUI:
         progress = state.get("progress")
         terminal = None
         can_pause, can_resume = bool(view.get("can_pause")), bool(view.get("can_resume"))
-        can_stop = bool(view.get("can_stop") or self.active_request)
+        can_stop = self._can_stop()
         if not active:
             can_pause = can_resume = False
-        if self.active_request and state.get("request_id") != self.active_request:
-            title, progress, can_pause, can_resume = "Submit request", None, False, False
+        if self.active_request and not self.service_task_busy:
+            title = "Request outcome unknown" if self.outcome_unknown else "Submit request"
+            progress, can_pause, can_resume = None, False, False
             action_title = "Local request"
         if not self.service_connected:
             title = "Service unavailable"
@@ -1783,7 +1835,7 @@ class EmberGUI:
             title = "Pause requested"
         elif self.pending_control == "resume":
             title = "Resume requested"
-        if result is not None:
+        if result is not None and not active:
             title = self.agent_status
             progress = result.get("progress")
             action_title = result.get("action_title", "Local request")
@@ -1826,7 +1878,8 @@ class EmberGUI:
             self._fetch_preview()
 
     def _fetch_preview(self):
-        if self.preview_pending or self.active_request or self.service_task_busy or self.approval_id:
+        if (not self.service_connected or self.preview_pending or self.active_request or self.service_task_busy
+                or self.approval_id or self.pending_control):
             return
         last = self.task_state.get("last_task") or {}
         if not self.task_state.get("has_preview"):
@@ -1851,10 +1904,13 @@ class EmberGUI:
         except queue.Empty:
             return
         self.preview_pending = False
-        if revision == self.query_revision and not self.active_request and not self.service_task_busy:
+        if (revision == self.query_revision and self.service_connected
+                and not self.active_request and not self.service_task_busy):
             last = self.task_state.get("last_task") or {}
-            if (result and self.task_state.get("has_preview") and result["request_id"] == last.get("request_id")
+            if (result and self.task_state.get("has_preview") and result.get("service_epoch") == self.task_epoch
+                    and result["request_id"] == last.get("request_id")
                     and result["generation"] == self.task_state.get("generation")
+                    and result["request_id"] != self.canceled_preview
                     and isinstance(result.get("approval_id"),str) and not self.pending_control):
                 self.approval_id = result["approval_id"]
                 self.approval_request = result["request_id"]
