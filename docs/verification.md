@@ -23,7 +23,7 @@ Use the Python environment from the [quick start](../README.md#quick-start). In 
 | Voice process and absent packs | Native test pending | Native test pending | Actual Python process and CLI checks passed |
 | Desktop voice controls | XAML resource check passed. WPF runtime unverified. | Tk runtime unverified | Tk runtime unverified |
 | CPU capture, output, and rate conversion | Unverified | Unverified | Unverified |
-| CPU Sherpa-ONNX and Piper packs | Unverified | Unverified | Unverified |
+| CPU speech packs | Unverified | Unverified | The Piper adapter passed both [speech output](#speech-output) checks. Recognition requires separate evidence. |
 | Acoustic echo cancellation | Native audio unverified | Native audio unverified | Native filter lifecycle passed. Acoustic effect unverified. |
 | ARM64 execution | Unverified | Unverified | Unverified |
 | Native window observation and exact target revalidation | UI Automation source check. Native test pending. | Accessibility source check. Native test pending. | Real isolated AT-SPI and X11 checks passed |
@@ -48,6 +48,58 @@ The registry offers native observation only after an authenticated manual grant.
 ### Optional candidate retrieval on Linux
 
 The optional [MiniLM ranker](offline-models.md#optional-semantic-retrieval) improved candidate retrieval in a small Linux CPU test. Both methods still proposed an incorrect tool. Both methods also proposed a tool when the request required deferral. Keep the ranker off by default. Review each proposed action and its arguments.
+
+## Speech checks on a Linux CPU
+
+The reference run used the application from Git tree `50559af489` on 23 December 2026.
+Each process could use two CPU cores. Inference used one thread.
+These checks cover separate components. They do not establish the success rate of spoken commands.
+
+### Speech detection
+
+The test used 24 spoken digits, 12 clips of read speech and 18 environmental clips.
+Each detector received the same 16 kHz mono audio. The test reset the detector before each clip.
+All three passes agreed. Each clip counts once.
+
+| Detector | Speech clips with a trigger | Environmental clips with a trigger |
+| --- | ---: | ---: |
+| EmberOS energy threshold | 34 of 36 | 17 of 18 |
+| Silero VAD 6.3 | 36 of 36 | 5 of 18 |
+| WebRTC VAD, mode 0 | 36 of 36 | 18 of 18 |
+
+The environmental labels do not exclude incidental voices. The clips lack exact speech onset labels.
+A trigger time from the start of a clip cannot establish the delay from speech onset to a pause.
+
+### Speech output
+
+The test used 20 distinct English sentences from the user guide. Each mode had three passes and 60 measured calls.
+The table shows the median time for a complete audio buffer after warmup.
+The real-time factor equals total elapsed synthesis time divided by total audio duration. Lower values require less time.
+
+| Output path | Median time | Real-time factor |
+| --- | ---: | ---: |
+| Piper 1.2, LJSpeech medium, application adapter | 155 ms | 0.043 |
+| Piper 1.2, LJSpeech high, application adapter | 1,026 ms | 0.286 |
+| Kokoro v0.19 INT8, separate engine | 2,076 ms | 0.559 |
+
+These measurements exclude model load and speaker playback. The test did not assess perceived voice quality.
+
+### Check complete spoken commands
+
+Use a separate test profile. Keep personal files, private audio and production accounts outside the test.
+Use only authorized human recordings. Keep raw audio and transcripts outside Git.
+
+1. Record the model versions, audio format, hardware limits and source revision.
+2. Define the intended action, required arguments and expected outcome before each trial.
+3. Include requests that require clarification or no action.
+4. Pass each clip through the detector, recognizer and local proposal service.
+5. Compare each transcript with its reference. Report word errors separately from proposal errors.
+6. Check the tool, arguments, target and approval state without automatic execution.
+7. Require explicit approval before any permitted effect in an isolated test environment.
+8. Verify the outcome independently. Count a correct proposal and a completed task separately.
+
+Measure interruption on hardware with a common clock. Record speech onset, task pause and speaker silence separately.
+Report skipped and failed trials with their reasons. Keep microphone and playback results separate from file tests.
 
 ## Phase 13 offline package
 
