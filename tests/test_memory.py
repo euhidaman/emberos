@@ -317,6 +317,34 @@ class MemoryServiceTests(unittest.TestCase):
         self.assertIsNone(self.server.suggestions._thread)
         self.assertIsNone(self.agent.bitnet._proc)
 
+    def test_suggestion_guard_and_review_reject_expiry_under_writer(self):
+        self.consent("notes")
+        self.memory("retention", source="notes", days=1, confirmed=True)
+        store = self.agent.notes_mgr
+        note = store.add("README.md", self.readme)
+        _, binding, observation = store.suggestion_source(note["id"])
+        item = {"source": "notes", "record_id": note["id"], "binding": binding,
+                "observation": observation}
+        scheduler = self.server.suggestions
+        self.assertTrue(scheduler._source_current(item))
+        self.assertEqual(scheduler._source(item), note)
+        with closing(sqlite3.connect(self.database)) as writer:
+            with writer:
+                writer.execute("UPDATE notes SET timestamp=? WHERE id=?",
+                               ((datetime.now(timezone.utc) - timedelta(days=2)).isoformat(), note["id"]))
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                start = time.monotonic()
+                self.assertFalse(scheduler._source_current(item))
+                with self.assertRaisesRegex(ValueError, "expired"):
+                    scheduler._source(item)
+                self.assertLess(time.monotonic() - start, 1)
+            finally:
+                writer.rollback()
+        self.assertEqual(self.page("notes")["records"], [])
+        self.assertTrue(store.enabled())
+        self.assertFalse(store.status()["cleanup_pending"])
+
     def test_note_recovery_persists_across_service_restart_with_new_review(self):
         self.consent("notes")
         note = self.agent.notes_mgr.add("README.md", self.readme, ["EmberOS"])

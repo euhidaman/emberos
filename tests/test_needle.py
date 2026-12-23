@@ -24,7 +24,7 @@ from emberos.model_process import (MissingResidentSample, ProcessMonitor, bounde
                                    check_resident, release_process, supervise)
 from emberos.model_runtime import check_native_binary
 from emberos.needle import (MANIFEST, MANIFEST_SHA256, WORKER, WORKER_SHA256, MAX_CAPABILITIES,
-                            capacity_mib, decode, install_engine, propose, runtime, schemas,
+                            capacity_mib, decode, embedding_spec, install_engine, propose, runtime, schemas,
                             worker_source)
 from emberos.platform_runtime import background_process_flags
 from emberos.policy import PolicyError, digest, local_path
@@ -175,6 +175,34 @@ class NeedleBoundary(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(PolicyError):
                     validate_steps([{**steps[0], "params": {**params, "modified_within_days": value}}], offered)
+
+    def test_semantic_retrieval_is_explicit(self):
+        self.assertEqual(self.config.needle_embedding_dir, "")
+        self.assertIsNone(embedding_spec(self.config))
+        self.config.needle_embedding_dir = None
+        with self.assertRaisesRegex(ModelError, "directory"):
+            embedding_spec(self.config)
+        self.assertIsNone(self.agent.bitnet._proc)
+
+    def test_semantic_retrieval_missing_or_incompatible_pack(self):
+        folder = self.root / "embedding"
+        self.config.needle_embedding_dir = str(folder)
+        with self.assertRaisesRegex(ModelError, "incomplete"):
+            embedding_spec(self.config)
+        onnx = folder / "onnx"
+        onnx.mkdir(parents=True)
+        shutil.copyfile(self.source, onnx / "model_quantized.onnx")
+        with self.assertRaisesRegex(ModelError, "byte count"):
+            embedding_spec(self.config)
+        self.assertIsNone(self.agent.bitnet._proc)
+        self.assertIsNone(self.agent.pending_confirmation)
+
+    def test_semantic_retrieval_schemas_cannot_grant_a_proposal(self):
+        descriptors = self.agent.tools.list_tools()
+        offered = json.dumps(schemas(descriptors)).encode()
+        with self.assertRaises(PolicyError):
+            decode(offered, descriptors, semantic=True)
+        self.assertIsNone(self.agent.pending_confirmation)
 
     def test_actual_non_proposal_data_rejected(self):
         with self.assertRaises(PolicyError):

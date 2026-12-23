@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+from importlib.machinery import PathFinder
 import io
 import json
 import math
@@ -10,6 +11,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import zipfile
@@ -26,7 +28,15 @@ from emberos.policy import PolicyError, digest, parse_json
 MANIFEST = Path(__file__).with_name("needle_runtimes.json")
 MANIFEST_SHA256 = "d603cff92d5e910a6e4fda6f6abe2c0859e4f42fbf97d7b72a0f7ea31dda6d67"
 WORKER = Path(__file__).with_name("needle_worker.py")
-WORKER_SHA256 = "a6aeee87b2c0c2857eb4f043db801080f95eefa2d6fa0e63041ecbbe7b41d58c"
+WORKER_SHA256 = "2f44c603e08b30c02ec6e1771ab4d4d8805cf787168e355e119a8b3f6ce9dfcc"
+# Verified quantized MiniLM data from revision 751bff37182d3f1213fa05d7196b954e230abad9.
+# The optional directory supplies data only, never a runtime or trust manifest.
+EMBEDDING_FILES = (
+    ("onnx/model_quantized.onnx", 22972370,
+     "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1"),
+    ("tokenizer.json", 711661,
+     "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0"),
+)
 MAX_TOOLS = 6
 MAX_CAPABILITIES = 256
 MAX_REQUEST_BYTES = 2048
@@ -194,12 +204,55 @@ def capacity_mib(config, entry, pin):
     return capacity
 
 
+def embedding_spec(config):
+    if not isinstance(config.needle_embedding_dir, str):
+        raise ModelError("Invalid local semantic retrieval directory.")
+    if not config.needle_embedding_dir:
+        return None
+    # Check the data before inspecting the optional runtime packages. The copy
+    # step verifies the full digests, even if the files change after preflight.
+    root = config.resolve_path(config.needle_embedding_dir)
+    for path, size, _ in EMBEDDING_FILES:
+        try:
+            _, info = regular_file(root / path)
+        except FileNotFoundError as exc:
+            raise ModelError("The local semantic retrieval pack is incomplete. Supply verified model data "
+                             "or clear needle_embedding_dir.") from exc
+        if info.st_size != size:
+            raise ModelError("The semantic retrieval data does not match the trusted byte count.")
+    # Only use packages installed in the selected interpreter's environment.
+    # The isolated worker does not process PYTHONPATH or site .pth files.
+    package_dirs = sorted({sysconfig.get_path(name) for name in ("purelib", "platlib")})
+    for name in ("numpy", "onnxruntime", "tokenizers"):
+        if PathFinder.find_spec(name, package_dirs) is None:
+            raise ModelError(f"The local {name} package is unavailable for semantic retrieval. "
+                             "Install approved CPU wheels or clear needle_embedding_dir.")
+    return {"package_dirs": package_dirs,
+            "files": [dict(name=Path(path).name, bytes=size, sha256=sha)
+                      for path, size, sha in EMBEDDING_FILES]}
+
+
+def verify_embeddings(config, checkpoint, directory=None):
+    root = config.resolve_path(config.needle_embedding_dir)
+    if directory is not None:
+        require_disk_space(directory, sum(size for _, size, _ in EMBEDDING_FILES))
+    for path, size, sha in EMBEDDING_FILES:
+        destination = None if directory is None else directory / Path(path).name
+        try:
+            checked_file(root / path, checkpoint, expected=sha, size=size, destination=destination)
+        except FileNotFoundError as exc:
+            raise ModelError("The local semantic retrieval pack is incomplete. Supply verified model data "
+                             "or clear needle_embedding_dir.") from exc
+
+
 def require_ready(config, entry, checkpoint):
     """Verify installed data without a native process or a model load."""
     weights, wheel, pin, _ = _preflight(entry, config)
     capacity_mib(config, entry, pin)
     entry.verify(weights, checkpoint, readonly=True)
     checked_file(wheel, checkpoint, expected=pin["sha256"], size=pin["bytes"], readonly=True)
+    if embedding_spec(config) is not None:
+        verify_embeddings(config, checkpoint)
 
 
 def stage_files(entry, weights, wheel, pin, directory, checkpoint):
@@ -247,10 +300,14 @@ def schemas(descriptors):
     return tools
 
 
-def decode(raw, descriptors, measurement=None):
+def decode(raw, descriptors, measurement=None, *, semantic=False):
     from emberos.interpreter import validate_steps
 
     envelope = parse_json(raw.decode("utf-8"))
+    if semantic and envelope == {"embedding_error": "input_limit"}:
+        if measurement is not None:
+            measurement["input_limit"] = True
+        return {"clarification": "The semantic retrieval input is too long. Submit a shorter request."}
     if not isinstance(envelope, dict) or set(envelope) != {"offered", "raw"}:
         raise PolicyError("Invalid Cactus envelope.")
     names = envelope["offered"]
@@ -318,6 +375,7 @@ def propose(manager, entry, text, descriptors, measurements=None):
         with manager._request_lock(deadline):
             weights, wheel, pin, worker = _preflight(entry, config)
             capacity = capacity_mib(config, entry, pin)
+            embedding = embedding_spec(config)
             requested = config.threads if type(config.threads) is int and config.threads > 0 else 2
             threads = min(2, requested, available_cpus())
             cpu_seconds = config.model_timeout_seconds * threads
@@ -327,6 +385,8 @@ def propose(manager, entry, text, descriptors, measurements=None):
                         weights=dict(name=entry.filename, bytes=entry.bytes, sha256=entry.sha256),
                         tokens=min(config.max_tokens, 192), threads=threads,
                         memory_bytes=capacity * MIB, cpu_seconds=cpu_seconds)
+            if embedding is not None:
+                body["embedding"] = embedding
             frame = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
             if len(frame) > MAX_FRAME_BYTES:
                 raise ModelError("The available capabilities exceed the Needle input limit.")
@@ -337,6 +397,8 @@ def propose(manager, entry, text, descriptors, measurements=None):
                 directory = ensure_directory(folder)
                 protect_runtime_directory(directory)
                 stage_files(entry, weights, wheel, pin, directory, checkpoint)
+                if embedding is not None:
+                    verify_embeddings(config, checkpoint, directory)
                 capacity = capacity_mib(config, entry, pin)
                 body["memory_bytes"] = capacity * MIB
                 frame = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -346,6 +408,10 @@ def propose(manager, entry, text, descriptors, measurements=None):
                 for name in ("OMP_NUM_THREADS", "OMP_THREAD_LIMIT", "OPENBLAS_NUM_THREADS",
                              "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
                     env[name] = str(threads)
+                if embedding is not None:
+                    env.update(TOKENIZERS_PARALLELISM="false", RAYON_NUM_THREADS="1",
+                               OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+                               CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="")
                 if sys.platform == "darwin":
                     env.update(DYLD_FALLBACK_LIBRARY_PATH="/usr/lib",
                                DYLD_FALLBACK_FRAMEWORK_PATH="/System/Library/Frameworks")
@@ -361,6 +427,9 @@ def propose(manager, entry, text, descriptors, measurements=None):
                         measurement = {"backend": "needle", "input_bytes": len(frame),
                                        "offered": None, "schema_bytes": None,
                                        "runtime_digests": [pin["sha256"]]}
+                        if embedding is not None:
+                            measurement["retrieval"] = "semantic"
+                            measurement["embedding_digests"] = [sha for _, _, sha in EMBEDDING_FILES]
 
                         def exchange(monitor):
                             # Windows job assignment and the first process check precede this frame.
@@ -380,13 +449,17 @@ def propose(manager, entry, text, descriptors, measurements=None):
                         response = supervise(child, exchange, checkpoint, capacity * MIB,
                                              private_session=True, cpu_seconds=cpu_seconds)
                         if child.returncode != 0:
+                            if embedding is not None:
+                                raise ModelError("The semantic retrieval or proposal process failed. Check the local "
+                                                 "CPU packages and resource limits.")
                             raise ModelError("The Cactus CPU process failed.")
                 finally:
                     manager._proc = None
                     manager.active_family = manager.active_backend = manager.active_runtime = None
                 checkpoint()
                 try:
-                    return decode(response, descriptors, measurement if measurements is not None else None)
+                    return decode(response, descriptors, measurement if measurements is not None else None,
+                                  semantic=embedding is not None)
                 except (PolicyError, ValueError, RecursionError) as exc:
                     raise ModelError("The local proposal failed validation.") from exc
     except InterruptedError:

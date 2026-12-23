@@ -91,6 +91,70 @@ def rank(engine, request):
     return sorted(request["tools"], key=similarity, reverse=True)[:request["limit"]]
 
 
+class EmbeddingInputLimit(ValueError):
+    pass
+
+
+def semantic_rank(request):
+    spec = request["embedding"]
+    sys.path.extend(spec["package_dirs"])
+    import numpy as np
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
+    ort.disable_telemetry_events()
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = request["threads"]
+    options.inter_op_num_threads = 1
+    model, weights = verified_file(spec["files"][0])
+    with model:
+        # Open the verified bytes without a path to external tensor data.
+        session = ort.InferenceSession(weights, sess_options=options,
+                                       providers=["CPUExecutionProvider"])
+    del weights
+    session.disable_fallback()
+    if session.get_providers() != ["CPUExecutionProvider"]:
+        raise ValueError("Invalid semantic retrieval provider.")
+    tokenizer, data = verified_file(spec["files"][1])
+    with tokenizer:
+        encoder = Tokenizer.from_str(data.decode("utf-8"))
+    encoder.no_padding()
+    encoder.no_truncation()
+    inputs = {item.name for item in session.get_inputs()}
+    if inputs not in ({"input_ids", "attention_mask"}, {"input_ids", "attention_mask", "token_type_ids"}):
+        raise ValueError("Invalid semantic retrieval inputs.")
+
+    def vector(text, *, query=False):
+        encoded = encoder.encode(text)
+        length = len(encoded.ids)
+        if not 0 < length <= 256:
+            # Do not remove tokens that could change the meaning of a request.
+            if query:
+                raise EmbeddingInputLimit()
+            raise ValueError("The capability description exceeds the embedding input limit.")
+        if not all(encoded.attention_mask) or encoded.overflowing:
+            raise ValueError("Invalid semantic retrieval tokens.")
+        ids = np.asarray([encoded.ids], dtype=np.int64)
+        args = {"input_ids": ids, "attention_mask": np.ones_like(ids),
+                "token_type_ids": np.zeros_like(ids)}
+        hidden, = session.run(None, {name: args[name] for name in inputs})
+        if hidden.shape != (1, length, 384):
+            raise ValueError("Invalid semantic retrieval vector shape.")
+        features = hidden[0].mean(axis=0)
+        scale = np.linalg.norm(features)
+        if not np.isfinite(scale) or not scale:
+            raise ValueError("Invalid semantic retrieval vector.")
+        return features / scale
+
+    query = vector(request["text"], query=True)
+
+    def similarity(tool):
+        descriptor = tool["name"].replace("_", " ") + " " + tool["description"]
+        return float(vector(descriptor) @ query)
+
+    return sorted(request["tools"], key=similarity, reverse=True)[:request["limit"]]
+
+
 def complete(engine, weights, request):
     text, number, floats = c.c_char_p, c.c_int, c.POINTER(c.c_float)
     for name, args, result in (
@@ -107,7 +171,7 @@ def complete(engine, weights, request):
     if engine.cactus_load(weights, len(weights)) < 0:
         raise ValueError("The CPU model did not load.")
     try:
-        tools = rank(engine, request)
+        tools = request["tools"] if "embedding" in request else rank(engine, request)
         schema = json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode()
         if len(schema) > 16384:
             raise ValueError("The local schemas exceed the size limit.")
@@ -181,6 +245,14 @@ def main():
     null = os.open(os.devnull, os.O_WRONLY)
     os.dup2(null, 1)
     os.close(null)
+
+    if "embedding" in request:
+        try:
+            request["tools"] = semantic_rank(request)
+        except EmbeddingInputLimit:
+            with protocol:
+                protocol.write(json.dumps({"embedding_error": "input_limit"}).encode())
+            return
 
     # Read the exact publisher bytes again inside the isolated process.
     model, weights = verified_file(request["weights"])

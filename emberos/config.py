@@ -44,6 +44,8 @@ class Config:
     model_path: str = "models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf"
     model_family: str = "auto"
     model_pack_dir: str = "models/packs"
+    # Optional directory of verified data for semantic Needle retrieval.
+    needle_embedding_dir: str = field(default="", kw_only=True)
     model_timeout_seconds: int = 120
     model_memory_mib: int = 3072
     server_host: str = "127.0.0.1"

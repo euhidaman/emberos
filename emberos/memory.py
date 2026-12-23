@@ -61,6 +61,22 @@ def record_size(record):
     return len(json.dumps(record, ensure_ascii=True).encode("ascii"))
 
 
+def _retention_cutoff(days):
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+
+def within_retention(timestamp, days):
+    if not isinstance(timestamp, str) or type(days) is not int or not 0 <= days <= MAX_RETENTION_DAYS:
+        return False
+    if not days:
+        return True
+    try:
+        saved = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return False
+    return saved.tzinfo is not None and saved >= datetime.now(timezone.utc) - timedelta(days=days)
+
+
 def memory_connection(path):
     path = Path(path)
     if path.resolve() != path.absolute():
@@ -141,6 +157,27 @@ class MemorySource:
             except BaseException:
                 self._conn.rollback()
                 raise
+
+    @contextmanager
+    def _suggestion_snapshot(self):
+        """Read committed source data without a writer lock or a busy wait."""
+        if not self._lock.acquire(blocking=False):
+            raise ValueError("The selected source is unavailable.")
+        try:
+            if self._conn.in_transaction:
+                raise ValueError("The selected source is unavailable.")
+            timeout = self._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            self._conn.execute("PRAGMA busy_timeout=0")
+            try:
+                self._conn.execute("BEGIN")
+                try:
+                    yield
+                finally:
+                    self._conn.rollback()
+            finally:
+                self._conn.execute(f"PRAGMA busy_timeout={timeout}")
+        finally:
+            self._lock.release()
 
     def _check_fts(self):
         try:
@@ -312,7 +349,7 @@ class MemorySource:
         if not days:
             return 0
         if cutoff is None:
-            cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+            cutoff = _retention_cutoff(days)
         removed = self._conn.execute(
             f"DELETE FROM {self.source} WHERE timestamp < ?", (cutoff,)).rowcount
         if removed:
@@ -367,13 +404,34 @@ class MemorySource:
         self.finish_cleanup()
         return records
 
-    def suggestion_source(self, record_id):
+    def suggestion_current(self, record_id, binding):
+        """Check the saved record during inference and before disclosure."""
+        try:
+            with self._suggestion_snapshot():
+                settings = self._settings()
+                if settings is None or not self.fts_available:
+                    return False
+                enabled, days, revision, _ = settings
+                if enabled != 1 or binding != {"source": self.source, "enabled": True, "revision": revision}:
+                    return False
+                row = self._conn.execute(
+                    f"SELECT timestamp FROM {self.source} WHERE id=? AND length(CAST(timestamp AS BLOB))<=64",
+                    (record_id,)).fetchone()
+                return row is not None and within_retention(row[0], days)
+        except (OSError, ValueError, sqlite3.Error):
+            return False
+
+    def suggestion_source(self, record_id, *, recheck=False):
         """Read one eligible persisted record and its consent version."""
         if type(record_id) is not int or not 0 < record_id <= 2**63-1:
             raise ValueError("Select an exact record ID.")
-        self.prune()
-        with self._transaction():
-            if not self.enabled():
+        if not recheck:
+            self.prune()
+        # An active suggestion can exclude expired data even if retention
+        # cleanup is blocked. Normal memory operations retry that cleanup.
+        with (self._suggestion_snapshot() if recheck else self._transaction()):
+            settings = self._settings()
+            if settings is None or not self.fts_available or settings[0] != 1:
                 raise ValueError("Enable consent for the selected memory source.")
             # Reject oversized legacy rows before they enter model context.
             size = " + ".join(f"COALESCE(length(CAST({field} AS BLOB)), 0)" for field in self.columns)
@@ -382,6 +440,8 @@ class MemorySource:
                 (record_id, MAX_RECORD_BYTES)).fetchone()
             if row is None:
                 raise ValueError("The selected record is unavailable or exceeds the review limit.")
+            if not within_retention(row[self.columns.index("timestamp")], settings[1]):
+                raise ValueError("The selected record expired or has an invalid date.")
             try:
                 record = self._row_to_dict(row)
                 eligible = self._safe_record(record)
@@ -501,7 +561,7 @@ class ConversationStore(MemorySource):
         days = self._settings()[1]
         if not days:
             return 0
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        cutoff = _retention_cutoff(days)
         self._mark_lost(row[0] for row in self._conn.execute(
             "SELECT DISTINCT session_id FROM conversations WHERE timestamp < ?", (cutoff,)))
         return super()._prune(cutoff)
@@ -546,8 +606,8 @@ class ConversationStore(MemorySource):
             self._after_insert(cur.lastrowid, revision)
             return cur.lastrowid
 
-    def suggestion_source(self, record_id):
-        record, binding, observation = super().suggestion_source(record_id)
+    def suggestion_source(self, record_id, *, recheck=False):
+        record, binding, observation = super().suggestion_source(record_id, recheck=recheck)
         if (record["role"] not in ("user", "assistant") or record["is_summary"]
                 or record["tool_calls"] is not None or record["context_snapshot"] is not None):
             raise ValueError("Select an ordinary saved text record.")

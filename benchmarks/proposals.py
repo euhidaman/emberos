@@ -125,6 +125,7 @@ def evaluate(agent, cases):
     schema_sizes = {"text": [], "needle": []}
     recall = {}
     runtime_digests = set()
+    embedding_digests = set()
     text_coverage = Counter(cases=0, covered=0)
     for index, case in enumerate(cases):
         agent.new_conversation()
@@ -150,7 +151,7 @@ def evaluate(agent, cases):
             validate_label(proposal, registry)
             if descriptors != agent.tools.list_tools():
                 raise ModelError("The live capability registry changed.")
-            if measurements:
+            if measurements and not any(item.get("input_limit") for item in measurements):
                 score_proposal(proposal, case["expected"], registry, counts)
                 (cold if index == 0 else warm).append((time.monotonic() - started) * 1000)
             else:
@@ -176,6 +177,7 @@ def evaluate(agent, cases):
         for measurement in measurements:
             backend = measurement["backend"]
             runtime_digests.update(measurement["runtime_digests"])
+            embedding_digests.update(measurement.get("embedding_digests", ()))
             input_sizes[backend].append(measurement["input_bytes"])
             if measurement["schema_bytes"] is not None:
                 schema_sizes[backend].append(measurement["schema_bytes"])
@@ -203,6 +205,7 @@ def evaluate(agent, cases):
         "false_selection_rate": counts["false_selections"] / counts["expected_no_action"]
         if counts["expected_no_action"] else None,
         "available_tools": len(descriptors), "observed_runtime_digests": sorted(runtime_digests),
+        "observed_embedding_digests": sorted(embedding_digests),
         "cold_proposal_ms": summary(cold, cold_failures),
         "later_proposal_ms": summary(warm, warm_failures),
         "failed_proposal_ms": summary(failed),

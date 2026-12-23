@@ -6,7 +6,8 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from emberos.config import ROOT_DIR
-from emberos.memory import MemorySource, MAX_RECORD_BYTES, MAX_RESULTS, record_size, contains_sensitive
+from emberos.memory import (MemorySource, MAX_RECORD_BYTES, MAX_RESULTS, record_size,
+                            contains_sensitive, within_retention)
 from emberos.policy import APPROVAL_SECONDS, digest, parse_json
 
 
@@ -137,6 +138,8 @@ class NotesManager(MemorySource):
         previous = self._get(note_id)
         if previous is None:
             raise ValueError("The note is unavailable.")
+        if not within_retention(previous["timestamp"], self._settings()[1]):
+            raise ValueError("The note expired. Select a current record.")
         if record_size(previous) > MAX_RECORD_BYTES:
             raise ValueError("The previous note exceeds the review limit.")
         return previous, digest({"source": self.binding(), "record": previous})

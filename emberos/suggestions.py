@@ -95,8 +95,12 @@ class SuggestionScheduler:
             self._condition.notify_all()
         return self.status()
 
+    def _source_current(self, item):
+        return self._store(item["source"]).suggestion_current(item["record_id"], item["binding"])
+
     def _source(self, item):
-        previous, binding, observation = self._store(item["source"]).suggestion_source(item["record_id"])
+        previous, binding, observation = self._store(item["source"]).suggestion_source(
+            item["record_id"], recheck=True)
         if binding != item["binding"] or observation != item["observation"]:
             raise PolicyError("The selected record or its consent changed. Schedule a new suggestion.")
         return previous
@@ -130,6 +134,12 @@ class SuggestionScheduler:
             self.invalidate(item["id"], detail="The selected record or its consent changed.")
         with self._condition:
             if self._current is not item:
+                return dict(self._state)
+            if time.monotonic() >= item["deadline"]:
+                self._clear("expired", "The suggestion expired.")
+                return dict(self._state)
+            if not self._source_current(item):
+                self._clear("canceled", "The selected record or its consent changed.")
                 return dict(self._state)
             return self._public(item)
 
@@ -263,20 +273,15 @@ class SuggestionScheduler:
 
         def obsolete():
             nonlocal next_check, reason
-            if not self.matches(item["id"]):
+            if reason is not None or not self.matches(item["id"]):
                 return True
             now = time.monotonic()
             if now >= next_check:
                 next_check = now + ACTIVE_CHECK_SECONDS
                 # Native model supervision also enforces child memory,
                 # thread and time limits.
-                store = self._store(item["source"])
-                try:
-                    if store.binding() != item["binding"] or not store.enabled():
-                        reason = "The selected record or its consent changed."
-                        return True
-                except (OSError, ValueError, sqlite3.Error):
-                    reason = "The selected source is unavailable."
+                if not self._source_current(item):
+                    reason = "The selected record or its consent changed."
                     return True
                 reason = idle_reason(cpu_load=cpu_load, process=self.agent.bitnet._proc)
             return reason is not None
@@ -321,6 +326,9 @@ class SuggestionScheduler:
                     or time.monotonic() >= item["deadline"]):
                 self._clear("unavailable", job.suggestion_error or "The suggestion stopped or expired.")
                 return
+            if not self._source_current(item):
+                self._clear("unavailable", "The selected record or its consent changed.")
+                return
             item["proposal"] = job.suggestion_result
             item["phase"] = "ready"
             item["request"] = ""
@@ -352,6 +360,8 @@ class SuggestionScheduler:
         if cancelled():
             raise ValueError("The suggestion expired or stopped.")
         if "plan" not in proposal:
+            if not self._source_current(item):
+                raise PolicyError("The selected record or its consent changed.")
             return {"state": "accepted", **proposal["view"]}
         plan = proposal["plan"]
         identity = self.agent._identity()

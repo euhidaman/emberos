@@ -198,6 +198,8 @@ Windows uses the current input session. macOS requires the local `pyobjc-framewo
 
 The service checks again every 10 seconds while a schedule waits. A schedule expires after 15 minutes. The service checks idle, consent, and resources every 2 seconds during inference. A failed check stops the proposal. Schedule a new proposal after the failure. The service keeps a ready suggestion in RAM for at most 300 seconds. A new service task, new conversation, correction, or consent change cancels the schedule or review. A service restart clears all suggestions.
 
+The service checks the saved record before it shows a suggestion. If another writer delays cleanup, the service still rejects expired records. If the service cannot verify the source, it cancels the suggestion. The next memory operation retries cleanup.
+
 The model can propose only a replacement for the selected note or draft text. The service checks the source, revision, current permission, and exact approval before a replacement. A duplicate or expired acceptance fails. The foreground controls take priority over the background task. Stop remains available during inference.
 
 Run `python -B -m emberos.cli history` for recent records in the current conversation. Select History in the desktop for recent records across conversations. Run `python -B -m emberos.cli config` for loaded configuration values.

@@ -233,6 +233,22 @@ On Linux, the memory monitor can retry a missing `VmRSS` field in the process st
 
 A pause invalidates the pending Needle proposal. The native worker exits before the service waits at the pause boundary. Stop and task identity checks apply before the pipe frame and before preview publication. After abrupt service exit, private `.needle-*` directories can remain in the Cactus pack directory. Remove abandoned launch copies only after all EmberOS processes stop.
 
+### Optional semantic retrieval
+
+Needle uses its own embeddings by default. The optional MiniLM model ranks live tool descriptions on the CPU. It supplies up to six candidates to Needle. A rank cannot approve or execute a tool.
+
+**Caution.** Tests found incorrect proposals with both methods. Check the action, target and arguments before approval.
+
+1. Install the approved CPU wheels for `numpy`, `onnxruntime` and `tokenizers` in the selected Python environment.
+2. Obtain the two verified files from approved local media for `all-MiniLM-L6-v2`, revision `751bff37182d3f1213fa05d7196b954e230abad9`.
+3. Put `tokenizer.json` and `onnx/model_quantized.onnx` under one local directory.
+4. Set `needle_embedding_dir` in the `[llm]` section of `config/emberos.toml` to that directory.
+5. Restart the service.
+
+The service checks file sizes and SHA-256 values against `EMBEDDING_FILES` in `emberos/needle.py`. The worker accepts at most 256 tokens per input, inclusive of special tokens. It requests a shorter query if the input exceeds this limit. It does not truncate requests. The same process limits apply to both methods.
+
+If verification fails, the request stops. To restore the default method, set `needle_embedding_dir = ""` and restart the service. The installer does not supply this model or its optional packages.
+
 See the [native model tests](verification.md#native-smoke-procedure-for-models) for acceptance checks.
 
 ## CPU OCR packs
