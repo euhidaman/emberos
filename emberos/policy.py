@@ -118,7 +118,8 @@ def digest(value):
                                      allow_nan=False).encode("ascii")).hexdigest()
 
 
-def local_path(value):
+def absolute_path_syntax(value):
+    """Check the path syntax without access to the target."""
     if (not isinstance(value, str) or not value or len(value) > 4096
             or any(ord(char) < 32 for char in value)
             or value.startswith(("//", "\\\\"))):
@@ -126,6 +127,11 @@ def local_path(value):
     path = Path(value)
     if not path.is_absolute() or ".." in path.parts:
         raise PolicyError("A local absolute path is required.")
+    return path
+
+
+def local_path(value):
+    path = absolute_path_syntax(value)
     if os.name == "nt":
         import ctypes
         # A mapped network drive is an external target.

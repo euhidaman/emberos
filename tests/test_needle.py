@@ -25,7 +25,8 @@ from emberos.model_process import (MissingResidentSample, ProcessMonitor, bounde
 from emberos.model_runtime import check_native_binary
 from emberos.needle import (MANIFEST, MANIFEST_SHA256, WORKER, WORKER_SHA256, MAX_CAPABILITIES,
                             capacity_mib, decode, embedding_spec, install_engine, propose, runtime, schemas,
-                            worker_source)
+                            worker_source, _explicit_path, _needs_path, _scope_supported, _suppression_hint, UNCERTAIN)
+from emberos.needle_worker import retrieval_text
 from emberos.platform_runtime import background_process_flags
 from emberos.policy import PolicyError, digest, local_path
 from emberos.request_control import AgentServer, Job
@@ -175,6 +176,58 @@ class NeedleBoundary(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(PolicyError):
                     validate_steps([{**steps[0], "params": {**params, "modified_within_days": value}}], offered)
+
+    def test_retrieval_preserves_live_capabilities(self):
+        descriptors = self.agent.tools.list_tools()
+        native = schemas(descriptors)
+        original = digest(native)
+        for schema, tool in zip(native, descriptors, strict=True):
+            with self.subTest(tool=tool["name"]):
+                expected = tool["description"]
+                if tool["parameters"]:
+                    expected = tool["name"].replace("_", " ") + " " + expected
+                self.assertEqual(retrieval_text(schema), expected)
+        self.assertEqual(digest(native), original)
+
+    def test_parameterless_calls_require_retrieval_agreement(self):
+        offered = self.offer()
+        other = offered["read_file"]["name"]
+        self.assertTrue(any(not tool["parameters"] for tool in offered.values()))
+        for tool in offered.values():
+            with self.subTest(tool=tool["name"]):
+                self.assertTrue(_scope_supported(tool, tool["name"]))
+                self.assertEqual(_scope_supported(tool, other), bool(tool["parameters"]))
+        self.assertIsNone(self.agent.pending_confirmation)
+
+    def test_suppression_hint_rejects_non_proposal_data(self):
+        offered = self.offer()
+        native = schemas(list(offered.values()))
+        first = native[0]["name"]
+        for data in (native, native[:1], native[0], None):
+            self.assertEqual(_suppression_hint(data, offered, str(self.source), first), UNCERTAIN)
+        self.assertIsNone(self.agent.pending_confirmation)
+
+    def test_path_evidence_requires_the_entire_local_path(self):
+        source = str(self.source)
+        self.assertTrue(_explicit_path(source, source))
+        self.assertTrue(_explicit_path(source, f'"{source}"'))
+        self.assertFalse(_explicit_path(str(self.root), source))
+        self.assertFalse(_explicit_path(self.source.name, self.source.name))
+        self.assertFalse(_explicit_path(source, self.source.name))
+        self.assertFalse(_explicit_path(source, self.source.read_text(encoding="utf-8")))
+
+    def test_path_evidence_checks_each_target_and_optional_defaults(self):
+        source = str(self.source)
+        manifest = str(MANIFEST)
+        params, _, _ = self.agent.tools.prepare("find_files", {"search_root": str(self.root)})
+        self.assertFalse(_needs_path(params, str(self.root)))
+        self.assertTrue(_needs_path(params, source))
+        self.assertFalse(_needs_path({"paths": [source]}, source))
+        self.assertTrue(_needs_path({"paths": [source, manifest]}, source))
+        self.assertTrue(_needs_path({"src": source, "dst": manifest}, source))
+        self.assertFalse(_needs_path({"src": source, "dst": None}, source))
+        self.assertFalse(_needs_path({"title": self.source.name}, source))
+        self.assertIsNone(self.agent.pending_confirmation)
 
     def test_semantic_retrieval_is_explicit(self):
         self.assertEqual(self.config.needle_embedding_dir, "")

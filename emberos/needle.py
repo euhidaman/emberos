@@ -23,12 +23,12 @@ from emberos.model_packs import memory_capacity_mib
 from emberos.model_process import bounded_command, supervise
 from emberos.model_runtime import check_native_binary
 from emberos.platform_runtime import background_process_flags, protect_runtime_directory, rename_no_replace
-from emberos.policy import PolicyError, digest, parse_json
+from emberos.policy import PATH_KEYS, PATH_LIST_KEYS, PolicyError, absolute_path_syntax, digest, parse_json
 
 MANIFEST = Path(__file__).with_name("needle_runtimes.json")
 MANIFEST_SHA256 = "d603cff92d5e910a6e4fda6f6abe2c0859e4f42fbf97d7b72a0f7ea31dda6d67"
 WORKER = Path(__file__).with_name("needle_worker.py")
-WORKER_SHA256 = "2f44c603e08b30c02ec6e1771ab4d4d8805cf787168e355e119a8b3f6ce9dfcc"
+WORKER_SHA256 = "15b76c7421bc699d41cd68b4402333fec10d1ff9b3fbff7eeb9e49373705aaac"
 # Verified quantized MiniLM data from revision 751bff37182d3f1213fa05d7196b954e230abad9.
 # The optional directory supplies data only, never a runtime or trust manifest.
 EMBEDDING_FILES = (
@@ -44,7 +44,9 @@ MAX_FRAME_BYTES = 262144
 MAX_RESPONSE_BYTES = 131072
 MAX_MEMORY_MIB = 768
 MIN_CONFIDENCE = 0.60
-UNCERTAIN = "I could not verify a single action. Can you specify the action and its target?"
+UNCERTAIN = "I could not verify one action. Specify the action and its target in a new conversation."
+PATH_REQUIRED = ("I could not verify one action. For a file or folder, include the full local path "
+                 "in a new conversation.")
 CONTEXT_REQUIRED = ("Needle 3 can propose one action from a single request. "
                     "Use a verified local text model for conversation context or documents. "
                     "Use New conversation while idle for an independent Needle request.")
@@ -300,9 +302,69 @@ def schemas(descriptors):
     return tools
 
 
-def decode(raw, descriptors, measurement=None, *, semantic=False):
+def _scope_supported(tool, first):
+    # With no parameters there are no argument spans to check. A different
+    # first choice can veto the proposal, but it cannot replace the action.
+    return bool(tool["parameters"]) or tool["name"] == first
+
+
+def _explicit_path(value, request):
+    """Check the literal path before the policy inspects the target."""
+    try:
+        absolute_path_syntax(value)
+    except PolicyError:
+        return False
+    start = request.find(value)
+    while start >= 0:
+        end = start + len(value)
+        left = request[start - 1] if start else " "
+        right = request[end] if end < len(request) else " "
+        if (left.isspace() and right.isspace()) or (left == right and left in ('"', "'")):
+            return True
+        start = request.find(value, start + 1)
+    return False
+
+
+def _needs_path(params, request):
+    for name, value in params.items():
+        if name in PATH_KEYS and value is not None and not _explicit_path(value, request):
+            return True
+        if name in PATH_LIST_KEYS and (not value or any(not _explicit_path(v, request) for v in value)):
+            return True
+    return False
+
+
+def _validated_step(call, offered):
     from emberos.interpreter import validate_steps
 
+    if not isinstance(call, dict) or set(call) != {"name", "arguments"}:
+        raise PolicyError("Invalid Cactus proposal.")
+    step = {"id": "1", "depends_on": [], "tool": call["name"], "params": call["arguments"]}
+    validate_steps([step], offered)
+    return step
+
+
+def _suppression_hint(suppressed, offered, request, first):
+    # The worker can withhold a call even if a relative path passes the string schema.
+    # Never return a suppressed action or repeat any value from the model.
+    if not isinstance(suppressed, list) or len(suppressed) != 1:
+        return UNCERTAIN
+    try:
+        step = _validated_step(suppressed[0], offered)
+    except PolicyError:
+        return UNCERTAIN
+    params = step["params"]
+    # An unrelated tool can also lack a path. Give the hint only if
+    # retrieval agrees and the request supplies the invalid path text.
+    if step["tool"] == first and any(
+            key in PATH_KEYS and isinstance(value, str) and value and value in request
+            and not _explicit_path(value, request)
+            for key, value in params.items()):
+        return PATH_REQUIRED
+    return UNCERTAIN
+
+
+def decode(raw, descriptors, measurement=None, *, semantic=False, request=""):
     envelope = parse_json(raw.decode("utf-8"))
     if semantic and envelope == {"embedding_error": "input_limit"}:
         if measurement is not None:
@@ -312,7 +374,7 @@ def decode(raw, descriptors, measurement=None, *, semantic=False):
         raise PolicyError("Invalid Cactus envelope.")
     names = envelope["offered"]
     registry = {tool["name"]: tool for tool in descriptors}
-    if (not isinstance(names, list) or len(names) != min(MAX_TOOLS, len(registry))
+    if (not isinstance(names, list) or not names or len(names) != min(MAX_TOOLS, len(registry))
             or any(not isinstance(n, str) or n not in registry for n in names)
             or len(set(names)) != len(names) or not isinstance(envelope["raw"], str)):
         raise PolicyError("Invalid Cactus capability list.")
@@ -328,20 +390,24 @@ def decode(raw, descriptors, measurement=None, *, semantic=False):
         raise ModelError("The Cactus engine did not return a valid result.")
     calls, confidence = reply.get("function_calls"), reply.get("confidence")
     validation = reply.get("validation")
-    if (reply.get("type") != "call" or reply.get("suppressed_calls") != []
-            or not isinstance(validation, dict)
+    if (reply.get("type") != "call" or not isinstance(validation, dict)
             or set(validation) != {"ungrounded", "negation", "rules"}
             or validation["ungrounded"] != [] or validation["negation"] is not False or validation["rules"] != []
-            or type(confidence) not in (float, int) or not MIN_CONFIDENCE <= confidence <= 1
+            or type(confidence) not in (float, int) or not 0 <= confidence <= 1):
+        return {"clarification": UNCERTAIN}
+    offered = {name: registry[name] for name in names}
+    suppressed = reply.get("suppressed_calls")
+    if calls == []:
+        return {"clarification": _suppression_hint(suppressed, offered, request, names[0])}
+    if (suppressed != [] or confidence < MIN_CONFIDENCE
             or not isinstance(calls, list) or len(calls) != 1):
         return {"clarification": UNCERTAIN}
-    call = calls[0]
-    if not isinstance(call, dict) or set(call) != {"name", "arguments"}:
-        raise PolicyError("Invalid Cactus proposal.")
-    offered = {name: registry[name] for name in names}
-    steps = [{"id": "1", "depends_on": [], "tool": call["name"], "params": call["arguments"]}]
-    validate_steps(steps, offered)
-    return {"steps": steps}
+    step = _validated_step(calls[0], offered)
+    if _needs_path(step["params"], request):
+        return {"clarification": PATH_REQUIRED}
+    if not _scope_supported(offered[step["tool"]], names[0]):
+        return {"clarification": UNCERTAIN}
+    return {"steps": [step]}
 
 
 class _Paused(ModelError):
@@ -459,7 +525,7 @@ def propose(manager, entry, text, descriptors, measurements=None):
                 checkpoint()
                 try:
                     return decode(response, descriptors, measurement if measurements is not None else None,
-                                  semantic=embedding is not None)
+                                  semantic=embedding is not None, request=text)
                 except (PolicyError, ValueError, RecursionError) as exc:
                     raise ModelError("The local proposal failed validation.") from exc
     except InterruptedError:

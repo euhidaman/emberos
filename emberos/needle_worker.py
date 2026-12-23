@@ -65,6 +65,14 @@ def verified_file(spec):
         raise
 
 
+def retrieval_text(tool):
+    """Use the description alone when it defines the entire action."""
+    description = tool["description"]
+    if not tool["parameters"]["properties"] and description.strip():
+        return description
+    return tool["name"].replace("_", " ") + " " + description
+
+
 def rank(engine, request):
     def vector(text):
         raw = text.encode()
@@ -82,8 +90,7 @@ def rank(engine, request):
     query = vector(request["text"])
 
     def similarity(tool):
-        descriptor = tool["name"].replace("_", " ") + " " + tool["description"]
-        features = vector(descriptor)
+        features = vector(retrieval_text(tool))
         if len(features) != len(query):
             raise ValueError("Unexpected vector size.")
         return math.fsum(a * b for a, b in zip(features, query))
@@ -149,8 +156,7 @@ def semantic_rank(request):
     query = vector(request["text"], query=True)
 
     def similarity(tool):
-        descriptor = tool["name"].replace("_", " ") + " " + tool["description"]
-        return float(vector(descriptor) @ query)
+        return float(vector(retrieval_text(tool)) @ query)
 
     return sorted(request["tools"], key=similarity, reverse=True)[:request["limit"]]
 

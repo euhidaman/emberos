@@ -221,7 +221,16 @@ In automatic mode, the service can select the installed Needle pack for an indep
 
 If context is necessary, the service reports the text model requirement. A failed or uncertain Needle result never causes another model attempt.
 
-Needle permits up to 2,048 UTF-8 bytes per request and 256 live capabilities. The worker ranks the live descriptions with local embeddings. It offers at most six schemas and accepts one validated call. It limits the native output to 192 tokens.
+Needle permits up to 2,048 UTF-8 bytes per request and 256 live capabilities. The worker ranks the live capabilities with local embeddings. It offers at most six schemas and accepts one validated call. It limits the native output to 192 tokens.
+
+Both rankers use the name and description of each tool with parameters. For a tool without parameters, they use its description alone. The model still receives the original names and full schemas. If a tool has no parameters, its proposal must match the first tool in the rank order. A mismatch causes a request for clarification. A match cannot create a proposal.
+
+Needle checks each proposed path against the request before the service inspects the target.
+
+1. Include the full local path of each file or folder in the request.
+2. Separate each path from other text with spaces or quotes.
+3. If Needle asks for clarification, start a new conversation.
+4. Submit the complete request again with the necessary details.
 
 The Cactus process has a maximum budget of 768 MiB, subject to the configured limit and actual available memory. The preflight budget is an engineering limit. The minimum RAM requirement remains unverified.
 
