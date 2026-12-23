@@ -326,6 +326,30 @@ class RepositoryGuides(unittest.TestCase):
         self.assertRegex(failure, r"SetErrorLevel [1-9]\d*\s+Abort\s*$")
         self.assertNotIn("install_done", failure)
 
+    def test_bundled_setup_retains_fresh_media_and_defers_silent_setup(self):
+        template = (ROOT_DIR / "installer/emberos.nsi.in").read_text(encoding="utf-8")
+        install = template.split('Section "Install"\n')[1].split("SectionEnd")[0]
+        uninstall = template.split('Section "Uninstall"\n')[1].split("SectionEnd")[0]
+        self.assertLess(install.index("Call CheckPackagePath"),
+                        install.index(r'CreateDirectory "$INSTDIR\env\offline-media"'))
+        self.assertLess(install.index("kernel32::CreateDirectoryW"), install.index("@MEDIA_PAYLOAD@"))
+        self.assertLess(install.index("@MEDIA_PAYLOAD@"), install.index("IfSilent install_done"))
+        self.assertIn(r'StrCpy $PythonPath "$MediaDir\python\python.exe"', install)
+        self.assertIn(r'StrCpy $WheelPath "$MediaDir\wheels"', install)
+        self.assertIn('-ExactWheels -SkipShortcuts', install)
+        self.assertEqual(install.count("-MediaSha256 @MEDIA_SHA256@"), 2)
+        self.assertNotIn("StrCpy $SetupRequested ${BST_CHECKED}", template)
+        self.assertIn('-SkipShortcuts -ExactWheels', install)
+        self.assertNotIn("offline-media", uninstall)
+        self.assertNotIn("$MediaDir", uninstall)
+        setup = (ROOT_DIR / "scripts/windows/setup.ps1").read_text(encoding="utf-8")
+        self.assertIn("'--no-index','--no-deps','--no-cache-dir'", setup)
+        self.assertLess(setup.index("Get-VerifiedWheels $OfflineWheels"),
+                        setup.index("Invoke-EmberNative $nativePython"))
+        self.assertIn("$sha.ComputeHash($bytes)", setup)
+        self.assertIn("$sha.ComputeHash($stream)", setup)
+        self.assertIn("$expected.Remove($item.FullName)", setup)
+
     def test_current_script_references(self):
         active = [path for path in self.guide_paths() if "history" not in path.parts]
         wix = ROOT_DIR / "installer/emberos.wxs"

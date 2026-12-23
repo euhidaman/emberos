@@ -1,5 +1,7 @@
 """Exercise the real portable distribution in private temporary directories."""
 from contextlib import contextmanager
+import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -103,6 +105,83 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), data)
         self.assertFalse((self.target / ".emberos-update").exists())
 
+    def media_tools(self):
+        spec = importlib.util.spec_from_file_location(
+            "emberos_package", self.source / "installer/package.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_media_inventory_copies_only_approved_bytes(self):
+        package = self.media_tools()
+        relative = Path("CONTRIBUTING.md")
+        original = (self.source / relative).read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        manifest = self.source / "media.sha256"
+        manifest.write_text(f"{digest}  {relative.as_posix()}\n", encoding="utf-8")
+        entries = package.hash_manifest(manifest)
+        target = self.root / "Verified copy"
+        package.stage_approved_files(self.source, target, entries)
+        self.assertEqual(list(target.iterdir()), [target / relative])
+        self.assertEqual((target / relative).read_bytes(), original)
+        # Replace the approved resource with other actual project bytes.
+        shutil.copyfile(self.source / "README.md", self.source / relative)
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            package.stage_approved_files(self.source, self.root / "Changed copy", entries)
+
+    def test_media_rejects_hard_links_to_project_files(self):
+        package = self.media_tools()
+        source = self.source / "CONTRIBUTING.md"
+        other = self.root / source.name
+        os.link(source, other)
+        entries = {Path(source.name): hashlib.sha256(source.read_bytes()).hexdigest()}
+        with self.assertRaisesRegex(ValueError, "independent media file"):
+            package.stage_approved_files(self.source, self.root / "Verified copy", entries)
+        self.assertEqual(source.read_bytes(), other.read_bytes())
+
+    def test_exact_setup_requires_the_inventory_before_venv(self):
+        self.package("install")
+        wheels = self.root / "wheels"
+        wheels.mkdir()
+        result = self.launch("setup", "--exact-wheels", "--wheels", wheels, ok=False)
+        self.assertIn("media manifest file", result.stderr)
+        self.assertFalse((self.target / "env/venv").exists())
+
+    def test_media_manifest_rejects_duplicate_windows_paths(self):
+        digest = hashlib.sha256((self.source / "README.md").read_bytes()).hexdigest()
+        manifest = self.source / "media.sha256"
+        manifest.write_text(f"{digest}  README.md\n{digest}  readme.md\n", encoding="utf-8")
+        result = self.command(self.source / "installer/package.py", "verify-media", manifest, ok=False)
+        self.assertIn("Duplicate media path", result.stderr)
+
+    def test_wheel_kit_rejects_unapproved_layout_before_archive(self):
+        digest = hashlib.sha256((self.source / "README.md").read_bytes()).hexdigest()
+        manifest = self.source / "media.sha256"
+        manifest.write_text(f"{digest}  README.md\n", encoding="utf-8")
+        archive = self.root / "Offline kit.zip"
+        result = self.command(self.source / "installer/package.py", "build", archive,
+                              "--wheel-manifest", manifest, ok=False)
+        self.assertIn("outside the permitted layout", result.stderr)
+        self.assertFalse(archive.exists())
+        result = self.command(self.source / "installer/package.py", "verify-media", manifest,
+                              "--windows", ok=False)
+        self.assertIn("outside the permitted layout", result.stderr)
+
+    def test_media_verifier_rejects_source_archive_as_wheel(self):
+        archive = self.root / "EmberOS.zip"
+        self.package("build", archive)
+        with self.assertRaisesRegex(ValueError, "wheel metadata"):
+            self.media_tools().check_wheel(archive)
+
+    def test_offline_exe_rejects_invalid_media_before_output(self):
+        output = self.root / "EmberOS-Windows-Offline-Setup.exe"
+        result = self.command(self.source / "installer/package.py", "offline-exe", output,
+                              "--icon", self.source / "desktop/EmberOS.ico",
+                              "--manifest", self.source / "installer/payload.txt",
+                              "--makensis", self.root / "Absent compiler", ok=False)
+        self.assertIn("Package operation failed", result.stderr)
+        self.assertFalse(output.exists())
+
     def test_missing_resource_and_existing_directory_fail_before_write(self):
         self.target.mkdir()
         retained = self.target / "CONTRIBUTING.md"
@@ -191,6 +270,15 @@ class PackageTests(unittest.TestCase):
         (self.target / "env/venv").mkdir(parents=True)
         result = self.launch("cli", "--help", ok=False)
         self.assertIn("virtual environment is incomplete", result.stderr)
+
+    def test_exact_wheel_setup_requires_local_wheels_before_venv(self):
+        self.package("install")
+        result = self.launch("setup", "--exact-wheels", ok=False)
+        self.assertIn("verified local wheel directory", result.stderr)
+        self.assertFalse((self.target / "env/venv").exists())
+        result = self.launch("setup", "--exact-wheels", "--wheels", self.source, ok=False)
+        self.assertIn("wheels directory", result.stderr)
+        self.assertFalse((self.target / "env/venv").exists())
 
     @contextmanager
     def service(self):

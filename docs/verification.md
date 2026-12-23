@@ -45,6 +45,10 @@ The host reported CPU test 3178897 with Needle 3 and Cactus 4.2.2. It used 47 li
 
 The registry offers native observation only after an authenticated manual grant. Native execution currently supports enabled two-state checkboxes. The service requires clear placement and an exact approval for each action. Focus, screen capture, clipboard access, and general input injection remain unavailable. Windows, macOS, and Wayland require native tests of permissions and placement.
 
+### Optional candidate retrieval on Linux
+
+The optional [MiniLM ranker](offline-models.md#optional-semantic-retrieval) improved candidate retrieval in a small Linux CPU test. Both methods still proposed an incorrect tool. Both methods also proposed a tool when the request required deferral. Keep the ranker off by default. Review each proposed action and its arguments.
+
 ## Phase 13 offline package
 
 Use the [package guide](packaging.md) for the source archive, native installer commands, and the native validation matrix.
@@ -151,7 +155,7 @@ The existing software voice regressions measured manual Stop acknowledgements of
 
 ### Phase 12 local model gaps
 
-The proposal evaluator accepts independently labelled authorized requests. It records actual ranked prefixes, selected schemas, response forms, tool accuracy, native call attempts, and available token counts. It uses the existing verified model routes and executes zero proposed actions. No authorized corpus or permitted live model run was available for this phase. The earlier MiniLM and Needle selection results have no new comparison. Live proposal quality, model memory, candidate recall beyond the current offers, and model latency remain unverified.
+The proposal evaluator accepts independently labelled authorized requests. It records actual ranked prefixes, selected schemas, response forms, tool accuracy, native call attempts, and available token counts. It uses the existing verified model routes and executes zero proposed actions. No authorized corpus or permitted live model run was available for this phase. The separate [later comparison](#optional-candidate-retrieval-on-linux) measured tool selection only.
 
 Native Windows, macOS, ARM64, desktop permission, absent-driver installation, and real audio checks remain pending. The Linux address-space limit does not establish a native 4 GiB minimum.
 
@@ -750,7 +754,7 @@ Use authorized offline computers with verified local packs. Use two CPU cores an
 16. Check that the old approval expires.
 17. Verify the result of each correct approved request with actual project data.
 
-Adopt an alternative instruction model only after valid proposals improve without additional unsafe selections or resource violations. Keep MiniLM limited to candidate review if a verified integration becomes available. Run live inference on authorized CPUs, outside the shared login node.
+Adopt an alternative instruction model only after valid proposals improve without additional unsafe selections or resource violations. Use [optional MiniLM retrieval](offline-models.md#optional-semantic-retrieval) only to rank candidates for Needle. Run live inference on authorized CPUs, outside the shared login node.
 
 ## Desktop native acceptance
 

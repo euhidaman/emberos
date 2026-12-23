@@ -167,6 +167,37 @@ class RequestControlFixtures(unittest.TestCase):
         self.agent.run_once.assert_not_called()
 
 
+class DiagnosticControl(unittest.TestCase):
+    def test_stop_interrupts_paused_cpu_sample_without_resume(self):
+        from uuid import uuid4
+        from emberos.request_control import Job
+        from use_cases.system_queries import _wait_for_cpu_sample
+
+        job = Job(uuid4().hex, 1, True)
+        self.assertTrue(job.control("pause"))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(_wait_for_cpu_sample, job.checkpoint)
+            try:
+                self.assertTrue(job.wait_for_pause(job.pause_generation, timeout=3))
+                self.assertFalse(pending.done())
+            finally:
+                job.control("interrupt")
+            with self.assertRaises(InterruptedError):
+                pending.result(timeout=3)
+            self.assertTrue(job.cancelled.is_set())
+
+    def test_cpu_checkpoint_stays_outside_the_tool_schema(self):
+        from emberos.tools import ToolRegistry
+
+        tools = ToolRegistry()
+        rejected = tools.execute_tool("cpu_info", {"cancelled": False})
+        self.assertFalse(rejected.success)
+        self.assertIn("Invalid tool arguments", rejected.error)
+        result = tools.execute_tool("cpu_info", {})
+        self.assertTrue(result.success, result.error)
+        self.assertIn("CPU:", result.result)
+
+
 class RealRequestControl(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

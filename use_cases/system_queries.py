@@ -6,6 +6,7 @@ import os
 import platform
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 
 try:
@@ -97,7 +98,18 @@ def get_system_uptime() -> str:
     return f"System uptime: {days}d {hours}h {minutes}m"
 
 
-def get_cpu_info() -> str:
+def _wait_for_cpu_sample(cancelled):
+    deadline = time.monotonic() + 1.0
+    while True:
+        if cancelled is not None and cancelled():
+            raise InterruptedError("Stopped.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.025, remaining))
+
+
+def get_cpu_info(*, cancelled=None) -> str:
     cpu_name = platform.processor() or platform.machine()
     if os.name == "nt":
         try:
@@ -117,7 +129,11 @@ def get_cpu_info() -> str:
         from emberos.config import available_cpus
         return f"CPU: {cpu_name}. Allowed logical CPUs: {available_cpus()}."
     freq = psutil.cpu_freq()
-    per_cpu = psutil.cpu_percent(interval=1, percpu=True)
+    # Sample on the same thread at both ends of the observation window.
+    # The blocking interval in psutil cannot honor Pause or Stop.
+    psutil.cpu_percent(interval=None, percpu=True)
+    _wait_for_cpu_sample(cancelled)
+    per_cpu = psutil.cpu_percent(interval=None, percpu=True)
     cores = psutil.cpu_count(logical=False) or "?"
     threads = psutil.cpu_count(logical=True) or "?"
     current_freq = f"{freq.current:.0f}MHz" if freq else "N/A"

@@ -164,7 +164,7 @@ Each tool list replaces the previous schema offer. The interpreter permits at mo
 
 The model can answer, ask a question, request capabilities, or propose typed steps. The registry validates each proposal against the full schemas in the current offer. The service checks the policy, current targets, permissions, task identity, and approval before effects.
 
-Candidate scores cannot give permission to execute a tool. The catalog has no verified integration for MiniLM or Open Decision Model. The reported MiniLM results support candidate review only. The host has yet to verify an alternative instruction model.
+Candidate scores cannot give permission to execute a tool. The [optional MiniLM ranker](#optional-semantic-retrieval) works only with Needle. It does not supply general embeddings or replace the text model. The host has yet to verify an alternative instruction model.
 
 ## Needle 3
 

@@ -44,6 +44,8 @@ VIAddVersionKey /LANG=1033 "FileVersion" "@VERSION@"
 VIAddVersionKey /LANG=1033 "ProductVersion" "@VERSION@"
 
 Var FinishText
+Var Bundled
+Var MediaDir
 Var SetupRequested
 Var PythonPath
 Var WheelPath
@@ -60,7 +62,11 @@ Var ExpectedType
 Var LocationMessage
 
 !define MUI_WELCOMEPAGE_TITLE "Welcome to EmberOS"
+!if @BUNDLED@ == 1
+!define MUI_WELCOMEPAGE_TEXT "Install EmberOS @VERSION@ for your account.$\r$\n$\r$\nThis EXE includes verified local Python 3.11 and wheels. You can set up now or defer setup.$\r$\n$\r$\nClose EmberOS and stop its service before an update.$\r$\n$\r$\nSelect Next to continue."
+!else
 !define MUI_WELCOMEPAGE_TEXT "Install EmberOS @VERSION@ for your account.$\r$\n$\r$\nFor offline setup, prepare Python 3.11 and a local folder of Windows wheels. You can also install the files now and finish setup later.$\r$\n$\r$\nClose EmberOS and stop its service before an update.$\r$\n$\r$\nSelect Next to continue."
+!endif
 !insertmacro MUI_PAGE_WELCOME
 
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryLeave
@@ -280,6 +286,7 @@ Function .onInit
     SetShellVarContext current
     !insertmacro InstallerMutex
     StrCpy $SetupRequested 0
+    StrCpy $Bundled @BUNDLED@
 FunctionEnd
 
 Function ValidateInstallLocation
@@ -383,6 +390,11 @@ Function OfflinePage
     Pop $0
     ${NSD_CreateAdditionalRadioButton} 0 32u 100% 12u "Install files and &set up now"
     Pop $SetupRadio
+    ${If} $Bundled == 1
+        ${NSD_CreateLabel} 12u 48u 92% 38u "Use the Python 3.11 runtime and wheels in this EXE. Setup requires no network access or separate media."
+        Pop $0
+        Goto show_choices
+    ${EndIf}
     ${NSD_CreateLabel} 12u 48u 92% 10u "&Python 3.11 executable"
     Pop $0
     ${NSD_CreateText} 12u 59u 76% 13u "$PythonPath"
@@ -398,12 +410,13 @@ Function OfflinePage
     ${NSD_CreateLabel} 12u 110u 92% 27u "Use trusted local files. Setup checks Python and installs local wheels. The EXE contains no Python or models."
     Pop $0
 
-    ${NSD_OnClick} $FilesRadio OfflineChoiceChanged
-    ${NSD_OnClick} $SetupRadio OfflineChoiceChanged
     ${NSD_OnClick} $PythonBrowse ChoosePython
     ${NSD_OnClick} $WheelsBrowse ChooseWheels
     ${NSD_OnChange} $PythonEdit SaveOfflinePaths
     ${NSD_OnChange} $WheelsEdit SaveOfflinePaths
+show_choices:
+    ${NSD_OnClick} $FilesRadio OfflineChoiceChanged
+    ${NSD_OnClick} $SetupRadio OfflineChoiceChanged
     ${If} $SetupRequested == ${BST_CHECKED}
         ${NSD_Check} $SetupRadio
     ${Else}
@@ -420,6 +433,9 @@ FunctionEnd
 
 Function UpdateOfflineControls
     ${NSD_GetState} $SetupRadio $SetupRequested
+    ${If} $Bundled == 1
+        Return
+    ${EndIf}
     EnableWindow $PythonEdit $SetupRequested
     EnableWindow $PythonBrowse $SetupRequested
     EnableWindow $WheelsEdit $SetupRequested
@@ -506,6 +522,9 @@ FunctionEnd
 
 Function OfflineLeave
     ${NSD_GetState} $SetupRadio $SetupRequested
+    ${If} $Bundled == 1
+        Return
+    ${EndIf}
     ${NSD_GetText} $PythonEdit $PythonPath
     ${NSD_GetText} $WheelsEdit $WheelPath
     ${If} $SetupRequested == ${BST_CHECKED}
@@ -535,6 +554,24 @@ Section "Install"
         Abort
     ${EndIf}
 
+    ${If} $Bundled == 1
+        ; The retained media goes in a fresh directory. Never overwrite a local runtime.
+        StrCpy $CheckedPath "$INSTDIR\env\offline-media"
+        Call CheckLocalPath
+        StrCmp $PathOK 1 0 media_path_failed
+        StrCpy $ProbePath $CheckedPath
+        StrCpy $ExpectedType 16
+        Call CheckPackagePath
+        StrCmp $PathOK 1 0 media_path_failed
+        ; Reserve space for the new directory name and all approved media paths.
+        StrLen $0 $CheckedPath
+        IntOp $0 $0 + 17
+        IntOp $0 $0 + @MEDIA_LENGTH@
+        ${If} $0 > 259
+            Goto media_path_failed
+        ${EndIf}
+    ${EndIf}
+
     ; Record ownership before extraction so the user can remove a partial installation.
     ClearErrors
     SetOutPath "$INSTDIR"
@@ -556,15 +593,47 @@ Section "Install"
     SetOverwrite on
 @INSTALL_PAYLOAD@
 
+    ${If} $Bundled == 1
+        ClearErrors
+        CreateDirectory "$INSTDIR\env\offline-media"
+        IfErrors install_failed
+        GetTempFileName $MediaDir "$INSTDIR\env\offline-media"
+        IfErrors install_failed
+        Delete "$MediaDir"
+        IfErrors install_failed
+        ; Reserve a new directory exclusively, even if another file now uses the name.
+        StrCpy $0 $MediaDir
+        System::Call 'kernel32::CreateDirectoryW(w r0, p 0) i.r1'
+        StrCmp $1 0 install_failed
+        StrCpy $CheckedPath $MediaDir
+        Call CheckLocalPath
+        StrCmp $PathOK 1 0 install_failed
+        StrLen $0 $MediaDir
+        IntOp $0 $0 + @MEDIA_LENGTH@
+        ${If} $0 > 259
+            Goto install_failed
+        ${EndIf}
+@MEDIA_PAYLOAD@
+        StrCpy $PythonPath "$MediaDir\python\python.exe"
+        StrCpy $WheelPath "$MediaDir\wheels"
+    ${EndIf}
+
     SetOutPath "$INSTDIR"
     CreateDirectory "$SMPROGRAMS\EmberOS"
     IfErrors install_failed
     CreateShortCut "$SMPROGRAMS\EmberOS\EmberOS Launch.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile -File $\"$INSTDIR\scripts\windows\launch.ps1$\"" "$INSTDIR\Uninstall.exe" 0 SW_SHOWNORMAL "" "Launch EmberOS"
+    ${If} $Bundled == 1
+        CreateShortCut "$SMPROGRAMS\EmberOS\EmberOS Setup.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile -File $\"$INSTDIR\scripts\windows\setup.ps1$\" -PythonExecutable $\"$PythonPath$\" -OfflineWheels $\"$WheelPath$\" -ExactWheels -SkipShortcuts -MediaSha256 @MEDIA_SHA256@" "$INSTDIR\Uninstall.exe" 0 SW_SHOWNORMAL "" "Run offline setup"
+    ${Else}
     CreateShortCut "$SMPROGRAMS\EmberOS\EmberOS Setup.lnk" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile -File $\"$INSTDIR\scripts\windows\setup.ps1$\" -SkipShortcuts" "$INSTDIR\Uninstall.exe" 0 SW_SHOWNORMAL "" "Run first-time setup"
+    ${EndIf}
     CreateShortCut "$SMPROGRAMS\EmberOS\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
     IfErrors install_failed
 
     StrCpy $FinishText "You chose files only. This run did not set up Python.$\r$\n$\r$\nFor first use, open this installer again. Select Install files and set up now. Use local Python 3.11 and the wheel folder."
+    ${If} $Bundled == 1
+        StrCpy $FinishText "The files and offline media are installed.$\r$\n$\r$\nOpen EmberOS Setup from the Start menu to complete setup before the first launch."
+    ${EndIf}
     IfSilent install_done
     StrCmp $SetupRequested ${BST_CHECKED} 0 install_done
 
@@ -584,7 +653,11 @@ Section "Install"
     StrCmp $PathOK 1 0 setup_failed
     StrCpy $LocationMessage "Check Windows PowerShell, Python 3.11 and the local wheels."
     DetailPrint "Set up the local Python environment..."
+    ${If} $Bundled == 1
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -File "$INSTDIR\scripts\windows\setup.ps1" -PythonExecutable "$PythonPath" -OfflineWheels "$WheelPath" -SkipShortcuts -ExactWheels -MediaSha256 @MEDIA_SHA256@'
+    ${Else}
     nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -File "$INSTDIR\scripts\windows\setup.ps1" -PythonExecutable "$PythonPath" -OfflineWheels "$WheelPath" -SkipShortcuts'
+    ${EndIf}
     Pop $0
     ${If} $0 != "0"
         DetailPrint "Local setup failed. Exit code: $0"
@@ -600,6 +673,11 @@ setup_failed:
     DetailPrint "The files remain installed. Check the error before you retry."
     MessageBox MB_OK|MB_ICONSTOP "Local setup failed. The files remain installed.$\r$\n$\r$\nCheck the details and your local media. Run this installer again before the first launch." /SD IDOK
     SetErrorLevel 2
+    Abort
+
+media_path_failed:
+    MessageBox MB_OK|MB_ICONSTOP "Select a shorter local installation path without redirected media folders." /SD IDOK
+    SetErrorLevel 1
     Abort
 
 install_failed:

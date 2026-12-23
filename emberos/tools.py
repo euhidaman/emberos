@@ -10,6 +10,7 @@ from uuid import uuid4
 import logging
 import os
 import webbrowser
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -23,6 +24,8 @@ from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, PolicyError
 
 
 logger = logging.getLogger("emberos.tools")
+# Keep the caller's checkpoint private and outside the public tool schema.
+_CHECKPOINT = ContextVar("emberos_tool_checkpoint", default=None)
 
 # Writer success prefixes are part of the existing tool result contract.
 RECOVERABLE_OUTPUTS = {
@@ -273,6 +276,7 @@ class ToolRegistry:
         identity = identity or (LOCAL_PRINCIPAL, uuid4().hex, 0)
         journal_job_id = journal_job_id or uuid4().hex
         token = MEMORY_PATHS.set(self.memory_paths)
+        checkpoint = _CHECKPOINT.set(cancelled)
         try:
             if cancelled():
                 return ToolResult(False, error="Stopped.")
@@ -394,6 +398,7 @@ class ToolRegistry:
             logger.error("The local tool failed (%s).", type(exc).__name__)
             return ToolResult(False, error="The local tool failed.")
         finally:
+            _CHECKPOINT.reset(checkpoint)
             MEMORY_PATHS.reset(token)
 
     def _approved_desktop_binding(self, name):
@@ -1351,7 +1356,7 @@ def _tool_system_uptime() -> str:
 
 def _tool_cpu_info() -> str:
     from use_cases.system_queries import get_cpu_info
-    return get_cpu_info()
+    return get_cpu_info(cancelled=_CHECKPOINT.get())
 
 
 def _tool_cpu_temperature() -> str:

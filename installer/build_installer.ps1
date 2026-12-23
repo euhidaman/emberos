@@ -10,7 +10,8 @@ param(
     [ValidatePattern('^\d{1,3}\.\d{1,3}\.\d{1,5}$')]
     [string]$Version = "1.0.0",
     [string]$PythonExecutable,
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [string]$OfflineManifest
 )
 
 Set-StrictMode -Version Latest
@@ -51,6 +52,12 @@ try {
     $nsis = Find-NativeTool "makensis.exe" $nsisPaths
     if ($Format -eq "Auto") {
         if ($nsis) { $Format = "NSIS" } else { $Format = "WiX" }
+    }
+    if ($OfflineManifest -and $Format -ne "NSIS") {
+        throw "The offline media build requires NSIS. Use -Format NSIS."
+    }
+    if ($OfflineManifest -and -not $OutputDirectory) {
+        throw "Set -OutputDirectory to a private local build directory for the offline EXE."
     }
     if ($Format -eq "NSIS" -and -not $nsis) {
         throw "NSIS is absent. Install it from authorized local media or put makensis.exe on PATH."
@@ -94,7 +101,12 @@ try {
         throw "Installer icon creation failed. Use the offline setup interpreter with Pillow and requests."
     }
 
-    if ($Format -eq "NSIS") {
+    if ($OfflineManifest) {
+        $manifest = (Resolve-Path -LiteralPath $OfflineManifest).Path
+        $setup = Join-Path $output "EmberOS-Windows-Offline-Setup.exe"
+        Invoke-Checked $python @("-B", $package, "offline-exe", $setup,
+            "--icon", $icon, "--version", $Version, "--manifest", $manifest, "--makensis", $nsis)
+    } elseif ($Format -eq "NSIS") {
         $script = Join-Path $output "emberos.nsi"
         $setup = Join-Path $output "EmberOS-Windows-Setup.exe"
         Invoke-Checked $python @("-B", $package, "nsis", $script, $setup, "--icon", $icon, "--version", $Version)

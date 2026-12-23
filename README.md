@@ -27,9 +27,11 @@ The Windows EXE can install the files and set up the local CPU environment. The 
 11. After setup succeeds, open **EmberOS Launch** from the Start menu.
 12. Select **Task control** from the tray menu.
 
-The wizard uses Windows PowerShell 5.1. The default folder is `%LOCALAPPDATA%\EmberOS`. The EXE contains no Python interpreter, wheels, speech engine, model, or model runtime. CPU startup needs no model.
+The wizard uses Windows PowerShell 5.1. The default folder is `%LOCALAPPDATA%\EmberOS`. The standard EXE contains no Python interpreter, wheels, speech engine, model, or model runtime. CPU startup needs no model.
 
 **Install files only** defers setup. For first use, run the EXE again with local media or follow the [manual setup procedure](docs/packaging.md#manual-windows-setup). Use the same procedure if setup fails.
+
+A separate [installer build option](docs/packaging.md#exe-with-local-runtime-media) accepts approved Python and wheel media. This option requires native Windows verification.
 
 ### Source packages
 
