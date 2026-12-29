@@ -103,12 +103,23 @@ On Windows, run `.\scripts\windows\launch.ps1` to start or reuse the local servi
 The voice process uses local CPU speech recognition and output. It starts when you select a voice control. The service opens no audio device.
 
 - Select Talk for push-to-talk. It requests pause before it opens the microphone.
-- Select Listen to request pause at detected speech onset.
+- Select Listen to request pause when the detector finds a strong speech onset.
 - Select Read & listen for speech during reply output. It requires the local SpeexDSP echo filter.
 - Select Mute microphone to cancel capture or recognition.
 - Select Read reply for speech output. Select Silence to stop output.
 
-Speech detection requests a pause. Check the task state for confirmation. If the service, task or pause changes before activation, select the voice control again. Mute and Stop cancel the current voice turn.
+Check the task state for confirmation of a pause.
+If the service, task or pause changes before activation, select the voice control again. Mute and Stop cancel the current voice turn.
+
+The microphone waits up to 10 seconds for speech. The next 10 seconds include speech and the final quiet interval.
+The detector keeps up to 300 ms of audio before the first speech frame.
+It waits for at least 900 ms of quiet before recognition. A longer pause can end a request.
+A short burst of noise can still interrupt a reply or pause a task.
+An open preview or reply playback also requires a strong onset.
+Before a required strong onset, the detector can keep up to 900 ms of tentative speech.
+
+If the input stops early or reaches the limit, the client discards the audio. Check the task state.
+Select Talk for a new request. Use a shorter request if you reached the limit.
 
 Use Talk if echo cancellation is unavailable. Use the OS microphone permission prompt. Respect a denial of permission. Silence leaves an interrupted task paused.
 

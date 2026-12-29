@@ -21,8 +21,8 @@ from emberos.agent import EmberAgent
 from emberos.config import Config, ROOT_DIR
 from emberos.request_control import AgentServer
 from emberos.service import AgentAPIHandler
-from emberos.voice import (LocalTaskClient, SAMPLE_RATE, Utterance, VoiceControlError,
-                           VoiceTurn)
+from emberos.voice import (CaptureEnd, LocalTaskClient, SAMPLE_RATE, Utterance,
+                           VoiceControlError, VoiceTurn)
 from emberos.voice_audio import (ECHO_TAIL_SECONDS, Playback, SpeexEcho, VoiceUnavailable,
                                  echo_library, read_speech_config, require_files)
 from emberos.voice_client import VoiceClient, VoiceProcess
@@ -71,10 +71,29 @@ class VoiceBoundaryTests(unittest.TestCase):
         utterance = Utterance(threading.Event().set)
         with self.assertRaises(ValueError):
             utterance.feed(b"")
+        self.assertEqual(utterance.reason, CaptureEnd.STREAM_END)
+        self.assertFalse(utterance.complete)
         utterance.clear()
         self.assertTrue(utterance.done)
+        self.assertEqual(utterance.reason, CaptureEnd.CANCELED)
+        self.assertFalse(utterance.complete)
         self.assertFalse(utterance.audio)
         self.assertFalse(utterance.prefix)
+
+    def test_early_stream_end_cannot_complete_or_restart_a_turn(self):
+        onset = threading.Event()
+        utterance = Utterance(onset.set)
+        utterance.end_input()
+        self.assertTrue(utterance.done)
+        self.assertEqual(utterance.reason, CaptureEnd.STREAM_END)
+        self.assertFalse(utterance.complete)
+        self.assertFalse(utterance.audio)
+        self.assertFalse(onset.is_set())
+        with self.assertRaises(ValueError):
+            utterance.feed(b"")
+        utterance.clear()
+        utterance.end_input()
+        self.assertEqual(utterance.reason, CaptureEnd.CANCELED)
 
     def test_voice_pack_rejects_directory_and_wrong_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -729,6 +748,16 @@ class VoiceServiceTests(unittest.TestCase):
         self.assertEqual(self.server.approval_id, preview["approval_id"])
         self.assert_originals()
 
+    def test_fast_onset_discards_preview_without_a_draft(self):
+        preview = self.preview()
+        turn = self.new_turn()
+        self.assertTrue(turn.begin(preview["request_id"], pause=False))
+        turn.start_speech().result(timeout=5)
+        turn.close()
+        self.assertTrue(turn.preview_invalidated)
+        self.assertEqual(self.decide(preview)[0], 409)
+        self.assert_originals()
+
     def test_onset_rejects_replaced_preview(self):
         old = self.preview()
         turn = self.new_turn()
@@ -746,6 +775,7 @@ class VoiceServiceTests(unittest.TestCase):
         turn = self.new_turn()
         self.assertTrue(turn.begin(preview["request_id"], pause=False))
         self.voice.command({"action": "mute", "generation": 1})
+        turn.start_speech().result(timeout=5)
         turn.on_speech()
         self.assertIsNone(turn.finish("correct"))
         self.assertFalse(self.events[-1]["microphone_open"])

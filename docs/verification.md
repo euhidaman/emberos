@@ -84,6 +84,25 @@ The real-time factor equals total elapsed synthesis time divided by total audio 
 
 These measurements exclude model load and speaker playback. The test did not assess perceived voice quality.
 
+### Check speech boundaries without a microphone
+
+Use authorized public speech in a private directory outside Git. Keep the original pauses and audio levels.
+Each file must contain at most 30 seconds of 16 kHz mono PCM with 16 bits per sample.
+
+| File | Required speech |
+| --- | --- |
+| `quiet.wav` | A quiet phrase below the interruption threshold with at least 1 second of final quiet |
+| `lead.wav` | A quiet start of 300 to 800 ms before the strong onset of the same phrase |
+| `stream.wav` | A strong onset and speech that ends before the full quiet interval, with a partial 20 ms frame |
+| `limit.wav` | A short initial wait and strong speech with an internal pause, then more speech past the 10-second limit |
+
+1. Verify the source and checksum of each file.
+2. Set `EMBEROS_VOICE_TEST_AUDIO` to the private directory.
+3. Run `python -B -m unittest discover -s tests -p voice_recordings.py -v`.
+
+These tests check the retained samples, interruption threshold, cancellation and incomplete input.
+They do not measure microphone latency or recognition accuracy.
+
 ### Check complete spoken commands
 
 Use a separate test profile. Keep personal files, private audio and production accounts outside the test.

@@ -2,9 +2,10 @@
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
+from enum import StrEnum
 from http.client import HTTPConnection
 import json
-import math
+from math import sqrt
 import struct
 import threading
 from uuid import uuid4
@@ -14,50 +15,162 @@ SAMPLE_RATE = 16000
 FRAME_MS = 20
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
 FRAME_BYTES = FRAME_SAMPLES * 2
-MAX_FRAMES = 500
-ONSET_FRAMES = 2
-END_FRAMES = 25
-ENERGY_THRESHOLD = 450
+WAIT_FRAMES = 10_000 // FRAME_MS
+MAX_SPEECH_FRAMES = 10_000 // FRAME_MS
+PREFIX_FRAMES = 300 // FRAME_MS
+END_FRAMES = 900 // FRAME_MS
+AMBIENT_FRAMES = 500 // FRAME_MS
+ATTACK_FRAMES = 200 // FRAME_MS
+CALIBRATION_FRAMES = 100 // FRAME_MS
+WEAK_ATTACK_FRAMES = 120 // FRAME_MS
+STRONG_ATTACK_FRAMES = 80 // FRAME_MS
+FAST_FRAMES = 40 // FRAME_MS
+RELEASE_FRAMES = 100 // FRAME_MS
+RELEASE_MIN_FRAMES = 60 // FRAME_MS
+FAST_RMS = 450
+
+
+class CaptureEnd(StrEnum):
+    QUIET = "quiet"
+    NO_SPEECH = "no_speech"
+    LIMIT = "capture_limit"
+    STREAM_END = "stream_end"
+    CANCELED = "canceled"
 
 
 class Utterance:
-    """Detect speech in fixed PCM frames and retain at most 10 seconds."""
+    """Retain one contiguous PCM segment for an explicit voice turn."""
 
-    def __init__(self, on_speech):
+    def __init__(self, on_speech, *, require_strong=False):
         self.on_speech = on_speech
-        self.prefix = deque(maxlen=5)
+        self.require_strong = require_strong
+        # Before a required interruption, keep at most one pause interval
+        # of tentative speech in addition to the prefix and attack window.
+        lead = END_FRAMES if require_strong else 0
+        self.prefix = deque(maxlen=PREFIX_FRAMES + ATTACK_FRAMES + lead)
+        self._lead = deque(maxlen=lead)
         self.audio = bytearray()
         self.frames = 0
-        self.loud = 0
-        self.quiet = 0
-        self.detected = False
-        self.done = False
+        # Frame numbers start at one. The callback marks the end of its frame.
+        self.speech_start_frame = None
+        self.reason = None
+        self._interrupted = False
+        self._fast = 0
+        self._noise = deque(maxlen=AMBIENT_FRAMES)
+        self._attack = deque(maxlen=ATTACK_FRAMES)
+        self._release = deque(maxlen=RELEASE_FRAMES)
+        self._release_rms = 0
+        self._quiet = 0
+
+    @property
+    def done(self):
+        return self.reason is not None
+
+    @property
+    def complete(self):
+        return self.reason == CaptureEnd.QUIET
+
+    def _stop(self, reason):
+        self.reason = reason
+        self.prefix.clear()
+        self._lead.clear()
+        self._attack.clear()
+        self._noise.clear()
+        self._release.clear()
+        if not self.complete:
+            self.audio.clear()
+
+    def _check_fast_onset(self, sum_squares):
+        if self._interrupted:
+            return
+        # Keep the original interruption threshold independent of the
+        # noise estimate, DC removal and sustained speech decision.
+        fast = sum_squares >= FAST_RMS ** 2 * FRAME_SAMPLES
+        self._fast = self._fast + 1 if fast else 0
+        if self._fast >= FAST_FRAMES:
+            self._interrupted = True
+            self.on_speech()
+
+    def _seek_speech(self, pcm, rms):
+        # Use the low part of the recent idle levels. Short peaks do not raise
+        # the floor. Use the estimate after at least five frames.
+        calibrated = len(self._noise) >= CALIBRATION_FRAMES
+        ambient = sorted(self._noise)[len(self._noise) // 4] if calibrated else 0
+        self.prefix.append(pcm)
+        # Recheck the entire window against the current floor. A loud room at
+        # startup must not count as weak speech before the floor is ready.
+        self._attack.append(rms)
+        attack_rms = max(60, ambient * 3, ambient + 45)
+        active = [level for level in self._attack if level >= attack_rms]
+        required = STRONG_ATTACK_FRAMES if self._interrupted else WEAK_ATTACK_FRAMES
+        sustained = len(active) >= required and max(active) >= min(active) * 1.5
+        if sustained and (calibrated or self._interrupted):
+            first = next(index for index, level in enumerate(self._attack) if level >= attack_rms)
+            start = self.frames - len(self._attack) + 1 + first
+            if self.require_strong and not self._interrupted:
+                # A quiet lead cannot request a hold or start recognition.
+                self._lead.append(start)
+            else:
+                while self._lead and start - self._lead[0] >= END_FRAMES:
+                    self._lead.popleft()
+                if self._lead:
+                    start = min(start, self._lead[0])
+                self._start_speech(start, ambient)
+                return
+        else:
+            self._noise.append(rms)
+        if self.frames >= WAIT_FRAMES:
+            self._stop(CaptureEnd.NO_SPEECH)
+
+    def _start_speech(self, start, ambient):
+        self.speech_start_frame = start
+        # Freeze the floor so quiet syllables cannot raise the threshold.
+        self._release_rms = max(35, ambient * 1.7, ambient + 22)
+        keep = PREFIX_FRAMES + self.frames - start + 1
+        while len(self.prefix) > keep:
+            self.prefix.popleft()
+        self.audio.extend(b"".join(self.prefix))
+        self.prefix.clear()
+        self._lead.clear()
 
     def feed(self, pcm):
-        if self.done or len(pcm) != FRAME_BYTES:
-            raise ValueError("Invalid PCM frame or finished utterance.")
-        samples = struct.unpack("<320h", pcm)
-        rms = math.sqrt(sum(sample * sample for sample in samples) / FRAME_SAMPLES)
-        voiced = rms >= ENERGY_THRESHOLD
+        if self.done:
+            raise ValueError("The utterance is complete or canceled.")
+        if len(pcm) != FRAME_BYTES:
+            self.end_input()
+            raise ValueError("Incomplete PCM frame. Start a new voice turn.")
         self.frames += 1
-        if not self.detected:
-            self.prefix.append(pcm)
-            self.loud = self.loud + 1 if voiced else 0
-            if self.loud >= ONSET_FRAMES:
-                self.detected = True
-                self.on_speech()
-                self.audio.extend(b"".join(self.prefix))
-                self.prefix.clear()
+        samples = struct.unpack(f"<{FRAME_SAMPLES}h", pcm)
+        sum_squares = sum(sample * sample for sample in samples)
+        self._check_fast_onset(sum_squares)
+        if self.done:
+            return True
+        total = sum(samples)
+        # Remove DC bias from the energy estimate. Keep the original PCM.
+        power = sum_squares * FRAME_SAMPLES - total * total
+        rms = sqrt(power) / FRAME_SAMPLES
+        if self.speech_start_frame is None:
+            self._seek_speech(pcm, rms)
         else:
             self.audio.extend(pcm)
-            self.quiet = 0 if voiced else self.quiet + 1
-        self.done = self.frames >= MAX_FRAMES or self.quiet >= END_FRAMES
+            # A brief noise spike cannot restart the entire quiet interval.
+            self._release.append(rms >= self._release_rms)
+            self._quiet = 0 if sum(self._release) >= RELEASE_MIN_FRAMES else self._quiet + 1
+            # The limit wins even if quiet also reaches its threshold.
+            # Do not accept a new burst as the last frame of a quiet tail.
+            if self.frames - self.speech_start_frame + 1 >= MAX_SPEECH_FRAMES:
+                self._stop(CaptureEnd.LIMIT)
+            elif self._quiet >= END_FRAMES and not any(self._release):
+                self._stop(CaptureEnd.QUIET)
         return self.done
 
+    def end_input(self):
+        """Reject stream termination before a complete quiet endpoint."""
+        if not self.done:
+            self._stop(CaptureEnd.STREAM_END)
+
     def clear(self):
-        self.prefix.clear()
-        self.audio.clear()
-        self.done = True
+        self._stop(CaptureEnd.CANCELED)
 
 
 @dataclass(frozen=True)

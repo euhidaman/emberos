@@ -11,7 +11,7 @@ import time
 from emberos.config import ROOT_DIR, load_config
 from emberos.platform_runtime import background_process_flags
 
-from emberos.voice import LocalTaskClient, SAMPLE_RATE, Utterance, VoiceControlError, VoiceTurn
+from emberos.voice import CaptureEnd, LocalTaskClient, SAMPLE_RATE, Utterance, VoiceControlError, VoiceTurn
 from emberos.voice_audio import (AudioReleaseError, EchoReference, Microphone, Playback, PiperSynthesizer,
                                  SherpaRecognizer, SpeexEcho, VoiceUnavailable, duplex_rate,
                                  echo_library, read_speech_config, require_files, stream_rate)
@@ -271,6 +271,8 @@ class VoiceClient:
             # Cancel render before the hold request. Keep the capture consumer
             # free to handle input frames until the request completes.
             silence.set()
+            if not current():
+                return
             onset = turn.start_speech()
             message = ("Speech detected. Task pause requested." if turn.active
                        else "Speech detected.")
@@ -280,7 +282,7 @@ class VoiceClient:
         def capturing():
             return current() and not (onset is not None and onset.done() and onset.exception())
 
-        audio = Utterance(detected)
+        audio = None
         with self.lock:
             if not current():
                 return
@@ -322,6 +324,11 @@ class VoiceClient:
             if not turn.check_current():
                 return
 
+            # A quiet draft must not cause a late pause or replace an
+            # approval. During playback require the original interruption.
+            require_strong = echo_path is not None or turn.has_preview or (turn.active and not turn.held)
+            audio = Utterance(detected, require_strong=require_strong)
+
             def opened():
                 message = ("Microphone on. Interrupt the reply, or select Mute."
                            if render else "Microphone on. Speak now, or select Mute.")
@@ -330,12 +337,21 @@ class VoiceClient:
             self._capture(audio, capturing, opened, render, echo_path, silence, rate)
             if not current():
                 return
-            self._send(generation, "state", message="Microphone muted. Local recognition.", mode="capture")
+            message = ("Microphone muted. Local recognition." if audio.complete
+                       else "Microphone muted.")
+            self._send(generation, "state", message=message, mode="capture")
             if onset is not None:
                 onset.result()
             if not current():
                 return
-            text = recognizer.recognize(audio.audio, current) if audio.detected else ""
+            if audio.complete:
+                text = recognizer.recognize(audio.audio, current)
+            elif audio.reason == CaptureEnd.NO_SPEECH:
+                text = ""
+            elif audio.reason == CaptureEnd.LIMIT:
+                raise VoiceUnavailable("Speech reached the capture limit. Use a shorter request.")
+            else:
+                raise VoiceUnavailable("Audio input ended before the speech endpoint. Select Talk or Listen again.")
             if not isinstance(text, str):
                 raise VoiceUnavailable("Unsupported local recognition result.")
             if len(text) > 1000:
@@ -360,7 +376,8 @@ class VoiceClient:
         except Exception:
             event, data = "unavailable", {"message": "Voice unavailable. Check the local pack, input device, and service."}
         finally:
-            audio.clear()
+            if audio is not None:
+                audio.clear()
             try:
                 turn.close()
             except Exception:

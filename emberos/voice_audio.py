@@ -14,6 +14,7 @@ from emberos.voice import FRAME_BYTES, FRAME_MS, SAMPLE_RATE
 ECHO_TAIL_SECONDS = 0.2
 ECHO_REFERENCE_FRAMES = 32
 MAX_OUTPUT_SECONDS = 30
+CAPTURE_SLACK_SECONDS = 1
 
 
 class VoiceUnavailable(RuntimeError):
@@ -327,11 +328,12 @@ class Microphone:
         block_samples = rate * FRAME_MS // 1000
         frames = queue.Queue(maxsize=8 if echo else 32)
         failed = threading.Event()
+        finished = threading.Event()
 
         def callback(indata, count, timing, status):
             if not current():
                 raise self.device.CallbackAbort
-            if status or count != block_samples:
+            if status or count != block_samples or len(indata) != block_samples * 2:
                 failed.set()
                 raise self.device.CallbackAbort
             try:
@@ -349,19 +351,27 @@ class Microphone:
                 stream = self.device.RawInputStream(
                     device=self.name, samplerate=rate, channels=1, dtype="int16",
                     blocksize=block_samples, latency="low", callback=callback,
+                    finished_callback=finished.set,
                 )
                 self.stream = stream
                 if not current():
                     return
                 stream.start()
+                started = time.monotonic()
                 if current():
                     opened()
-            deadline = time.monotonic() + 11
             pending = bytearray()
             conversion = None
-            while current() and not utterance.done and time.monotonic() < deadline:
-                if failed.is_set():
-                    raise VoiceUnavailable("Audio capture failed or exceeded its buffer.")
+            while current() and not utterance.done:
+                # Bound the wait even if the driver stalls before the first
+                # frame. A gap cannot consume the separate speech allowance.
+                expected = started + utterance.frames * FRAME_MS / 1000
+                if time.monotonic() > expected + CAPTURE_SLACK_SECONDS:
+                    utterance.end_input()
+                    raise VoiceUnavailable("Audio capture timed out. Select Talk or Listen again.")
+                if finished.is_set() or failed.is_set():
+                    utterance.end_input()
+                    break
                 try:
                     frame, start = frames.get(timeout=0.05)
                 except queue.Empty:
@@ -375,15 +385,15 @@ class Microphone:
                 while len(pending) >= FRAME_BYTES and current() and not utterance.done:
                     utterance.feed(bytes(pending[:FRAME_BYTES]))
                     del pending[:FRAME_BYTES]
-            if failed.is_set():
-                raise VoiceUnavailable("Audio capture failed or exceeded its buffer.")
-            if current() and not utterance.done:
-                raise VoiceUnavailable("Audio capture timed out.")
+            if not current():
+                utterance.clear()
         finally:
             with self.lock:
                 if stream is not None and self.stream is stream:
                     self.stream = None
                     close_stream(stream)
+        if current() and failed.is_set():
+            raise VoiceUnavailable("Audio capture failed or exceeded its buffer. Select Talk or Listen again.")
 
 
 class Playback:
