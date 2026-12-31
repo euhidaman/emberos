@@ -19,6 +19,15 @@ RIM = "#7399c1"
 SEND_FILL = "#a9d6ff"
 
 
+def file_reference(path, left, right):
+    """Quote one explicit file in a draft. Leave adjacent punctuation intact."""
+    if not path or '"' in path or not path.isprintable():
+        raise ValueError("Choose a file name without quotes or control characters.")
+    before = " " if left and not left.isspace() else ""
+    after = "" if right and (right.isspace() or right in ".,?!:;)") else " "
+    return f'{before}"{path}"{after}'
+
+
 def draw_flame(canvas, size, background, flame, inner):
     """Draw the same small flame on each desktop surface."""
     canvas.configure(bg=background)

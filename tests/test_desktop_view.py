@@ -8,6 +8,18 @@ import xml.etree.ElementTree as ET
 
 
 class DesktopView(unittest.TestCase):
+    def test_file_selection_fits_an_ordinary_sentence(self):
+        from emberos.desktop_control import file_reference
+
+        path = str(Path(__file__).resolve())
+        reference = file_reference(path, " ", " ")
+        self.assertEqual(f"Can you rename {reference} to trip.mp4?", f'Can you rename "{path}" to trip.mp4?')
+        self.assertEqual(file_reference(path, "e", "?"), f' "{path}"')
+        self.assertEqual(file_reference(path, "", ""), f'"{path}" ')
+        for invalid in ('a"b', "a\nb", "a\u202eb"):
+            with self.assertRaises(ValueError):
+                file_reference(invalid, "", "")
+
     def test_named_controls_and_resources(self):
         root = Path(__file__).resolve().parents[1] / "desktop"
         x = "{http://schemas.microsoft.com/winfx/2006/xaml}"

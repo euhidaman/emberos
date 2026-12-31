@@ -157,14 +157,25 @@ internal sealed class EmberChat
         Find<Button>("Memory").Click += async (s,e) => await Operation("Memory status", "ram_status", new Dictionary<string,object>());
         Find<Button>("Undo").Click += async (s,e) => await SendRequest("Undo", "control", new Dictionary<string,object>{{"action","rollback"}});
         Find<Button>("ChooseFile").Click += (s,e) => {
+            var input = Find<TextBox>("Input");
+            string draft = input.Text;
+            int startIndex = input.SelectionStart;
+            int endIndex = startIndex + input.SelectionLength;
             var dialog = new Microsoft.Win32.OpenFileDialog {
                 Title = "Which file do you mean?", CheckFileExists = true
             };
             if (dialog.ShowDialog(window) != true) return;
-            var input = Find<TextBox>("Input");
-            string gap = String.IsNullOrWhiteSpace(input.Text) ? "" : " ";
-            input.AppendText(gap + "\"" + dialog.FileName + "\" ");
-            input.CaretIndex = input.Text.Length;
+            if (input.Text != draft) {
+                MessageBox.Show(window, "Your draft changed. Choose the file again.", "Choose file");
+                return;
+            }
+            bool leftSpace = startIndex > 0 && !Char.IsWhiteSpace(draft[startIndex - 1]);
+            bool rightSpace = endIndex == draft.Length ||
+                (!Char.IsWhiteSpace(draft[endIndex]) && ".,?!:;)".IndexOf(draft[endIndex]) < 0);
+            string reference = (leftSpace ? " " : "") + "\"" + dialog.FileName + "\"" + (rightSpace ? " " : "");
+            input.Select(startIndex, endIndex - startIndex);
+            input.SelectedText = reference;
+            input.Select(startIndex + reference.Length, 0);
             input.Focus();
         };
         Find<Button>("Organize").Click += async (s,e) => {

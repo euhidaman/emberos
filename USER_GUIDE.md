@@ -10,7 +10,9 @@ Ask in your own words. For example, try “What is on my list for today?” or �
 Use **Choose file** to add a file location to your draft. You can edit the draft before you send it.
 **Attach files** gives a local chat model access to document contents when you send the request.
 
-For a rename, type “Can you rename this to Trip notes.md?” and select **Choose file**.
+For example, ask “Can you rename this video to trip.mp4?” in the main window.
+Select the words “this video” and choose **Choose file**. The file location replaces the selected words.
+You can also put the cursor where you want the file location. Check your draft before you select **Send**.
 Check the file location and new name before you select **Confirm**. Select **Cancel preview** if the proposal is wrong.
 A local chat model can ask a follow-up question. The single-request model needs a new conversation for each task.
 

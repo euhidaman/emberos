@@ -18,7 +18,7 @@ except ImportError:
         sys.exit("The portable desktop requires Python 3.11 with Tk.")
     raise
 from emberos.desktop_control import (CompactControl, TaskEvents, dialogue_matches, escape_sequence,
-                                     progress_view, flame_icon, draw_flame, style_button,
+                                     progress_view, flame_icon, draw_flame, style_button, file_reference,
                                      submit_task, observe_submission, current_task_reply, current_preview_reply, control_target,
                                      task_can_stop)
 
@@ -925,16 +925,28 @@ class EmberGUI:
 
     def _choose_file(self):
         """Insert a visible target without an attachment or an automatic send."""
+        draft = self._get_input_text()
+        selection = self.input_box.tag_ranges(tk.SEL) if draft else ()
         path = filedialog.askopenfilename(parent=self.root, title="Which file do you mean?")
         if not path:
             return
-        if '"' in path or not path.isprintable():
-            messagebox.showwarning("Choose file", "Choose a name without quotes or control characters.",
-                                   parent=self.root)
+        if draft != self._get_input_text():
+            messagebox.showinfo("Choose file", "Your draft changed. Choose the file again.", parent=self.root)
             return
         self._on_input_focus_in(None)
-        self.input_box.insert(tk.END, (' ' if self._get_input_text() else '') + f'"{path}" ')
-        self.input_box.see(tk.END)
+        start, end = selection or (tk.INSERT, tk.INSERT)
+        left = self.input_box.get(f"{start} -1c", start)
+        right = self.input_box.get(end, f"{end} +1c") if self.input_box.compare(end, "<", "end-1c") else ""
+        try:
+            reference = file_reference(path, left, right)
+        except ValueError as exc:
+            messagebox.showwarning("Choose file", str(exc), parent=self.root)
+            return
+        self.input_box.mark_set(tk.INSERT, start)
+        if selection:
+            self.input_box.delete(start, end)
+        self.input_box.insert(tk.INSERT, reference)
+        self.input_box.see(tk.INSERT)
         self.input_box.focus_set()
 
     def _attach_files(self):
