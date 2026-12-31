@@ -6,7 +6,13 @@ In this guide, `python` refers to the selected Python 3.11 interpreter. On Windo
 
 ## Text and speech requests
 
-Type or dictate the complete request. Include the target and any conditions. A verified local model interprets the request with the available capability schemas.
+Ask in your own words. For example, try “What is on my list for today?” or “Can you read this file for me?”
+Use **Choose file** to add a file location to your draft. You can edit the draft before you send it.
+**Attach files** gives a local chat model access to document contents when you send the request.
+
+For a rename, type “Can you rename this to Trip notes.md?” and select **Choose file**.
+Check the file location and new name before you select **Confirm**. Select **Cancel preview** if the proposal is wrong.
+A local chat model can ask a follow-up question. The single-request model needs a new conversation for each task.
 
 Use the [offline model pack instructions](docs/offline-models.md) to add inference. Manual controls remain available if the model is absent, busy, or incompatible.
 

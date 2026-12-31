@@ -13,6 +13,11 @@ MAX_OBSERVATION_ROUNDS = 2
 
 SYSTEM = (
     "Interpret the whole latest request, including corrections, exclusions and context. "
+    "Understand everyday phrasing, indirect requests and self-corrections. "
+    "Use a clear reference to a selected file or a prior turn only when it identifies a single target. "
+    "If a detail is missing, ask one short question about that detail. Keep the user's other constraints. "
+    "Use ordinary words and the user's language in answers and questions. "
+    "Never ask the user for a tool name, a command or JSON. "
     "Return exactly one JSON field: answer (string), clarification (string), groups (array of group names), "
     "tools (array of tool names), steps or observe (array of objects with id, depends_on, tool, params). "
     "The capability directory contains names and descriptions, not executable schemas. "

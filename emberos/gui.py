@@ -682,7 +682,7 @@ class EmberGUI:
                                       font=(self.font_family, 20, "bold"))
         self.empty_heading.pack()
         self.empty_hint = tk.Label(self.empty_state,
-                                   text="Send a request, attach files, or review a task.",
+                                   text="Ask in your own words. You can type or talk.",
                                    font=(self.font_family, 11), justify=tk.CENTER, wraplength=440)
         self.empty_hint.pack(pady=(8, 0))
         self._show_empty_state()
@@ -728,7 +728,7 @@ class EmberGUI:
                                  highlightthickness=1, relief=tk.FLAT)
         self.input_box.grid(row=1, column=0, sticky="ew")
         self._placeholder_active = True
-        self.input_box.insert("1.0", "Type your message here...")
+        self.input_box.insert("1.0", "What can I help you with?")
         self.input_box.bind("<FocusIn>", self._on_input_focus_in)
         self.input_box.bind("<FocusOut>", self._on_input_focus_out)
         self.input_box.bind("<Return>", self._on_enter)
@@ -737,6 +737,8 @@ class EmberGUI:
 
         self.composer_row = tk.Frame(self.composer)
         self.composer_row.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        self.choose_btn = self._button(self.composer_row, "Choose file", self._choose_file)
+        self.choose_btn.pack(side=tk.LEFT, padx=(0, 4))
         self.attach_btn = self._button(self.composer_row, "Attach files", self._attach_files)
         self.attach_btn.pack(side=tk.LEFT)
         self.more_btn = self._button(self.composer_row, "Tools", self._toggle_tools_panel)
@@ -882,7 +884,7 @@ class EmberGUI:
         text = self.input_box.get("1.0", tk.END).strip()
         if not text:
             self._placeholder_active = True
-            self.input_box.insert("1.0", "Type your message here...")
+            self.input_box.insert("1.0", "What can I help you with?")
             self.input_box.configure(fg=self.theme["placeholder"])
 
     def _on_enter(self, event):
@@ -920,6 +922,20 @@ class EmberGUI:
         return self.input_box.get("1.0", tk.END).strip()
 
     # ── Attachments ──────────────────────────────────────────────
+
+    def _choose_file(self):
+        """Insert a visible target without an attachment or an automatic send."""
+        path = filedialog.askopenfilename(parent=self.root, title="Which file do you mean?")
+        if not path:
+            return
+        if '"' in path or not path.isprintable():
+            messagebox.showwarning("Choose file", "Choose a name without quotes or control characters.",
+                                   parent=self.root)
+            return
+        self._on_input_focus_in(None)
+        self.input_box.insert(tk.END, (' ' if self._get_input_text() else '') + f'"{path}" ')
+        self.input_box.see(tk.END)
+        self.input_box.focus_set()
 
     def _attach_files(self):
         filetypes = [
@@ -1010,7 +1026,7 @@ class EmberGUI:
         if compact_text is None:
             self.input_box.delete("1.0", tk.END)
             self._placeholder_active = True
-            self.input_box.insert("1.0", "Type your message here...")
+            self.input_box.insert("1.0", "What can I help you with?")
             self.input_box.configure(fg=self.theme["placeholder"])
 
         # Update status
@@ -1403,7 +1419,7 @@ class EmberGUI:
         self.attach_label.configure(text="")
         self.attach_btn.configure(text="Attach files")
         self._placeholder_active = True
-        self.input_box.insert("1.0", "Type your message here...")
+        self.input_box.insert("1.0", "What can I help you with?")
         self.input_box.configure(fg=self.theme["placeholder"])
 
     def _invalidate_preview(self, target):

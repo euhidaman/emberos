@@ -276,7 +276,7 @@ class NeedleBoundary(unittest.TestCase):
         description = self.offer()["cpu_info"]["description"]
         result = self.preview("cpu_info", {})
         self.assertIn(description, result)
-        self.assertIn("Needle action preview", result)
+        self.assertIn("Please check this action.", result)
         self.assertNotIn("CPU:", result)
         pending = self.agent.pending_confirmation
         self.assertIsNotNone(pending)
@@ -285,13 +285,26 @@ class NeedleBoundary(unittest.TestCase):
     def test_read_preview_preserves_default_and_executes_only_after_approval(self):
         task = self.agent._task_mgr.add(self.source.name)
         result = self.preview("list_tasks", {})
-        self.assertIn('"show_all": false', result)
-        self.assertIn("Needle action preview", result)
+        self.assertIn("Show all: No", result)
+        self.assertIs(self.agent.pending_confirmation["params"]["calls"][0]["params"]["show_all"], False)
+        self.assertIn("Please check this action.", result)
         self.assertNotIn(task["title"], result)
         pending = self.agent.pending_confirmation
         response = self.agent.decide_preview("approve", pending["identity"])
         self.assertIn(task["title"], response)
         self.assertIsNone(self.agent.pending_confirmation)
+
+    def test_file_review_shows_exact_values_without_command_syntax(self):
+        result = self.preview("rename_file", {"path": str(self.source), "new_name": "Trip notes.md"})
+        self.assertIn(str(self.source), result)
+        self.assertIn('New name: "Trip notes.md"', result)
+        self.assertNotIn("rename_file", result)
+        self.assertNotIn("new_name", result)
+        self.assertTrue(self.source.exists())
+        pending = self.agent.pending_confirmation
+        self.assertEqual(self.agent.decide_preview("cancel", pending["identity"]), "Preview canceled.")
+        self.assertTrue(self.source.exists())
+        self.assertFalse((self.root / "Trip notes.md").exists())
 
     def test_registry_change_before_preview_rejects_offer(self):
         descriptors = self.agent.tools.list_tools()

@@ -156,6 +156,17 @@ internal sealed class EmberChat
         };
         Find<Button>("Memory").Click += async (s,e) => await Operation("Memory status", "ram_status", new Dictionary<string,object>());
         Find<Button>("Undo").Click += async (s,e) => await SendRequest("Undo", "control", new Dictionary<string,object>{{"action","rollback"}});
+        Find<Button>("ChooseFile").Click += (s,e) => {
+            var dialog = new Microsoft.Win32.OpenFileDialog {
+                Title = "Which file do you mean?", CheckFileExists = true
+            };
+            if (dialog.ShowDialog(window) != true) return;
+            var input = Find<TextBox>("Input");
+            string gap = String.IsNullOrWhiteSpace(input.Text) ? "" : " ";
+            input.AppendText(gap + "\"" + dialog.FileName + "\" ");
+            input.CaretIndex = input.Text.Length;
+            input.Focus();
+        };
         Find<Button>("Organize").Click += async (s,e) => {
             string path = PickFolder();
             if (path != null) await Operation("Organize " + path, "organize_folder", new Dictionary<string,object>{{"folder",path},{"preview_only",false}});

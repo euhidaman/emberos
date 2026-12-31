@@ -44,12 +44,12 @@ MAX_FRAME_BYTES = 262144
 MAX_RESPONSE_BYTES = 131072
 MAX_MEMORY_MIB = 768
 MIN_CONFIDENCE = 0.60
-UNCERTAIN = "I could not verify one action. Specify the action and its target in a new conversation."
-PATH_REQUIRED = ("I could not verify one action. For a file or folder, include the full local path "
-                 "in a new conversation.")
-CONTEXT_REQUIRED = ("Needle 3 can propose one action from a single request. "
-                    "Use a verified local text model for conversation context or documents. "
-                    "Use New conversation while idle for an independent Needle request.")
+UNCERTAIN = ("What would you like me to do, and with what? "
+             "Start a new conversation with one request.")
+PATH_REQUIRED = ("Which file or folder do you mean? Start a new conversation. "
+                 "For a file, select Choose file. For a folder, include its full location.")
+CONTEXT_REQUIRED = ("I need a new conversation for a separate request. "
+                    "For follow-up questions or attachments, select a local chat model.")
 
 
 @dataclass(frozen=True)
@@ -369,7 +369,7 @@ def decode(raw, descriptors, measurement=None, *, semantic=False, request=""):
     if semantic and envelope == {"embedding_error": "input_limit"}:
         if measurement is not None:
             measurement["input_limit"] = True
-        return {"clarification": "The semantic retrieval input is too long. Submit a shorter request."}
+        return {"clarification": "Could you ask for one thing at a time? This request is too long."}
     if not isinstance(envelope, dict) or set(envelope) != {"offered", "raw"}:
         raise PolicyError("Invalid Cactus envelope.")
     names = envelope["offered"]

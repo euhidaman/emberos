@@ -121,7 +121,7 @@
             </Border>
             <TextBlock Text="What can I help with?" FontSize="28" FontWeight="SemiBold"
                        TextAlignment="Center" TextWrapping="Wrap" Margin="0,0,0,8"/>
-            <TextBlock Text="Choose a folder to preview file moves, or enter a request below."
+            <TextBlock Text="Ask in your own words. You can type or talk."
                        FontSize="15" TextAlignment="Center" TextWrapping="Wrap"
                        Foreground="{StaticResource WorkspaceMuted}"/>
           </StackPanel>
@@ -144,6 +144,8 @@
                 <ColumnDefinition Width="Auto"/>
               </Grid.ColumnDefinitions>
               <WrapPanel VerticalAlignment="Center">
+                <Button Name="ChooseFile" Content="Choose file…" Style="{StaticResource WorkspaceButton}"
+                        ToolTip="Add the file location to your message." Margin="0,4,8,4"/>
                 <Button Name="Organize" Content="Choose folder…" Style="{StaticResource WorkspaceButton}"
                         AutomationProperties.Name="Preview folder organization" Margin="0,4,8,4"/>
                 <Button Name="VoiceTalk" Content="Talk" Style="{StaticResource WorkspaceButton}"

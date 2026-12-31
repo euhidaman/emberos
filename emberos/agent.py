@@ -460,7 +460,7 @@ class EmberAgent:
         return message or f"{description}\nUse the approval controls."
 
     def _preview_tools(self, calls, source):
-        lines = ["Approve the following local actions:"]
+        lines = ["Please check these steps." if len(calls) > 1 else "Please check this action."]
         reviewed = []
         for call in calls:
             args, observation, decision = self.tools.decision(
@@ -471,7 +471,16 @@ class EmberAgent:
                 return "The policy denied this action."
             reviewed.append({**call, "params": args, "observation": observation, "decision": decision})
             name = call["tool"]
-            lines.append(f"  Step {call['id']}. {name}: {json.dumps(args, ensure_ascii=True)}")
+            description = self.tools.get_tool(name).description
+            prefix = f"Step {call['id']}. " if len(calls) > 1 else ""
+            lines.append(prefix + description)
+            for key, value in args.items():
+                label = key.replace("_", " ").capitalize()
+                # Keep exact strings and escape line breaks in untrusted file names.
+                shown = json.dumps(value, ensure_ascii=True)
+                if isinstance(value, bool):
+                    shown = "Yes" if value else "No"
+                lines.append(f"  {label}: {shown}")
             if name == "note_update":
                 before, current = self.notes_mgr.observe_update(args["note_id"])
                 if current != observation:
@@ -492,7 +501,7 @@ class EmberAgent:
                     name not in ("move_file", "rename_file", "delete_file", "copy_file",
                                  "create_directory", "organize_folder")):
                 lines.append(f"  File Undo is unavailable for {name}.")
-        lines.append("Use the approval controls.")
+        lines.append("Select Confirm to go ahead, or cancel to leave things as they are.")
         if len("\n".join(lines).encode("utf-8")) > MAX_PREVIEW_BYTES:
             raise PolicyError("The review exceeds the display limit. Request fewer steps.")
         return self._queue_preview("registry", {"calls": reviewed, "source": source},
@@ -852,8 +861,7 @@ class EmberAgent:
                 if (pending["action"] != "registry"
                         or pending["params"]["calls"][0]["tool"] != prepared[0]["tool"]):
                     scope = json.dumps(prepared[0]["params"], ensure_ascii=True)
-                    response = f"Arguments {scope}\n{response}"
-                response = f"Needle action preview.\n{description}\n{response}"
+                    response = f"{description}\nDetails: {scope}\n{response}"
             else:
                 self._bind_registry_guard(prepared, decisions, registry_digest)
         return response
