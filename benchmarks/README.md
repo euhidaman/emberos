@@ -68,3 +68,37 @@ For optional semantic retrieval, the report lists the model and tokenizer digest
 A valid response form does not verify text correctness. A typed proposal still requires live target validation and approval before execution. The command records program deferrals separately from model responses. It reports completed proposal latency for the first request and subsequent requests. Each request has a fresh conversation and an unloaded runtime. It reports failed response latency separately. The POSIX child RSS high-water mark covers reaped children of the evaluation process. It can include system helpers.
 
 Text token counts use native response metadata if the runtime supplies it. A missing count remains unavailable. Needle token counts, candidate recall beyond the actual offered list, contextual dialogue, and task success need additional evidence. The current Needle offer has at most six candidates. Compare larger offers and alternative local rankers only with authorized model runs and full validation. A proposal accuracy result cannot establish authorization for autonomous execution.
+
+## Speech recognition
+
+TinyASR made the fewest word errors on the 56 complete English commands. Whisper made the fewest errors on the 80 read passages.
+The command set has only one speaker. The results do not establish live accuracy or accuracy in other languages.
+
+| Recognizer | Command errors / 377 words | Read speech errors / 1,553 words |
+| --- | ---: | ---: |
+| TinyASR INT4, English | 143 (37.93%) | 81 (5.22%) |
+| Whisper base.en Q5_1 | 195 (51.72%) | 79 (5.09%) |
+| Default Zipformer | 354 (93.90%) | 347 (22.34%) |
+
+The Linux test used one AMD EPYC 9655 CPU core. TinyASR used API 10, the `en-ru-uk` pack, a beam width of 4 and no context hints.
+See the [pack and source revisions](../desktop/README.md#optional-tinyasr-pack).
+The prior tests used the same complete clips and word references for both other recognizers.
+The scorer normalized Unicode, letter case and punctuation. It divided the total word edits by the reference word count.
+
+| TinyASR input | Exact matches | Median | 95th percentile |
+| --- | ---: | ---: | ---: |
+| Complete commands | 12 of 56 | 28.9 ms | 65.9 ms |
+| Complete read passages | 39 of 80 | 87.8 ms | 246.3 ms |
+
+The timer covered PCM conversion and transcription after one warmup. It excluded device access and speech detection.
+The model and file checks took 161.1 ms on one load. The Python process used up to 122.7 MiB of resident memory.
+The recognizer returned no text on 18 background clips.
+
+**Capture limit.** The normal Talk controls released only 1 command and 2 read passages for recognition.
+Most files ended before the required quiet period. The controls rejected incomplete turns.
+With each absent transcript scored as empty, TinyASR made 374 errors on 377 command words.
+The full clips test the recognizer separately. No test used a live microphone or ran an action.
+
+The sources were [Home Voice Commands v1.0](https://huggingface.co/datasets/domdomegg/home-voice-commands) by Adam Jones and [LibriSpeech test-clean](https://www.openslr.org/12/) under CC BY 4.0.
+The background set used [ESC-10](https://github.com/karolpiczak/ESC-50) under CC BY 3.0.
+The test used 16 kHz mono PCM. It included 7 source devices for the commands and 40 speakers for read speech.

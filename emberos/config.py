@@ -74,6 +74,7 @@ class Config:
     agent_api_port: int = 8766
 
     # Optional local voice packs and PortAudio device names.
+    voice_asr_backend: str = "sherpa"
     voice_asr_path: str = "models/voice/asr"
     voice_tts_path: str = "models/voice/tts"
     voice_input_device: str = ""

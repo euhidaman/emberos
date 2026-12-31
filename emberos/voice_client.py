@@ -19,6 +19,18 @@ from emberos.voice_audio import (AudioReleaseError, EchoReference, Microphone, P
 AUDIO_RELEASE_TIMEOUT = 2
 
 
+def _recognizer_type(config, folder):
+    if config.voice_asr_backend == "sherpa":
+        require_files(folder, ("tokens.txt", "encoder.onnx", "decoder.onnx", "joiner.onnx"))
+        return SherpaRecognizer
+    if config.voice_asr_backend == "tinyasr":
+        from emberos.voice_tinyasr import TinyRecognizer, read_pack
+        pin = os.environ.get("EMBEROS_TINYASR_SHA256")
+        read_pack(folder, pin)
+        return lambda path: TinyRecognizer(path, pin)
+    raise VoiceUnavailable("Select a supported local speech recognizer.")
+
+
 class VoiceProcess:
     """Run optional audio code in an owned child of a Python client."""
 
@@ -181,7 +193,7 @@ class VoiceClient:
             asr_folder = self.config.resolve_path(self.config.voice_asr_path)
             tts_folder = self.config.resolve_path(self.config.voice_tts_path)
             if capture:
-                require_files(asr_folder, ("tokens.txt", "encoder.onnx", "decoder.onnx", "joiner.onnx"))
+                recognizer_type = _recognizer_type(self.config, asr_folder)
             if action in ("speak", "read_listen"):
                 require_files(tts_folder, ("voice.onnx", "voice.onnx.json"))
                 speech_config = read_speech_config(tts_folder / "voice.onnx.json")
@@ -203,7 +215,7 @@ class VoiceClient:
         if capture:
             self.capture_worker = threading.Thread(
                 target=self._listen,
-                args=(generation, canceled, current, command.get("request_id"), asr_folder),
+                args=(generation, canceled, current, command.get("request_id"), asr_folder, recognizer_type),
                 kwargs={"pause": action == "listen", "reply": text[:400] if echo else None,
                         "tts_folder": tts_folder, "echo_path": echo, "expected_state": expected_state},
                 daemon=True)
@@ -260,7 +272,7 @@ class VoiceClient:
         if failed.is_set():
             raise VoiceUnavailable("Local reply interruption unavailable. Select Talk.")
 
-    def _listen(self, generation, canceled, current, expected_id, folder, *,
+    def _listen(self, generation, canceled, current, expected_id, folder, recognizer_type, *,
                 expected_state, pause=True, reply=None, tts_folder=None, echo_path=None):
         turn = VoiceTurn(self.tasks, self._flush_playback, current)
         silence = threading.Event()
@@ -283,6 +295,7 @@ class VoiceClient:
             return current() and not (onset is not None and onset.done() and onset.exception())
 
         audio = None
+        recognizer = None
         with self.lock:
             if not current():
                 return
@@ -318,7 +331,7 @@ class VoiceClient:
                 del synthesizer
             if not current():
                 return
-            recognizer = SherpaRecognizer(folder)
+            recognizer = recognizer_type(folder)
             if not current() or not self.playback.wait_quiet(canceled):
                 return
             if not turn.check_current():
@@ -376,6 +389,8 @@ class VoiceClient:
         except Exception:
             event, data = "unavailable", {"message": "Voice unavailable. Check the local pack, input device, and service."}
         finally:
+            if recognizer is not None:
+                recognizer.close()
             if audio is not None:
                 audio.clear()
             try:

@@ -96,6 +96,9 @@ class SherpaRecognizer:
             decoding_method="greedy_search", provider="cpu",
         )
 
+    def close(self):
+        self.recognizer = None
+
     def recognize(self, pcm, current):
         import numpy as np
         stream = self.recognizer.create_stream()

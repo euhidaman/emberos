@@ -127,7 +127,7 @@ Use Talk if echo cancellation is unavailable. Use the OS microphone permission p
 
 Use Python 3.11. Use a Python installation with Tk for the portable desktop. Use the local PortAudio library for the audio adapters. Select CPU wheels and packs for the architecture and OS of your computer.
 
-The recognition adapter uses the Sherpa-ONNX streaming transducer API. The speech adapter uses the Piper 1.2 API and the CPU provider of ONNX Runtime. Each adapter requests one inference thread. Each voice request loads its model when necessary and releases the model after the request.
+The default recognition adapter uses the Sherpa-ONNX streaming transducer API. The speech adapter uses the Piper 1.2 API and the CPU provider of ONNX Runtime. Each adapter requests one inference thread. Each voice request loads its model when necessary and releases the model after the request.
 
 Install the base dependencies first. See the [quick start](../README.md#quick-start). Set `EMBER_WHEELS` to the directory of local voice wheels.
 
@@ -141,7 +141,7 @@ On Windows, use the selected interpreter path and `$env:EMBER_WHEELS` in PowerSh
 
 The wheel directory must contain the dependencies for the selected platform. The audio adapters do not fetch packages or models. Check the availability of CPU wheels for x86-64 and ARM64 before installation.
 
-Use trusted local ASR and TTS files. Verify their publisher license and file digests independently before use. The speech adapters check file presence. A trusted speech catalog and automatic digest checks remain pending.
+Use trusted local ASR and TTS files. Verify their publisher license and file digests independently before use. The default speech adapters check file presence. A trusted speech catalog and automatic digest checks remain pending.
 
 Copy the compatible ASR and TTS files to local directories. Use a 16 kHz streaming transducer with 80 feature dimensions. Keep the original Piper configuration that matches the voice. Use regular local files without links. The configuration limit is 4 MiB. The supported voice sample rate is 8,000 to 48,000 Hz.
 
@@ -174,6 +174,45 @@ python -B -m emberos.cli talk --listen --request-id REQUEST_ID
 ```
 
 Press Ctrl+C to mute. The CLI uses the shared dialogue path for a paused task. Review the recognized text in the terminal. Confirm only if you want to send that draft for local interpretation. The default answer is No. The CLI cannot send a voice draft without an interactive terminal. Each action still requires its own permission check.
+
+### Optional TinyASR pack
+
+TinyASR can transcribe complete voice turns on one CPU thread. It uses the same microphone controls and approval rules as the default recognizer.
+See the [CPU results](../benchmarks/README.md#speech-recognition). The app does not download any files.
+
+**Caution.** The library runs native code. Use a trusted build for your OS and CPU. Keep the pack in a private directory. Never accept a digest from an untrusted pack.
+
+1. Install PortAudio and the local `sounddevice` wheel. TinyASR does not need the Sherpa wheel.
+2. Build the [pinned source](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84) with Rust 1.95 and the command below.
+3. Copy the library from `target/release` to a separate pack directory.
+4. Verify and decompress the [model and detector](https://huggingface.co/TelegramMessenger/TinyASR/tree/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models).
+5. Save them as `model.tzf` and `silero_vad.onnx`.
+6. Create `asr.json` in the pack directory with the format below.
+7. Replace each placeholder with the lowercase SHA-256 digest of the verified local file.
+8. Set `EMBEROS_TINYASR_SHA256` in the launch environment to the SHA-256 digest of the approved manifest.
+9. Set `voice_asr_backend` to `"tinyasr"` under `[voice]` in `config/emberos.toml`.
+10. Set `voice_asr_path` in the same section to the pack directory.
+11. Restart the desktop client.
+
+```sh
+cargo rustc --release --lib --features c-api --offline --crate-type cdylib
+```
+
+The manifest uses the native library name. Use `tinyasr.dll` on Windows, `libtinyasr.dylib` on macOS or `libtinyasr.so` on Linux.
+The language code must match a language in the model. The example uses the English option in `en-ru-uk.tzf.gz`.
+
+```json
+{
+  "language": "en",
+  "files": {
+    "libtinyasr.so": "<library digest>",
+    "model.tzf": "<model digest>",
+    "silero_vad.onnx": "<detector digest>"
+  }
+}
+```
+
+To restore the default recognizer, set `voice_asr_backend` to `"sherpa"` and restore the transducer directory.
 
 ## Phase 07-desktop evidence and native acceptance
 
