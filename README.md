@@ -1,16 +1,15 @@
 # EmberOS
 
-[![EmberOS on Linux. The user opens chat, reviews a file rename and cancels it.](.github/media/EmberOS-desktop.gif)](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-desktop.mp4)
+[![EmberOS opens the compact bar, shows a video rename and cancels it.](.github/media/EmberOS-tour.gif)](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-tour.mp4)
 
-**[Desktop tour · 32 s](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-desktop.mp4)** · [Launcher](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-launcher.mp4) · [Close-up](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-closeup.mp4) · [File approval](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-approval.mp4)
-
-EmberOS lets you review a proposed action before it changes your files. In the tour, the user cancels a rename and the file keeps its name.
-
-These silent Linux demos use the local API for previews. No model or microphone was active.
+**[Watch the 17-second tour](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-tour.mp4)** · [Quick start](#quick-start) · [User guide](USER_GUIDE.md) · [Hardware tests](docs/packaging.md#native-smoke-procedure)
 
 **A Local AI Agentic Layer for your Operating System**
 
-EmberOS is a private desktop assistant for Windows, Linux, and macOS. It uses local models to propose actions from ordinary language. The shared service provides exact approval previews, typed operations, and file recovery. CPU execution is the default.
+Ask EmberOS for help in your own words. Choose a file, type or speak your request, and check the proposed change.
+You decide whether to confirm or cancel. EmberOS runs on Windows, macOS and Linux. It uses the CPU by default.
+
+The silent Linux tour shows a draft and a separate preview from the local API. It uses no model or microphone.
 
 **Caution.** Linux CPU tests with Needle 3 exposed tool selection errors. Check each proposed action and its arguments before approval.
 
@@ -31,9 +30,11 @@ The Windows EXE can install the files and set up the local CPU environment. The 
 7. On **Offline setup**, select **Install files and set up now**.
 8. Select the installed `python.exe`.
 9. Select the local wheel folder.
-10. Select **Install**.
-11. After setup succeeds, open **EmberOS Launch** from the Start menu.
-12. Select **Task control** from the tray menu.
+10. Select **Next**.
+11. Choose your [speech languages](desktop/README.md#speech-languages), or leave the field empty.
+12. Select **Install**.
+13. After setup succeeds, open **EmberOS Launch** from the Start menu.
+14. Select **Task control** from the tray menu.
 
 The wizard uses Windows PowerShell 5.1. The default folder is `%LOCALAPPDATA%\EmberOS`. The standard EXE contains no Python interpreter, wheels, speech engine, model, or model runtime. CPU startup needs no model.
 
