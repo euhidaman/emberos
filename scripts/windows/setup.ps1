@@ -15,7 +15,8 @@ param(
     [string]$RuntimeDirectory,
     [string]$RuntimeSha256,
     [switch]$ExactWheels,
-    [string]$MediaSha256
+    [string]$MediaSha256,
+    [string]$Languages = $env:EMBEROS_SETUP_LANGUAGES
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -211,6 +212,11 @@ try {
             [IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Depth 5),
                 (New-Object Text.UTF8Encoding($false)))
         }
+        $languageArgs = @('-B','-m','emberos.voice_languages')
+        if ($Languages -or [Console]::IsInputRedirected -or [Environment]::GetCommandLineArgs() -contains '-NonInteractive') {
+            $languageArgs += "--languages=$Languages"
+        }
+        Invoke-EmberNative $python $languageArgs
         if (-not $SkipShortcuts) {
             Invoke-EmberNative cmd.exe @('/d','/c','desktop\install-shortcuts.cmd','/quiet')
         }

@@ -8,6 +8,9 @@ Keep model packs, native model releases, speech packs, and user data on separate
 
 ## Windows EXE
 
+Interactive setup asks for your [speech languages](../desktop/README.md#speech-languages).
+The same choice applies to portable setup on Windows, macOS and Linux.
+
 The EXE installs EmberOS for the current user. It needs no administrator rights. The standard EXE uses Python and wheels from separate local media. For an EXE with approved local runtime media, see [EXE with local runtime media](#exe-with-local-runtime-media).
 
 Use Windows PowerShell 5.1 with permission to run the local scripts. Install native Windows Python 3.11 with pip and venv. Include Tk for the portable desktop. Only the optional WPF client needs the .NET Framework 4.8 compiler.

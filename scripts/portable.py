@@ -99,7 +99,6 @@ def install_dependencies(wheels, wheel_files):
                         cwd=ROOT, capture_output=True)
     if tk.returncode:
         print("Tk is unavailable. Install Tk for native Python 3.11 from local media.")
-    print("Setup complete. Use portable.py start and portable.py cli status.")
 
 
 def main(argv=None):
@@ -115,8 +114,12 @@ def main(argv=None):
             options = argparse.ArgumentParser(prog="portable.py setup")
             options.add_argument("--wheels", default=os.environ.get("EMBER_WHEELS"))
             options.add_argument("--exact-wheels", action="store_true")
+            options.add_argument("--languages", help="Preferred speech codes in order, for example en,fr,es")
             selected = options.parse_args(argv[1:])
             setup(selected.wheels, exact_wheels=selected.exact_wheels)
+            language_args = [] if selected.languages is None else ["--languages=" + selected.languages]
+            invoke(venv_python(), ["-m", "emberos.voice_languages", *language_args])
+            print("Setup complete. Use portable.py start and portable.py cli status.")
             return 0
 
         python = local_python()

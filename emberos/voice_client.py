@@ -345,6 +345,8 @@ class VoiceClient:
             def opened():
                 message = ("Microphone on. Interrupt the reply, or select Mute."
                            if render else "Microphone on. Speak now, or select Mute.")
+                if getattr(recognizer, "language", None):
+                    message = f"[{recognizer.language}] {message}"
                 self._send(generation, "state", message=message, mode="capture", microphone_open=True)
 
             self._capture(audio, capturing, opened, render, echo_path, silence, rate)

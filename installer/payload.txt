@@ -71,6 +71,7 @@ emberos/tray.py
 emberos/voice.py
 emberos/voice_audio.py
 emberos/voice_client.py
+emberos/voice_languages.py
 emberos/voice_tinyasr.py
 installer/package.py
 installer/payload.txt

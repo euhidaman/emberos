@@ -10,6 +10,7 @@ from emberos.model_runtime import check_native_binary
 from emberos.policy import parse_json
 from emberos.voice import SAMPLE_RATE
 from emberos.voice_audio import VoiceUnavailable
+from emberos.voice_languages import choose_language, read_preferences
 
 
 def read_pack(folder, pin):
@@ -51,6 +52,8 @@ def _bind(path):
         raise VoiceUnavailable("Use version 10 of the TinyASR API.")
     bind("load_file", pointer, text, text, text, size)
     bind("free", None, pointer)
+    bind("lang_count", number, pointer)
+    bind("lang", text, pointer, number)
     bind("file_new", pointer, pointer, text, number, text, size)
     bind("file_push", None, pointer, c.POINTER(c.c_float), size)
     bind("file_finish", None, pointer)
@@ -76,7 +79,7 @@ class TinyRecognizer:
     """Use a single native model and a fresh decoder for each complete clip."""
 
     def __init__(self, folder, pin):
-        library, self.language, files = read_pack(folder, pin)
+        library, default, files = read_pack(folder, pin)
         try:
             for name, digest in files.items():
                 checked_file(folder / name, lambda: None, expected=digest, maximum=128 * MIB)
@@ -90,6 +93,17 @@ class TinyRecognizer:
         if not self.handle:
             raise VoiceUnavailable("The speech model or detector is incompatible.")
 
+        available = []
+        try:
+            available = [self.lib.tinyasr_lang(self.handle, i).decode("ascii")
+                         for i in range(self.lib.tinyasr_lang_count(self.handle))]
+            preferred = read_preferences() or (default.decode("ascii"),)
+            self.language = choose_language(preferred, available)
+        except (ValueError, ModelError, OSError, AttributeError) as exc:
+            self.close()
+            raise VoiceUnavailable("Check your speech preferences. This pack supports "
+                                   + ", ".join(available) + ".") from exc
+
     def close(self):
         if self.handle:
             self.lib.tinyasr_free(self.handle)
@@ -100,7 +114,7 @@ class TinyRecognizer:
             return ""
         if not self.handle or len(pcm) % 2:
             raise VoiceUnavailable("The speech decoder or audio is invalid.")
-        stream = self.lib.tinyasr_file_new(self.handle, self.language, 4, None, 0)
+        stream = self.lib.tinyasr_file_new(self.handle, self.language.encode("ascii"), 4, None, 0)
         if not stream:
             raise VoiceUnavailable("Check the language in the speech manifest.")
         parts = []

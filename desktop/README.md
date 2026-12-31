@@ -175,6 +175,22 @@ python -B -m emberos.cli talk --listen --request-id REQUEST_ID
 
 Press Ctrl+C to mute. The CLI uses the shared dialogue path for a paused task. Review the recognized text in the terminal. Confirm only if you want to send that draft for local interpretation. The default answer is No. The CLI cannot send a voice draft without an interactive terminal. Each action still requires its own permission check.
 
+### Speech languages
+
+Setup asks for preferred speech languages in order. Enter codes such as `fr-CA, en, es`. Leave the field empty to keep the current choice.
+The Windows wizard asks when you select setup now. For a deferred installation, the prompt appears when you run interactive setup.
+The portable setup asks in a terminal. Unattended setup keeps the current choice unless you supply a list.
+
+Use `--languages fr-CA,en,es` with portable setup or `-Languages "fr-CA,en,es"` with the PowerShell script.
+To change the list later, run `python -B -m emberos.voice_languages` in the installed environment.
+The list stays in `config/voice-languages.json` on the device. The list affects TinyASR speech input only.
+The default transducer and speech output use the languages of their own packs.
+
+TinyASR checks your preferences against the local pack before it opens the microphone.
+It tries each exact code first, then its base language. A base code can select the first available variant.
+If no preference matches, the microphone stays off and the client lists the available codes.
+With no preferences, the recognizer uses the manifest language. Each turn uses one language.
+
 ### Optional TinyASR pack
 
 TinyASR can transcribe complete voice turns on one CPU thread. It uses the same microphone controls and approval rules as the default recognizer.

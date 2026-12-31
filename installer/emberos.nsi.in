@@ -47,6 +47,8 @@ Var FinishText
 Var Bundled
 Var MediaDir
 Var SetupRequested
+Var SpeechCodes
+Var SpeechEdit
 Var PythonPath
 Var WheelPath
 Var FilesRadio
@@ -73,6 +75,7 @@ Var LocationMessage
 !define MUI_DIRECTORYPAGE_TEXT_TOP "Select a new or empty folder. To update EmberOS, use the current installation folder."
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom OfflinePage OfflineLeave
+Page custom SpeechPage SpeechLeave
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "EmberOS files installed"
 !define MUI_FINISHPAGE_TEXT "$FinishText"
@@ -372,6 +375,40 @@ Function DirectoryLeave
         MessageBox MB_OK|MB_ICONEXCLAMATION "$LocationMessage"
         Abort
     ${EndIf}
+FunctionEnd
+
+Function SpeechPage
+    StrCmp $SetupRequested ${BST_CHECKED} 0 skip_speech
+    !insertmacro MUI_HEADER_TEXT "Speech languages" "Choose your preferred languages for local speech recognition."
+    nsDialogs::Create 1018
+    Pop $0
+    StrCmp $0 error skip_speech
+    ${NSD_CreateLabel} 0 4u 100% 16u "Which languages do you prefer?"
+    Pop $0
+    ${NSD_CreateLabel} 0 24u 100% 25u "Enter language codes in order of preference. Separate the codes with commas."
+    Pop $0
+    ${NSD_CreateText} 0 51u 100% 15u "$SpeechCodes"
+    Pop $SpeechEdit
+    SendMessage $SpeechEdit ${EM_SETLIMITTEXT} 240 0
+    ${NSD_CreateLabel} 0 73u 100% 25u "For example, use en, fr, es for English, French and Spanish."
+    Pop $0
+    ${NSD_CreateLabel} 0 100u 100% 39u "TinyASR uses the first language your local pack supports. Leave this field empty to keep your current choice. Setup does not download a pack."
+    Pop $0
+    nsDialogs::Show
+    Return
+skip_speech:
+    Abort
+FunctionEnd
+
+Function SpeechLeave
+    ${NSD_GetText} $SpeechEdit $SpeechCodes
+    ; Pass the field as data. Keep user text out of the PowerShell command.
+    StrCpy $0 $SpeechCodes
+    System::Call 'kernel32::SetEnvironmentVariableW(w "EMBEROS_SETUP_LANGUAGES", w r0) i.r1'
+    StrCmp $1 1 saved
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Windows could not pass the language choice to setup."
+    Abort
+saved:
 FunctionEnd
 
 Function OfflinePage

@@ -72,6 +72,7 @@
         <File Id="File_emberos_30" Source="$(var.ProjectRoot)\emberos\voice_audio.py" />
         <File Id="File_emberos_31" Source="$(var.ProjectRoot)\emberos\voice_client.py" />
         <File Id="File_emberos_44" Source="$(var.ProjectRoot)\emberos\voice_tinyasr.py" />
+        <File Id="File_emberos_45" Source="$(var.ProjectRoot)\emberos\voice_languages.py" />
         <File Id="File_emberos_32" Source="$(var.ProjectRoot)\emberos\interpreter.py" />
         <File Id="File_emberos_33" Source="$(var.ProjectRoot)\emberos\needle.py" />
         <File Id="File_emberos_34" Source="$(var.ProjectRoot)\emberos\needle_worker.py" />
