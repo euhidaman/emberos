@@ -1,5 +1,13 @@
 # EmberOS
 
+[![EmberOS on Linux. The user opens chat, reviews a file rename and cancels it.](.github/media/EmberOS-desktop.gif)](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-desktop.mp4)
+
+**[Desktop tour · 32 s](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-desktop.mp4)** · [Launcher](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-launcher.mp4) · [Close-up](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-closeup.mp4) · [File approval](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-approval.mp4)
+
+EmberOS lets you review a proposed action before it changes your files. In the tour, the user cancels a rename and the file keeps its name.
+
+These silent Linux demos use the local API for previews. No model or microphone was active.
+
 **A Local AI Agentic Layer for your Operating System**
 
 EmberOS is a private desktop assistant for Windows, Linux, and macOS. It uses local models to propose actions from ordinary language. The shared service provides exact approval previews, typed operations, and file recovery. CPU execution is the default.
