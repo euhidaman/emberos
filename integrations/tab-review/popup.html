@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>EmberOS Tab Review</title>
+    <link rel="stylesheet" href="popup.css">
+    <script src="review.js" defer></script>
+    <script src="popup.js" defer></script>
+</head>
+<body>
+    <main>
+        <header>
+            <p class="app">EmberOS</p>
+            <h1>Tab review</h1>
+        </header>
+        <div id="summary">
+            <p>Review tabs in this window. A tab can qualify after 24 hours without use.</p>
+            <button id="scan" type="button">Review tabs</button>
+        </div>
+        <p id="status" role="status" aria-atomic="true"></p>
+        <section id="choose" aria-labelledby="choose-heading" hidden>
+            <h2 id="choose-heading" tabindex="-1">Select tabs</h2>
+            <ul id="choices" class="tabs"></ul>
+            <button id="preview" class="primary" type="button" disabled>Review selection</button>
+        </section>
+        <section id="confirm" aria-labelledby="confirm-heading" hidden>
+            <h2 id="confirm-heading" tabindex="-1">Confirm tab closure</h2>
+            <p id="caution">You can lose unsaved changes in these tabs.</p>
+            <ul id="targets" class="tabs"></ul>
+            <div class="actions">
+                <button id="back" type="button">Back</button>
+                <button id="close" class="danger" type="button" aria-describedby="caution"></button>
+            </div>
+        </section>
+    </main>
+</body>
+</html>

@@ -6,6 +6,9 @@ See the [quick start](../README.md#quick-start) and [offline package guide](../d
 
 ## Compact task control
 
+Press **F7** in the portable desktop to open the [side panel](../USER_GUIDE.md#side-panel).
+Use `python -B -m emberos.gui --panel` to open it directly.
+
 Start the local service. Run `python -B -m emberos.gui --compact` to open the portable launcher. The Windows desktop client also accepts `--compact`.
 
 Select the blue flame to enter a request. Press F6 in the main window to open the task control. Select **Details** to open the full window. The desktop can restrict placement and transparency. The default position is near the top center of the available work area.

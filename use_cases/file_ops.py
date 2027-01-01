@@ -9,7 +9,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 
-from emberos.policy import scoped_files
+from emberos.policy import local_path, scoped_files
 
 logger = logging.getLogger("emberos.use_cases.file_ops")
 
@@ -276,6 +276,20 @@ def organize_folder_by_type(folder: str, preview_only: bool = True,
     return execute_move_plan(str(root), result["move_plan"], snapshot_mgr, "organize")
 
 
+def preview_content_groups(folder: str, *, cancelled=None) -> dict:
+    from emberos.snapshot import private_recovery_path
+    from use_cases.content_groups import EXPLANATION, group_documents
+
+    root = Path(local_path(folder))
+    if not root.is_dir() or private_recovery_path(root):
+        return {"error": "Select a local directory outside the recovery storage."}
+    groups, versions, unchanged = group_documents(root, cancelled or (lambda: False))
+    result = _plan_groups(root, groups, source_stats=versions, cancelled=cancelled)
+    if "error" not in result:
+        result.update(explanation=EXPLANATION, unchanged_files=unchanged)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Smart content-aware organization
 # ---------------------------------------------------------------------------
@@ -492,7 +506,7 @@ def smart_organize_folder(folder: str, llm_client=None,
     return execute_move_plan(str(root), result["move_plan"], snapshot_mgr)
 
 
-def _plan_groups(root, groups):
+def _plan_groups(root, groups, *, source_stats=None, cancelled=None):
     moves = []
     destinations = set()
     try:
@@ -501,12 +515,18 @@ def _plan_groups(root, groups):
                     or any(ord(c) < 32 or c in '<>:"/\\|?*' for c in group)):
                 raise ValueError(f"Invalid destination folder: {group!r}")
             for source in files:
+                if cancelled is not None and cancelled():
+                    raise InterruptedError("Stopped.")
                 destination = root / group / source.name
                 suffix = 0
                 while destination in destinations or os.path.lexists(destination):
                     suffix += 1
                     destination = root / group / f"{source.stem}_{suffix}{source.suffix}"
-                info = source.stat()
+                if source_stats is None:
+                    info = source.stat()
+                else:
+                    local_path(str(destination))
+                    info = source_stats[source]
                 move = {
                     "source": str(source), "destination": str(destination),
                     "size": info.st_size, "mtime_ns": info.st_mtime_ns,
@@ -515,6 +535,8 @@ def _plan_groups(root, groups):
                 _validate_move(root, move)
                 destinations.add(destination)
                 moves.append(move)
+    except InterruptedError:
+        raise
     except (OSError, ValueError, RuntimeError) as exc:
         return {"error": f"Cannot prepare preview: {exc}"}
 

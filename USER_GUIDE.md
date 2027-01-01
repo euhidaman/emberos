@@ -4,6 +4,58 @@ Use the [installation instructions](README.md#quick-start) to start the service 
 
 In this guide, `python` refers to the selected Python 3.11 interpreter. On Windows, use `.\scripts\windows\emberos.bat` in place of `python -B -m emberos.cli`.
 
+## Side panel
+
+The portable desktop has a side panel on Windows, macOS and Linux.
+The Windows WPF client has separate controls.
+
+1. Start the local service.
+2. Open the portable desktop.
+3. Press **F7** or select **View → Side panel**.
+
+To start directly in the panel, run `python -B -m emberos.gui --panel`.
+On Windows, use `.\scripts\windows\emberos.bat gui --panel`.
+Select **Full view** to return to the main window.
+
+### Ask a question
+
+1. Type your question. For example, “How much RAM is free?”
+2. Select **Send**.
+3. Check the proposed action.
+4. Select **Confirm** if the action matches your question.
+5. Select **Cancel** if the action is wrong.
+
+A typed question needs a compatible local model. Select **New chat** before each new request with a single-request model.
+Select **Talk** to open the voice controls in the main window.
+
+### Check the computer
+
+Select **Check computer** to measure memory, drive space and processor use.
+The panel samples processor use for one second. On a shared computer, the figures describe the host.
+The check does not close apps or free memory. It needs no model.
+
+### Group related files
+
+1. Select **Group files**.
+2. Choose a local folder.
+3. Check the proposed groups.
+4. Scroll down to check the full source and destination paths.
+5. Select **Confirm** to move the files or **Cancel** to leave them in place.
+
+EmberOS compares word use in UTF-8 text and Markdown files with the extensions `.txt`, `.md` and `.markdown`.
+It checks only the selected folder. The limits are 4,096 entries, 64 eligible documents and 64 KiB per document.
+The CPU compares every pair in each group. Similar words can give a false match.
+Numbered folder names keep words from your documents out of the names.
+EmberOS skips unsupported files and files without a match. This control needs no model.
+
+### Undo a change
+
+1. Select **Undo**.
+2. Check the list of changes.
+3. Select **Confirm** to undo the listed changes.
+
+To choose one record, select **Full view** before you confirm. If a conflict occurs, check the result for each file.
+
 ## Text and speech requests
 
 Ask in your own words. For example, try “What is on my list for today?” or “Can you read this file for me?”

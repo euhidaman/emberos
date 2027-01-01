@@ -478,6 +478,7 @@ class EmberGUI:
         self.history_results = queue.SimpleQueue()
         self.history_pending = False
         self.history_window = None
+        self.side_panel = None
         self.memory_panel = None
         self.scope_results = queue.SimpleQueue()
         self.scope_pending = False
@@ -548,6 +549,7 @@ class EmberGUI:
         self.root.bind(f"<{modifier}-n>", lambda e: self.new_btn.invoke())
         self.root.bind("<Escape>", self._on_escape)
         self.root.bind("<KeyRelease-Escape>", self._release_escape)
+        self.root.bind("<F7>", lambda event: self._open_panel())
         self.root.bind("<F6>", lambda event: self._open_compact())
         self.root.bind("<Unmap>", self._main_unmapped)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -625,6 +627,7 @@ class EmberGUI:
         menu.add_cascade(label="Tasks", menu=tasks)
 
         view = tk.Menu(menu, tearoff=False)
+        view.add_command(label="Side panel", command=self._open_panel, accelerator="F7")
         view.add_command(label="Switch theme", command=self._toggle_theme)
         view.add_command(label="Voice controls", command=self._toggle_voice_panel)
         view.add_command(label="Mute", command=lambda: self._voice_command("mute"))
@@ -1249,6 +1252,8 @@ class EmberGUI:
                         else:
                             answer = "The preview is no longer available."
                     self.last_reply = answer
+                    if getattr(self, "side_panel", None):
+                        self.side_panel.reply(target, answer, data.get("task_state"))
                     if data.get("task_state") == "stopped":
                         self.agent_status = "Stopped"
                     elif self.approval_id:
@@ -1834,7 +1839,7 @@ class EmberGUI:
         return task_can_stop(self.task_state, self.service_task_busy, self.active_request, self.approval_id)
 
     def _render_compact(self, *, result=None, terminal_request=None, speech_onset=False, keyboard=False):
-        if not hasattr(self, "compact"):
+        if not hasattr(self, "compact") or getattr(getattr(self, "side_panel", None), "visible", False):
             return
         state = self.task_state
         view = state.get("display", {})
@@ -1891,6 +1896,12 @@ class EmberGUI:
         self.compact.update(action_title, title, progress, mic, can_pause, can_resume, can_stop,
                             active=active, review=review, terminal=terminal,
                             pending_control=self.pending_control, keyboard=keyboard)
+
+    def _open_panel(self):
+        from .side_panel import SidePanel
+        if self.side_panel is None:
+            self.side_panel = SidePanel(self)
+        self.side_panel.show()
 
     def _open_compact(self):
         self.compact_collapsed = False
@@ -2211,7 +2222,11 @@ class EmberGUI:
             self._on_cancel()
             self._append_chat("New conversation. Prior records remain in History.", "system")
             self.compact._set_mode("idle")
-            self.compact.show()
+            panel = getattr(self, "side_panel", None)
+            if panel:
+                panel.new_chat()
+            if not panel or not panel.visible:
+                self.compact.show()
             self._refresh_status()
         else:
             self._append_chat("The service did not confirm a new conversation.", "system")
@@ -2285,7 +2300,9 @@ class EmberGUI:
 
 def main():
     try:
-        gui = EmberGUI(compact_only="--compact" in sys.argv[1:])
+        gui = EmberGUI(compact_only="--compact" in sys.argv[1:] or "--panel" in sys.argv[1:])
+        if "--panel" in sys.argv[1:]:
+            gui._open_panel()
     except tk.TclError:
         sys.exit("The portable desktop is unavailable. Check the display and Tk installation.")
     gui.run()

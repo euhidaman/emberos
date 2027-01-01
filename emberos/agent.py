@@ -16,7 +16,7 @@ from emberos.model_packs import ModelError
 from emberos.memory import ConversationStore, ContextWindowManager, MemoryArtifacts, contains_sensitive
 from emberos.snapshot import SnapshotManager
 from emberos.tools import ToolRegistry, RECOVERABLE_OUTPUTS
-from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL,
+from emberos.policy import (ActionTarget, Approval, LOCAL_PRINCIPAL, MEMORY_PATHS,
                             PolicyError, authorize, digest, local_path, READ_ONLY, REQUEST_ONLY, DESKTOP_READS, DESKTOP_EFFECTS)
 from emberos.interpreter import interpret, validate_steps, validate_observations, MAX_OBSERVATION_ROUNDS
 from emberos.needle import route
@@ -577,9 +577,12 @@ class EmberAgent:
                         job.report_progress("failed")
                     return result["error"]
                 moved = result.get("moved", {})
-                lines = [f"Done! Moved {result.get('total_moved', 0)} file(s):"]
+                total = result["total_moved"]
+                files = "file" if total == 1 else "files"
+                folders = "folder" if len(moved) == 1 else "folders"
+                lines = [f"Moved {total} {files} into {len(moved)} {folders}."]
                 for group_name, count in moved.items():
-                    lines.append(f"  {group_name}/  \u2190  {count} file(s)")
+                    lines.append(f"{group_name}   ·   {count} {'file' if count == 1 else 'files'}")
                 return "\n".join(lines)
             elif act == "registry":
                 return self._execute_steps(params["calls"], params["source"], cancelled,
@@ -596,6 +599,7 @@ class EmberAgent:
                 if job is not None:
                     job.begin_progress("records", len(params["ids"]))
                 results = []
+                undone = 0
                 for ident in params["ids"]:
                     if cancelled():
                         results.append("Stopped.")
@@ -606,11 +610,14 @@ class EmberAgent:
                         state = self.snapshot_mgr._load(ident).get("state")
                     except (OSError, ValueError):
                         state = "unknown"
+                    undone += int(state == "undone")
                     self._record_outcome("undo", {"record_id": ident},
                                          "settled" if state == "undone" else "incomplete",
                                          {"state": state, "detail": result})
                     if job is not None:
                         job.report_progress("settled" if state == "undone" else "incomplete")
+                if undone == len(params["ids"]) and undone > 1:
+                    results.insert(0, f"Undid all {undone} changes.")
                 return "\n".join(results)
             else:
                 return self._failed(f"Unknown confirmed action: {act}")
@@ -619,17 +626,42 @@ class EmberAgent:
         except (PolicyError, OSError, ValueError, ModelError) as exc:
             return self._failed(f"Cannot execute the approved action. {exc}")
 
-    def _preview_organize(self, folder: str) -> str:
-        from use_cases.file_ops import organize_folder_by_type
-        result = organize_folder_by_type(local_path(folder))
+    def _preview_organize(self, folder: str, by_content: bool = False) -> str:
+        from use_cases.file_ops import organize_folder_by_type, preview_content_groups
+        if by_content:
+            token = MEMORY_PATHS.set(self.tools.memory_paths)
+            try:
+                result = preview_content_groups(folder, cancelled=self._cancelled)
+            finally:
+                MEMORY_PATHS.reset(token)
+        else:
+            result = organize_folder_by_type(local_path(folder))
         if "error" in result:
             return result["error"]
         moves = result["move_plan"]
+        if by_content and not moves:
+            return "No related text documents qualify for a group."
         if not moves:
             return f"No files to organize in {folder}."
-        lines = [f"Organization preview ({len(moves)} files):"]
-        for move in moves:
-            lines.append(f"  {move['source']} → {move['destination']}")
+        if by_content:
+            groups = result["groups"]
+            label = "folder" if len(groups) == 1 else "folders"
+            lines = [f"Move {len(moves)} files into {len(groups)} new {label}?"]
+            for name, files in groups.items():
+                lines.append(name)
+                lines.extend(f"    {json.dumps(file)}" for file in files)
+            unchanged = result["unchanged_files"]
+            if unchanged:
+                lines.append(f"Other files that will stay in place: {unchanged}.")
+            lines.extend([result["explanation"], "Full paths for each move"])
+            for move in moves:
+                source = json.dumps(move["source"], ensure_ascii=True)
+                destination = json.dumps(move["destination"], ensure_ascii=True)
+                lines.append(f"  {source} → {destination}")
+        else:
+            lines = [f"Organization preview ({len(moves)} files):"]
+            for move in moves:
+                lines.append(f"  {move['source']} → {move['destination']}")
         lines.append("Use the approval controls.")
         return self._queue_preview("organize_folder",
                                    {"folder": result["folder"], "move_plan": moves},
@@ -680,7 +712,8 @@ class EmberAgent:
             if type(file_index) is not int or not 1 <= file_index <= len(batch):
                 return "Invalid record number."
             batch = [batch[file_index - 1]]
-        lines = [f"Undo job {batch[0]['job_id']}"]
+        lines = ["Review the last change." if len(batch) == 1
+                 else f"Review these {len(batch)} changes before you undo them."]
         for index, entry in enumerate(batch, 1):
             lines.append(f"{index}. {self.snapshot_mgr.describe(entry)}")
         lines.append("Use the approval controls.")
@@ -905,7 +938,8 @@ class EmberAgent:
         if organize:
             if len(prepared) != 1:
                 return self._failed("Request file organization as a separate action.")
-            return self._preview_organize(organize[0]["params"]["folder"])
+            params = organize[0]["params"]
+            return self._preview_organize(params["folder"], by_content=params["by_content"])
         if force_preview or "preview" in decisions:
             return self._preview_tools(prepared, "proposal")
         return self._execute_steps(prepared, "proposal", self._cancelled)

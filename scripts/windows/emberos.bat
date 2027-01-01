@@ -3,7 +3,7 @@ REM EmberOS-Windows CLI entry point
 REM Usage from the project folder: scripts\windows\emberos.bat [command]
 REM   (no args)  — Start interactive REPL
 REM   desktop    - Launch the native C# desktop chat
-REM   gui        — Launch the Tkinter GUI window
+REM   gui        — Launch the Tkinter GUI window. Add --panel for the side panel.
 REM   repl       — Start interactive REPL
 REM   status | start | stop | query "text" | logs | install | uninstall
 
@@ -34,7 +34,11 @@ exit /b %EMBER_EXIT%
 
 :gui
 if exist "%ROOT%\env\venv\Scripts\python.exe" set "PYTHON=%ROOT%\env\venv\Scripts\python.exe"
-"%PYTHON%" -B -m emberos.gui
+if /i "%~2"=="--panel" (
+    "%PYTHON%" -B -m emberos.gui --panel
+) else (
+    "%PYTHON%" -B -m emberos.gui
+)
 set "EMBER_EXIT=%ERRORLEVEL%"
 popd
 exit /b %EMBER_EXIT%

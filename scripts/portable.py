@@ -18,6 +18,7 @@ MODULES = {
     "cli": ("emberos.cli",),
     "gui": ("emberos.gui",),
     "compact": ("emberos.gui", "--compact"),
+    "panel": ("emberos.gui", "--panel"),
     "tray": ("emberos.tray",),
 }
 
@@ -104,7 +105,7 @@ def install_dependencies(wheels, wheel_files):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(
-        description="Set up or open the local service, CLI, desktop, compact control or tray.")
+        description="Set up or open the local service, CLI, desktop, side panel, compact control or tray.")
     parser.add_argument("action", choices=("setup", *MODULES))
     args = parser.parse_args(argv[:1])
     try:

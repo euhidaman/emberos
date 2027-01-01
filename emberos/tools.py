@@ -115,7 +115,10 @@ class ToolRegistry:
                 return bool(installed_apps())
             if name == "open_file" and os.name != "nt":
                 return shutil.which("open" if sys.platform == "darwin" else "xdg-open") is not None
-        if name in {"disk_usage", "running_processes", "cpu_temperature", "battery_status"}:
+        if name in {"battery_status", "cpu_temperature"}:
+            from use_cases.system_queries import sensor_available
+            return sensor_available(name)
+        if name in {"disk_usage", "running_processes"}:
             return importlib.util.find_spec("psutil") is not None
         if name in {"ram_status", "system_uptime"} and not sys.platform.startswith("linux"):
             return importlib.util.find_spec("psutil") is not None
@@ -560,10 +563,12 @@ class ToolRegistry:
         self.register(
             name="organize_folder",
             group='files',
-            description="Organize a folder by file type into subfolders (PDFs, Images, Documents, etc.)",
+            description="Organize a folder by file type or group related text documents by content.",
             parameters={
-                "folder": {"type": "string", "description": "Folder path to organize"},
-                "preview_only": {"type": "boolean", "description": "If true, show preview without moving files"},
+                "folder": {"type": "string", "description": "Absolute path of the folder"},
+                "preview_only": {"type": "boolean", "description": "If true, show the proposed moves only."},
+                "by_content": {"type": "boolean",
+                               "description": "If true, group related UTF-8 text and Markdown documents."},
             },
             func=_tool_organize_folder,
         )
@@ -1293,9 +1298,11 @@ def _tool_find_files(query: str = "", search_root: str = None,
     return find_files(query or "", search_root, file_type, modified_within_days)
 
 
-def _tool_organize_folder(folder: str, preview_only: bool = True) -> dict:
-    from use_cases.file_ops import organize_folder_by_type
+def _tool_organize_folder(folder: str, preview_only: bool = True, by_content: bool = False) -> dict:
+    from use_cases.file_ops import organize_folder_by_type, preview_content_groups
     from emberos.snapshot import SnapshotManager
+    if by_content:
+        return preview_content_groups(folder, cancelled=_CHECKPOINT.get())
     return organize_folder_by_type(folder, preview_only=bool(preview_only), snapshot_mgr=SnapshotManager())
 
 

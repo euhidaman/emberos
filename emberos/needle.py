@@ -6,6 +6,7 @@ from importlib.machinery import PathFinder
 import io
 import json
 import math
+import re
 import os
 from pathlib import Path
 import stat
@@ -308,6 +309,28 @@ def _scope_supported(tool, first):
     return bool(tool["parameters"]) or tool["name"] == first
 
 
+def _conflicting_subject(tool, registry, request):
+    """A competing subject can veto an action. It can never select one."""
+    if tool["parameters"] or not request:
+        return False
+
+    def words(text):
+        return set(re.findall(r"[^\W_]{3,}", text.casefold()))
+
+    terms = words(request)
+    if terms & words(tool["name"]):
+        return False
+    # Compare the subjects of live actions, without the initial verb of
+    # each description. Ignore words that several actions have in common.
+    matches = {}
+    for name, other in registry.items():
+        if not other["parameters"]:
+            subject = other["description"].partition(" ")[2]
+            for word in terms & (words(name) | words(subject)):
+                matches.setdefault(word, set()).add(name)
+    return any(len(names) == 1 and tool["name"] not in names for names in matches.values())
+
+
 def _explicit_path(value, request):
     """Check the literal path before the policy inspects the target."""
     try:
@@ -405,7 +428,8 @@ def decode(raw, descriptors, measurement=None, *, semantic=False, request=""):
     step = _validated_step(calls[0], offered)
     if _needs_path(step["params"], request):
         return {"clarification": PATH_REQUIRED}
-    if not _scope_supported(offered[step["tool"]], names[0]):
+    selected = offered[step["tool"]]
+    if not _scope_supported(selected, names[0]) or _conflicting_subject(selected, registry, request):
         return {"clarification": UNCERTAIN}
     return {"steps": [step]}
 

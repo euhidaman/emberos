@@ -71,6 +71,7 @@ emberos/tray.py
 emberos/voice.py
 emberos/voice_audio.py
 emberos/voice_client.py
+emberos/side_panel.py
 emberos/voice_languages.py
 emberos/voice_tinyasr.py
 installer/package.py
@@ -88,6 +89,7 @@ use_cases/app_launcher.py
 use_cases/archive_extract.py
 use_cases/doc_gen.py
 use_cases/file_analysis.py
+use_cases/content_groups.py
 use_cases/file_ops.py
 use_cases/media_ops.py
 use_cases/notes.py

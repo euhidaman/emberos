@@ -1,15 +1,17 @@
 # EmberOS
 
-[![EmberOS opens the compact bar, shows a video rename and cancels it.](.github/media/EmberOS-tour.gif)](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-tour.mp4)
+[![EmberOS checks memory, groups six real files and restores them.](.github/media/EmberOS-side-panel.gif)](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-side-panel.mp4)
 
-**[Watch the 17-second tour](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-tour.mp4)** · [Quick start](#quick-start) · [User guide](USER_GUIDE.md) · [Hardware tests](docs/packaging.md#native-smoke-procedure)
+**[Watch the 34-second demo](https://raw.githubusercontent.com/euhidaman/emberos/main/.github/media/EmberOS-side-panel.mp4)** · [Quick start](#quick-start) · [User guide](USER_GUIDE.md) · [Hardware tests](docs/packaging.md#native-smoke-procedure)
 
 **A Local AI Agentic Layer for your Operating System**
 
 Ask EmberOS for help in your own words. Choose a file, type or speak your request, and check the proposed change.
 You decide whether to confirm or cancel. EmberOS runs on Windows, macOS and Linux. It uses the CPU by default.
 
-The silent Linux tour shows a draft and a separate preview from the local API. It uses no model or microphone.
+The Linux demo starts with “How much RAM is free?” A small local model proposes the memory check.
+The [side panel](USER_GUIDE.md#side-panel) also has buttons to check your computer, group related files and undo changes.
+The demo skips wait time. The memory figures describe the host computer.
 
 **Caution.** Linux CPU tests with Needle 3 exposed tool selection errors. Check each proposed action and its arguments before approval.
 
@@ -85,6 +87,9 @@ In a second terminal, check the service and open a client.
 For WPF, run `.\desktop\launch.cmd`. To start or reuse the service with tray access, run `.\scripts\windows\launch.ps1`. See the [desktop guide](desktop/README.md#windows-shortcuts) for shortcuts and removal.
 
 ## Use EmberOS
+
+In the portable desktop, press **F7** to open the side panel. Select **Full view** to return.
+For optional browser controls, see [Tab Review](integrations/tab-review/README.md).
 
 Use the selected Python interpreter on any OS. On Windows, `.\scripts\windows\emberos.bat` accepts the same CLI arguments.
 

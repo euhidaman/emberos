@@ -148,6 +148,20 @@ def get_cpu_info(*, cancelled=None) -> str:
     return "\n".join(lines)
 
 
+def sensor_available(name: str) -> bool:
+    """Expose a sensor only if the operating system reports a value."""
+    if psutil is None:
+        return False
+    try:
+        if name == "battery_status":
+            return psutil.sensors_battery() is not None
+        if name == "cpu_temperature":
+            return any(psutil.sensors_temperatures().values())
+    except (AttributeError, NotImplementedError, OSError, ValueError, psutil.Error):
+        return False
+    return False
+
+
 def check_cpu_temperature(*, strict=False) -> str:
     try:
         temps = psutil.sensors_temperatures()

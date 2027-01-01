@@ -72,6 +72,7 @@
         <File Id="File_emberos_30" Source="$(var.ProjectRoot)\emberos\voice_audio.py" />
         <File Id="File_emberos_31" Source="$(var.ProjectRoot)\emberos\voice_client.py" />
         <File Id="File_emberos_44" Source="$(var.ProjectRoot)\emberos\voice_tinyasr.py" />
+        <File Id="File_emberos_46" Source="$(var.ProjectRoot)\emberos\side_panel.py" />
         <File Id="File_emberos_45" Source="$(var.ProjectRoot)\emberos\voice_languages.py" />
         <File Id="File_emberos_32" Source="$(var.ProjectRoot)\emberos\interpreter.py" />
         <File Id="File_emberos_33" Source="$(var.ProjectRoot)\emberos\needle.py" />
@@ -97,6 +98,7 @@
         <File Id="File_use_cases_3" Source="$(var.ProjectRoot)\use_cases\archive_extract.py" />
         <File Id="File_use_cases_4" Source="$(var.ProjectRoot)\use_cases\doc_gen.py" />
         <File Id="File_use_cases_5" Source="$(var.ProjectRoot)\use_cases\file_analysis.py" />
+        <File Id="File_use_cases_11" Source="$(var.ProjectRoot)\use_cases\content_groups.py" />
         <File Id="File_use_cases_6" Source="$(var.ProjectRoot)\use_cases\file_ops.py" />
         <File Id="File_use_cases_7" Source="$(var.ProjectRoot)\use_cases\media_ops.py" />
         <File Id="File_use_cases_8" Source="$(var.ProjectRoot)\use_cases\notes.py" />
